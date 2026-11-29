@@ -18,7 +18,31 @@ EXCLUDE_BASE = {
     # Prodotti tokenizzati gold/commodities restano fuori dal radar spot.
     "PAXG", "XAUT",
 }
-ALIASES = {"XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE"}
+ALIASES = {"XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE", "XXDG": "DOGE"}
+
+
+def canonical_base(value):
+    return ALIASES.get(value, value)
+
+
+def canonical_market_identity(base, quote):
+    """Identity of a native book after only documented Kraken aliases."""
+    return canonical_base(base), quote
+
+
+def market_identity_conflicts(pairs):
+    """Count catalogue identities before any ticker/FX/volume filter."""
+    owners=defaultdict(list)
+    for key,meta in pairs.items():
+        if (not isinstance(meta,dict) or meta.get("status")!="online"
+                or not isinstance(key,str) or ".d" in key.lower()):
+            continue
+        name=meta.get("wsname")
+        if not isinstance(name,str) or name.count("/")!=1:
+            continue
+        base,quote=name.split("/")
+        owners[canonical_market_identity(base.upper(),quote)].append(key)
+    return {identity for identity,keys in owners.items() if len(keys)>1}
 
 
 def num(value):
@@ -40,10 +64,14 @@ def ticker_mid(ticker):
 def eur_per_quote(pairs, tickers):
     """Richiediamo cambi diretti Kraken; niente ipotesi di parità per USDC."""
     rates = {"EUR": {"eur": 1.0, "source": "EUR"}}
+    conflicts=market_identity_conflicts(pairs)
     for key, meta in pairs.items():
-        if meta.get("status") != "online":
+        if (not isinstance(meta,dict) or meta.get("status") != "online"
+                or not isinstance(key,str) or ".d" in key.lower()):
             continue
         w = meta.get("wsname", "")
+        if not isinstance(w,str) or w.count("/")!=1 or canonical_market_identity(*w.split("/")) in conflicts:
+            continue
         ticker = tickers.get(key)
         mid = ticker_mid(ticker)
         if not mid:
@@ -165,24 +193,22 @@ def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
     """Ritorna token→riga osservata e tassi. Somma solo coppie spot distinte."""
     rates = eur_per_quote(pairs, tickers)
     groups = defaultdict(list)
-    # Do not pick an arbitrary REST key if two AssetPairs entries claim the
-    # same display market. This ambiguity is reported by the audit function.
-    owners=defaultdict(list)
-    for key,meta in pairs.items():
-        if isinstance(meta,dict) and meta.get('status')=='online':
-            owners[meta.get('wsname')].append(key)
-    ambiguous={name for name,keys in owners.items() if len(keys)>1}
+    # Match the 4TF rule: a canonical token with a conflicting permitted
+    # native quote has no unambiguous analysis reference, even if one of the
+    # colliding tickers is missing. Other assets remain usable.
+    conflicts=market_identity_conflicts(pairs)
+    ambiguous_tokens={base for base,quote in conflicts if quote in QUOTES}
     for key, meta in pairs.items():
-        if not isinstance(meta,dict) or meta.get('wsname') in ambiguous:
+        if not isinstance(meta,dict):
             continue
         if meta.get("status") != "online" or ".d" in key.lower():
             continue
         name = meta.get("wsname", "")
-        if name.count("/") != 1:
+        if not isinstance(name,str) or name.count("/") != 1:
             continue
         base, quote = name.split("/")
-        base = ALIASES.get(base.upper(), base.upper())
-        if quote not in QUOTES or base in EXCLUDE_BASE or base == quote:
+        base = canonical_base(base.upper())
+        if quote not in QUOTES or base in EXCLUDE_BASE or base == quote or base in ambiguous_tokens:
             continue
         rate = rates.get(quote)
         t = tickers.get(key)
@@ -242,6 +268,8 @@ def coverage(pairs, tickers, markets):
              'coppie_convertite':sum(x['n_coppie'] for x in markets.values())}
     excluded={}
     names=defaultdict(list)
+    conflicts=market_identity_conflicts(pairs)
+    ambiguous_tokens={base for base,quote in conflicts if quote in QUOTES}
     for key,meta in pairs.items():
         if not isinstance(meta,dict) or meta.get('status')!='online':
             excluded['NON_ONLINE']=excluded.get('NON_ONLINE',0)+1;continue
@@ -250,11 +278,13 @@ def coverage(pairs, tickers, markets):
         if not isinstance(wsname,str) or wsname.count('/')!=1 or '.d' in key.lower():
             excluded['IDENTITA_O_MERCATO_NON_SPOT']=excluded.get('IDENTITA_O_MERCATO_NON_SPOT',0)+1;continue
         base,quote=wsname.split('/')
-        names[wsname].append(key)
-        base=ALIASES.get(base.upper(),base.upper())
+        base=canonical_base(base.upper())
+        names[canonical_market_identity(base,quote)].append(key)
         if quote not in QUOTES or base in EXCLUDE_BASE or base==quote:
             excluded['QUOTE_O_ASSET_ESCLUSO']=excluded.get('QUOTE_O_ASSET_ESCLUSO',0)+1;continue
         numbers['coppie_spot_quote_consentite']+=1
+        if base in ambiguous_tokens:
+            excluded['IDENTITA_CANONICA_AMBIGUA']=excluded.get('IDENTITA_CANONICA_AMBIGUA',0)+1;continue
         row=tickers.get(key)
         if not isinstance(row,dict):
             excluded['TICKER_ASSENTE']=excluded.get('TICKER_ASSENTE',0)+1;continue

@@ -15,19 +15,11 @@ import grafico_4h as charts
 import kdd_candles
 
 LABELS = (("15m", "15m"), ("1H", "1h"), ("4H", "4h"), ("1D", "1d"))
-from mercati_spot import ANALYSIS_QUOTES, analysis_reference
+from mercati_spot import ANALYSIS_QUOTES, analysis_reference, canonical_base
 
 QUOTES = ANALYSIS_QUOTES
 MAX_OHLC_PER_REFRESH = 80  # request budget; NEVER a wallet-position limit
 SOURCE = "Kraken Spot pubblico /0/public/OHLC"
-
-
-def canonical_base(raw):
-    if raw in ("XBT", "XXBT", "BTC"):
-        return "BTC"
-    if raw in ("XDG", "XXDG", "DOGE"):
-        return "DOGE"
-    return raw
 
 
 def select_pair(token, catalog, observed=None):

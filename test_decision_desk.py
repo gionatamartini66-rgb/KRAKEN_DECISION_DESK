@@ -100,6 +100,41 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(rows["AAA"]["pair_key"],"AU")
         self.assertEqual(rows["AAA"]["percorso_usdc"]["tipo"],"NATIVA")
 
+    def test_usdc_canonical_market_collision_before_ticker_filter(self):
+        import patrimonio_4tf as four
+        import decision_desk as desk
+        import mercati_spot as multi
+        def ticker(price):
+            return {"b":[str(price)],"a":[str(price)],"c":[str(price)],
+                    "o":str(price),"v":["1","1000000"]}
+        for left,right,token in (("XBT","BTC","BTC"),("XXDG","XDG","DOGE")):
+            with self.subTest(token=token):
+                pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in {
+                    "A1":left+"/USDC","A2":right+"/USDC","AE":left+"/EUR",
+                    "CE":"USDC/EUR","BE":"BBB/EUR"}.items()}
+                ticks={k:ticker(v) for k,v in {"A1":100,"A2":200,"AE":90,"CE":.9,"BE":10}.items()}
+                catalog={k:{"pair_key":k,"pair":m["wsname"],"base":m["wsname"].split("/")[0],
+                            "quote":m["wsname"].split("/")[1]} for k,m in pairs.items()}
+                for missing in (False,True):
+                    sample=dict(ticks)
+                    if missing:sample.pop("A2")
+                    rows,_=multi.assemble(pairs,sample)
+                    self.assertNotIn(token,rows)
+                    self.assertIn("BBB",rows)
+                    self.assertEqual(four.select_pair(token,catalog)[1],"COPPIA_AMBIGUA")
+                    # An independently unambiguous EUR valuation remains valid.
+                    self.assertEqual(desk.market_pairs_and_ticker(pairs,sample)[token]["pair_key"],"AE")
+                pairs["A2"]["status"]="cancel_only"
+                rows,_=multi.assemble(pairs,ticks)
+                self.assertEqual(rows[token]["n_coppie"],2)
+                self.assertEqual(rows[token]["percorso_usdc"]["pair_keys"],["A1"])
+                # Separate real EUR identity collision must not choose a winner.
+                pairs["E2"]={"wsname":right+"/EUR","status":"online"}
+                ticks["E2"]=ticker(200)
+                self.assertNotIn(token,desk.market_pairs_and_ticker(pairs,ticks))
+                self.assertNotIn(token,multi.assemble(pairs,ticks)[0])
+                self.assertIn("BBB",multi.assemble(pairs,ticks)[0])
+
     def test_usdc_cross_cost_one_fee_per_direction_and_depth(self):
         import costi_spot as costs
         route={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",

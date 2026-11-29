@@ -157,12 +157,14 @@ def pct(current, old):
 def market_pairs_and_ticker(pairs, tickers):
     """Solo coppie spot EUR online, una riga per token, segnalando copertura incompleta."""
     out = {}
+    conflicts=multi.market_identity_conflicts(pairs)
     for key, meta in pairs.items():
+        if not isinstance(meta,dict): continue
         name = meta.get('wsname', '')
-        if '/' not in name or meta.get('status') != 'online': continue
+        if not isinstance(name,str) or name.count('/')!=1 or meta.get('status') != 'online': continue
         base, quote = name.split('/', 1)
         base = canonical(base)
-        if quote != 'EUR' or base in SKIP_BASE or '.d' in key.lower(): continue
+        if quote != 'EUR' or base in SKIP_BASE or '.d' in key.lower() or (base,quote) in conflicts: continue
         t = tickers.get(key)
         if not t: continue
         last = num(t.get('c', [0])[0]); op = num(t.get('o'))
@@ -1240,7 +1242,12 @@ def refresh(*, prepare_dossier=True):
                      for h in (portfolio.get('posizioni') or [])
                      if isinstance(h, dict) and wallet_symbol(h.get('token'))[1]})
     trends = {}
+    ambiguous_tokens={base for base,quote in multi.market_identity_conflicts(pairs)
+                      if quote in multi.QUOTES}
     for tok in tokens:
+        if canonical(tok) in ambiguous_tokens:
+            trends[tok] = {'errore':'Identita mercato nativo ambigua'}
+            continue
         row = markets_multi.get(tok) or markets.get(tok)
         if not row:
             trends[tok] = {'errore':'Token senza mercato nativo osservato'}
