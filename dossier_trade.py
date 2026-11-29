@@ -112,7 +112,8 @@ def recupera_4h(source, candidates, now):
     Budget massimo otto coppie e solo Kraken spot pubblico, senza ordini.
     """
     request_pairs={}
-    markets=source.get("markets",{})
+    markets=dict(source.get("markets",{}))
+    markets.update(source.get("mercati_analisi") or {})
     for token in ("BTC","ETH","SUI","BNB"):
         meta=markets.get(token)
         if meta and meta.get("pair_key"):
@@ -882,11 +883,15 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         row={k:card.get(k) for k in ('token','categoria','esito','sintesi','coppia_analisi','valuta_quotazione',
                                      'prezzo_eur','variazione_oggi','volume_coppia_eur_stimato',
                                      'indicatori','book','evidenze','criticita','alternative',
-                                     'perche_selezionato','preselezione')}
+                                     'perche_selezionato','preselezione','percorso_usdc')}
         base_pair=card["coppia_analisi"]
         row["simulazione_costi_eur_wallet"]=[
             {k:x.get(k) for k in ('coppia','costo_roundtrip_eur','n_conversioni','errore')}
             for x in card.get('costi_roundtrip',[]) if x.get('valuta_partenza')=='EUR']
+        row["simulazione_costi_usdc_wallet"]=[
+            {k:x.get(k) for k in ('coppia','costo_roundtrip_eur','n_conversioni','errore','tipo')}
+            for x in card.get('costi_roundtrip',[]) if x.get('valuta_partenza')=='USDC']
+        row["simulazione_sintetica_usdc"] = card.get("simulazione_sintetica_usdc")
         matching=next((x for x in card.get('alternative',[]) if x['pair']==base_pair),None)
         if matching:
             row["kraken_pair_key"]=matching.get("pair_key")
@@ -1041,7 +1046,9 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
     dossier={
         "schema":3,"creato_utc":desk.NOW().isoformat(timespec="seconds"),
         "kraken_istantanea_utc":source["rilevazione_utc"],"eta_kraken_minuti_al_dossier":round(age,2),
-        "regime":{"trend_eur":source.get("trends",{}),"btc_spot_eur":source.get("markets",{}).get("BTC")},
+        "regime":{"trend_nativo":source.get("trends",{}),
+                  "trend_eur":{t:r for t,r in source.get("trends",{}).items()
+                               if isinstance(r,dict) and r.get("valuta_quotazione","EUR")=="EUR"},"btc_spot_eur":source.get("markets",{}).get("BTC")},
         "candidati":candidates,"grafici_4h":quattro_ore,
         "evidenze_economiche":economic,
         "asset_richiesti_espliciti":[{

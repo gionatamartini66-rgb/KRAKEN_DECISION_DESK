@@ -423,6 +423,10 @@ def build_report(data, portfolio, conf, ctx, decisions):
         base = {'token': symbol, 'quantita': visible_quantity, 'decisione': decision,
                 'identita_valida': bool(identity_ok), 'quantita_stato': qty_state,
                 'identificativo_duplicato': canonical(symbol) in duplicates}
+        if identity_ok and canonical(symbol) not in duplicates:
+            ref = (data.get("mercati_analisi") or {}).get(canonical(symbol))
+            if isinstance(ref,dict):
+                base["percorso_usdc"] = ref.get("percorso_usdc")
         if not identity_ok:
             base['errore'] = 'Identificativo token assente o malformato: verificare la posizione.'
         elif canonical(symbol) in duplicates:
@@ -844,10 +848,20 @@ def render(report):
                 '</tr></thead><tbody>' + ''.join(conditional) +
                 '</tbody></table></div></details>'
                 if conditional else '')
+            synthetic = c.get('simulazione_sintetica_usdc')
+            synthetic_html = ''
+            if isinstance(synthetic, dict):
+                detail = (fmt(synthetic['costo_roundtrip_eur']) + ' €'
+                          if 'costo_roundtrip_eur' in synthetic else
+                          esc(synthetic.get('errore', 'non disponibile')))
+                synthetic_html = ('<p><b>Ipotesi via USDC sintetica (non attestata Pro):</b> '
+                                  + esc(synthetic.get('coppia')) + ' · ' + detail
+                                  + ' · due book, una fee taker ipotetica per direzione; '
+                                    'non incluso nella classifica delle vie native.</p>')
             costs_html = (
                 f'<details><summary>Confronto costi spot: simulazione da {fmt(example_eur,0)} € '
                 '(EUR o USDC)</summary>'
-                + ''.join(by_wallet)
+                + ''.join(by_wallet) + synthetic_html
                 + '<div class="scroll"><table><thead><tr><th>Saldo</th><th>Coppia</th>'
                 '<th>Costo round-trip</th><th>Percorso</th></tr></thead><tbody>'
                 + ''.join(table_rows) + '</tbody></table></div>' + scenarios_html +
@@ -1222,15 +1236,17 @@ def refresh(*, prepare_dossier=True):
                      if isinstance(h, dict) and wallet_symbol(h.get('token'))[1]})
     trends = {}
     for tok in tokens:
-        row = markets.get(tok)
+        row = markets_multi.get(tok) or markets.get(tok)
         if not row:
-            trends[tok] = {'errore':'Token senza coppia EUR disponibile'}
+            trends[tok] = {'errore':'Token senza mercato nativo osservato'}
             continue
         try:
             time.sleep(1.1)
             c = kraken('OHLC', pair=row['pair_key'], interval=1440)
             bars = [v for k,v in c.items() if k != 'last'][0]
             trends[tok] = trend_spot_quotato(bars, row)
+            trends[tok].update(coppia=row['pair'], pair_key=row['pair_key'],
+                               valuta_quotazione=row.get('quote', 'EUR'))
         except Exception as exc:
             trends[tok] = {'errore': f'OHLC non disponibile ({type(exc).__name__})'}
     # Campione stratificato per movimento E liquidità: 24 OHLC 1h MAX;
@@ -1287,6 +1303,7 @@ def refresh(*, prepare_dossier=True):
                 error = f"Kraken / metriche ({type(exc).__name__})"
         card=tactical.evaluate(row, item['categoria'], metrics, book,error=error,
                                config=conf.get('scanner',{}))
+        card['percorso_usdc'] = row.get('percorso_usdc')
         card['perche_selezionato']=item.get('perche','Solo controllo senza setup')
         card['preselezione']=item.get('preselezione')
         card['origine_scanner']={
@@ -1341,6 +1358,15 @@ def refresh(*, prepare_dossier=True):
         card['costi_roundtrip'] = costs.compare_for_token(
             card.get('alternative', []), depth_by_pair, fx_books, rates,
             amount_eur=notional, crypto_fee=crypto_taker, fx_fee=fx_taker)
+        route = card.get('percorso_usdc')
+        if isinstance(route, dict) and route.get('tipo') == 'PERCORSO_INCROCIATO_NON_ATTESTATO_PRO':
+            try:
+                card['simulazione_sintetica_usdc'] = costs.simulate_synthetic_usdc(
+                    route, depth_by_pair, fx_books, rates, notional, crypto_fee=crypto_taker)
+            except (ValueError, KeyError, TypeError, ArithmeticError) as ex:
+                card['simulazione_sintetica_usdc'] = {
+                    'tipo': 'SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO',
+                    'coppia': route.get('coppia_operativa'), 'errore': str(ex)}
         # Scenari maker SOLO per la coppia col minore costo taker per saldo:
         # evita tabelle di 16 righe e promesse di fill non verificabili.
         card['costi_modalita'] = []
@@ -1390,6 +1416,7 @@ def refresh(*, prepare_dossier=True):
                 'nota': 'Orari locali di osservazione, non timestamp Kraken nativi'},
             'binance_reference':binance_ref,
             'rilevazione_utc': composed_utc, 'markets': markets,
+            'mercati_analisi': {t: markets_multi[t] for t in tokens if t in markets_multi},
             'n_coppie_multi': sum(x['n_coppie'] for x in markets_multi.values()),
             'n_token_multi': len(markets_multi), 'fx_rilevati': rates,
             'trends': trends, 'schede_v02': schede, 'ricerca_setup': ricerca,

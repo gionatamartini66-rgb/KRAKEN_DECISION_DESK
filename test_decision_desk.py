@@ -65,6 +65,90 @@ class DeskTests(unittest.TestCase):
             'OUT': {'c':['3'],'o':'3','a':['3'],'b':['2.99'],'v':['8','90']}
         }
         self.now=dt.datetime(2026,10,16,12,tzinfo=dt.timezone.utc)
+    def test_usdc_operating_currency_selects_native_and_preserves_native_volume(self):
+        import mercati_spot as multi
+        def ticker(p,b,a,vol):
+            return dict(c=[str(p)],o=str(p),b=[str(b)],a=[str(a)],v=["1",str(vol)])
+        pairs={k:{"wsname":n,"status":"online"} for k,n in {
+            "EU":"EUR/USD","CE":"USDC/EUR","CU":"USDC/USD",
+            "AE":"AAA/EUR","AU":"AAA/USD","AC":"AAA/USDC",
+            "BU":"BBB/USD","BE":"BBB/EUR"}.items()}
+        t={"EU":ticker(1.25,1.249,1.251,1e6),
+           "CE":ticker(.8,.799,.801,1e6),
+           "CU":ticker(1,.99,1.01,1e6),
+           "AE":ticker(8,7.99,8.01,2e5),"AU":ticker(10,9.99,10.01,3e5),
+           "AC":ticker(10,9.99,10.01,1e5),
+           "BU":ticker(10,9.9,10.1,3e5),"BE":ticker(8,7.99,8.01,2e5)}
+        rows,_=multi.assemble(pairs,t,max_spread=3)
+        a=rows["AAA"];b=rows["BBB"]
+        self.assertEqual(a["pair_key"],"AC")
+        self.assertEqual(a["percorso_usdc"]["tipo"],"NATIVA")
+        self.assertEqual(b["pair_key"],"BU")
+        self.assertEqual(b["percorso_usdc"]["tipo"],"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO")
+        self.assertAlmostEqual(b["percorso_usdc"]["bid_usdc"],9.9/1.01)
+        self.assertAlmostEqual(b["percorso_usdc"]["ask_usdc"],10.1/.99)
+        self.assertEqual(b["percorso_usdc"]["pair_keys"],["BU","CU"])
+        self.assertEqual(b["n_coppie"],2)
+        self.assertAlmostEqual(b["volume_token_kraken_eur_stimato"],4e6)
+        # A listed but unobserved native USDC market must not be called synthetic.
+        pairs["BC"]={"wsname":"BBB/USDC","status":"online"}
+        rows,_=multi.assemble(pairs,t,max_spread=3)
+        self.assertEqual(rows["BBB"]["percorso_usdc"]["tipo"],"NON_VERIFICABILE")
+        # A weak native USDC series doesn't disable a liquid USD reference.
+        t["AC"]=ticker(10,9.99,10.01,1)
+        rows,_=multi.assemble(pairs,t,max_spread=3)
+        self.assertEqual(rows["AAA"]["pair_key"],"AU")
+        self.assertEqual(rows["AAA"]["percorso_usdc"]["tipo"],"NATIVA")
+
+    def test_usdc_cross_cost_one_fee_per_direction_and_depth(self):
+        import costi_spot as costs
+        route={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+               "coppia_operativa":"AAA/USDC","mercati_sottostanti":["AAA/USD","USDC/USD"]}
+        book={"bids":[["10","1000"]],"asks":[["10","1000"]]}
+        fx={"bids":[["1","1000"]],"asks":[["1","1000"]]}
+        rates={"USDC":{"eur":.8}}
+        result=costs.simulate_synthetic_usdc(route,{"AAA/USD":book},{"USDC/USD":fx},
+                                             rates,80,crypto_fee=.01)
+        self.assertAlmostEqual(result["ritorno_eur"],80*.99**2)
+        self.assertEqual(result["n_conversioni"],0)
+        self.assertEqual(result["n_gambe_interne"],4)
+        self.assertEqual(result["modalita_ingresso"],"taker")
+        self.assertEqual(result["modalita_uscita"],"taker")
+        self.assertTrue(result["esecuzione_condizionale"])
+        # Opposite FX orientation is the same economic route.
+        reverse=dict(route,mercati_sottostanti=["AAA/USD","USD/USDC"])
+        rev=costs.simulate_synthetic_usdc(reverse,{"AAA/USD":book},{"USD/USDC":fx},
+                                          rates,80,crypto_fee=.01)
+        self.assertAlmostEqual(rev["ritorno_eur"],result["ritorno_eur"])
+        for bad in ({"bids":[["1","5"]],"asks":[["1","5"]]},
+                    {"bids":[["1","1000"],["1","1000"]],"asks":[["1","1000"]]},
+                    {"bids":[["1.1","1000"]],"asks":[["1","1000"]]}):
+            with self.assertRaises(ValueError):
+                costs.simulate_synthetic_usdc(route,{"AAA/USD":book},{"USDC/USD":bad},rates,80)
+
+    def test_usdc_route_consumer_freshness_and_identity(self):
+        from scripts import kdd_wallet_packet_g0 as packet
+        route={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+               "coppia_operativa":"AAA/USDC","mercati_sottostanti":["AAA/USD","USDC/USD"],
+               "pair_keys":["AAUSD","USDCUSD"],"bid_usdc":9.9,"ask_usdc":10.1,
+               "spread_pct":200*(10.1-9.9)/(10.1+9.9)}
+        now=self.now
+        first=packet.usdc_route_at_read("AAA",route,now.isoformat(),now)
+        self.assertEqual(first["tipo"],route["tipo"])
+        self.assertEqual(first["freschezza"],"RECENTE")
+        self.assertIsNotNone(first["bid_usdc"])
+        self.assertEqual(first["accesso_conto"],"NON_VERIFICATO")
+        old=packet.usdc_route_at_read("AAA",first,first["osservato_utc"],
+                                     now+dt.timedelta(hours=2))
+        self.assertEqual(old["freschezza"],"DA_AGGIORNARE")
+        self.assertIsNone(old["bid_usdc"])
+        for bad in (dict(route,coppia_operativa="BBB/USDC"),
+                    dict(route,mercati_sottostanti=["AAA/USD","USDC/EUR"]),
+                    dict(route,pair_keys=["AAUSD","AAUSD"]),
+                    dict(route,spread_pct=0)):
+            self.assertEqual(packet.usdc_route_at_read("AAA",bad,now.isoformat(),now)["tipo"],
+                             "NON_VERIFICABILE")
+
     def test_checkpoint_documentato(self):
         # Sul checkout pubblico manca la configurazione privata. Qui NON
         # inventiamo il checkpoint locale: il test deve eseguirsi sul Samsung.

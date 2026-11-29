@@ -772,6 +772,9 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                 "offerta_circolante":fundamentals.get("offerta_circolante") if fund_current else None}}
         out.append({
             "token":token,"coppia_analisi":pair,
+            "percorso_usdc":wallet.usdc_route_at_read(token,item.get("percorso_usdc"),
+                (item["percorso_usdc"].get("osservato_utc")
+                 if isinstance(item.get("percorso_usdc"),dict) else None),moment),
             "categoria":item.get("categoria"),"motivazione":item.get("motivazione"),
             "origine_scanner":origin,
             "copertura_scanner":item.get("copertura_scanner"),
@@ -997,6 +1000,10 @@ def read_context(bundle, *, now=None, expected_sha256=None):
                        "limite":"Volume EUR stimato e spread indicativo: NON trasferimenti blockchain"}
         observations.append({"indice": i, "token": row.get("token"),
                              "mercato_spot_kraken_alla_lettura":spot_read,
+                             "percorso_usdc":wallet.usdc_route_at_read(row.get("token"),
+                                 row.get("percorso_usdc"),
+                                 (row["percorso_usdc"].get("osservato_utc")
+                                  if isinstance(row.get("percorso_usdc"),dict) else None),moment),
                              "stato_identita": row.get("stato_identita"),
                              "timeframe_ricalcolati": states,
                              "figure_candlestick_alla_lettura": figure_read_states,

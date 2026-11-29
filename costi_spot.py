@@ -158,6 +158,77 @@ def simulate(token_pair, book, starting_currency, amount_eur, eur_per_quote,
     }
 
 
+def _validated_cross_book(book):
+    """Both legs must be valid, ordered, non-crossed samples."""
+    if not isinstance(book, dict):
+        raise ValueError("Book sottostante assente")
+    for side in ("bids", "asks"):
+        levels = book.get(side)
+        if not isinstance(levels, list) or not 1 <= len(levels) <= 500:
+            raise ValueError("Profondita sottostante assente o fuori limite")
+        prev = None
+        for level in levels:
+            if (not isinstance(level, (list, tuple)) or len(level) < 2
+                    or isinstance(level[0], bool) or isinstance(level[1], bool)):
+                raise ValueError("Livello book non valido")
+            price, quantity = positive(level[0]), positive(level[1])
+            if not price or not quantity or (prev is not None and
+                    (price >= prev if side == "bids" else price <= prev)):
+                raise ValueError("Livello book duplicato o fuori ordine")
+            prev = price
+    price_mid(book)
+    return book
+
+
+def simulate_synthetic_usdc(route, depths_by_pair, fx_books, rates, amount_eur,
+                            *, crypto_fee=0.008):
+    """Conditional model of a synthetic Pro trade, NOT two separate trades.
+
+    Books are native samples. The assumed route may differ from Kraken's
+    real routing. Apply one taker fee per completed synthetic direction;
+    received-asset fee convention is a simulation, not account evidence.
+    Both legs must fully cover the size. No maker scenario or claimed fill.
+    """
+    if route.get("tipo") != "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO":
+        raise ValueError("Percorso sintetico ipotetico non identificato")
+    legs = route.get("mercati_sottostanti")
+    if not isinstance(legs, list) or len(legs) != 2 or any(
+            not isinstance(p, str) or p.count("/") != 1 for p in legs):
+        raise ValueError("Percorso sottostante non valido")
+    token, quote = legs[0].split("/")
+    if (quote not in ("USD", "EUR") or route.get("coppia_operativa") != token+"/USDC"
+            or legs[1] not in ("USDC/"+quote, quote+"/USDC")):
+        raise ValueError("Valute del percorso incoerenti")
+    wallet_rate = positive((rates.get("USDC") or {}).get("eur"))
+    if not wallet_rate or not positive(amount_eur) or not 0 <= crypto_fee < 1:
+        raise ValueError("Importo, cambio EUR o commissione non validi")
+    book = _validated_cross_book(depths_by_pair.get(legs[0]))
+    fx = _validated_cross_book(fx_books.get(legs[1]))
+    usdc_is_base = legs[1].startswith("USDC/")
+    source_balance = amount_eur / wallet_rate
+    common, _ = execute_book(fx, "sell" if usdc_is_base else "buy", source_balance, 0)
+    qty_net, entry_fee = execute_book(book, "buy", common, crypto_fee)
+    proceeds, _ = execute_book(book, "sell", qty_net, 0)
+    final_usdc, exit_fee = execute_book(fx, "buy" if usdc_is_base else "sell",
+                                       proceeds, crypto_fee)
+    final_eur = final_usdc * wallet_rate
+    cost_eur = amount_eur - final_eur
+    cross_mid = price_mid(book) / (price_mid(fx) if usdc_is_base else 1/price_mid(fx))
+    fee_eur = (entry_fee * cross_mid + exit_fee) * wallet_rate
+    return {"tipo": "SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO",
+            "coppia": route["coppia_operativa"], "valuta_partenza": "USDC",
+            "importo_eur": amount_eur, "ritorno_eur": final_eur,
+            "costo_roundtrip_eur": cost_eur, "costo_roundtrip_pct": 100*cost_eur/amount_eur,
+            "fee_stimate_eur": fee_eur, "spread_slippage_stimati_eur": cost_eur-fee_eur,
+            "commissione_crypto_pct": 100*crypto_fee,
+            "n_conversioni": 0, "n_gambe_interne": 4,
+            "modalita_ingresso": "taker", "modalita_uscita": "taker",
+            "esecuzione_condizionale": True, "percorso": list(legs),
+            "ipotesi": "Due book campionati, una fee taker ipotetica per direzione; "
+                       "routing, MPP, accesso e fill Pro non attestati"}
+
+
+
 def price_mid(book):
     bid = positive(book["bids"][0][0])
     ask = positive(book["asks"][0][0])
