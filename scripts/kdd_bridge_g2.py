@@ -665,6 +665,32 @@ def capital_market_context(network, wallet_rows, spot_readings):
     return out
 
 
+def spot_flow_at_read(spot, moment, market_recent):
+    spot=spot if isinstance(spot,dict) else {}
+    flow_current=market_recent and spot.get("stato")=="DISPONIBILE"
+    short_current=market_recent and (spot.get("delta_15m_mobile") or {}).get("stato")=="DISPONIBILE"
+    closed_current=market_recent and (spot.get("delta_candela_15m_chiusa") or {}).get("stato")=="DISPONIBILE"
+    obsflow=spot.get("osservato_utc")
+    if obsflow:
+        age=(moment-instant(obsflow)).total_seconds()
+        flow_current=flow_current and -120<=age<=3600
+        short_current=short_current and -120<=age<=900
+        closed_current=closed_current and -120<=age<=900
+    else:flow_current=short_current=closed_current=False
+    return {
+                "coppia":spot.get("coppia"),"osservato_utc":obsflow,"unita":spot.get("unita"),
+                "stato":"DISPONIBILE" if flow_current else
+                        "PARZIALE_15M" if short_current or closed_current else
+                        "NON_ACQUISITO" if not spot else "SCADUTO_O_INCOMPLETO",
+                "delta_4h":spot.get("delta_4h") if flow_current else None,
+                "profilo_volumi_4h":spot.get("profilo_volumi_4h") if flow_current else None,
+                "delta_15m_mobile":spot.get("delta_15m_mobile") if short_current else None,
+                "delta_candela_15m_chiusa":spot.get("delta_candela_15m_chiusa") if closed_current else None,
+                "acquisizione_trades":spot.get("acquisizione_trades"),
+                "richieste_trades":spot.get("richieste_trades"),
+                "limite":"Trades pubblici della singola coppia, non CVD storico"}
+
+
 def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
     """Keep scanner evidence attributable and recalculate freshness for GPT.
 
@@ -758,12 +784,6 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
         costs_current=(market_recent and costs.get("stato")=="IPOTESI_RECENTE")
         spot=partner.get("flusso_spot") or {}
         spot=spot if isinstance(spot,dict) else {}
-        flow_current=market_recent and spot.get("stato")=="DISPONIBILE"
-        obsflow=spot.get("osservato_utc")
-        if obsflow:
-            age=(moment-instant(obsflow)).total_seconds()
-            flow_current=flow_current and -120<=age<=3600
-        else:flow_current=False
         fundamentals=partner.get("fondamentali") or {}
         fundamentals=fundamentals if isinstance(fundamentals,dict) else {}
         fund_current=market_recent and fundamentals.get("stato")=="DISPONIBILE"
@@ -790,12 +810,7 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                         "NON_ACQUISITO" if not costs else "SCADUTO_O_NON_VERIFICATO",
                 "righe":cost_rows,
                 "limite":"Fee ipotetiche e book campionato, nessuna esecuzione"},
-            "flusso_spot":{
-                "stato":"DISPONIBILE" if flow_current else
-                        "NON_ACQUISITO" if not spot else "SCADUTO_O_INCOMPLETO",
-                "delta_4h":spot.get("delta_4h") if flow_current else None,
-                "delta_15m_mobile":spot.get("delta_15m_mobile") if flow_current else None,
-                "limite":"Trades pubblici della singola coppia, non CVD storico"},
+            "flusso_spot":spot_flow_at_read(spot,moment,market_recent),
             "fondamentali":{
                 "stato":"DISPONIBILE" if fund_current else
                         "NON_ACQUISITO" if not fundamentals else "SCADUTO_O_NON_VERIFICATO",
@@ -1078,6 +1093,9 @@ def read_context(bundle, *, now=None, expected_sha256=None):
     futures_at_read = kdd_futures_flow.at_read(
         derivatives.get("flusso_futures") if isinstance(derivatives, dict) else None,
         moment)
+    futures_markets=kdd_futures_flow.markets_at_read(
+        derivatives.get("mercati") if isinstance(derivatives,dict) else None,
+        [r.get("token") for r in rows+(pkt.get("opportunita_esterne_scanner") or [])],moment)
     # Same public evidence reinterpreted at actual GPT read; stale source
     # numbers are suppressed, all wallet/candidate identities remain present.
     import kdd_network_defi
@@ -1088,6 +1106,20 @@ def read_context(bundle, *, now=None, expected_sha256=None):
             economics=economic_read)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise BridgeError("Evidenze on-chain/DeFi non verificabili") from exc
+    spot_holdings=[]
+    raw=(multifonte.get("flussi_spot_patrimonio") if isinstance(multifonte,dict) else None) or []
+    for i,r in enumerate(rows):
+        tech=r.get("analisi_4tf") or {}
+        base={"indice":i,"token":r.get("token"),"stato":"NON_ACQUISITO"}
+        if isinstance(raw,list) and i<len(raw):
+            observed=raw[i]
+            if (isinstance(observed,dict) and observed.get("indice")==i
+                    and observed.get("token")==r.get("token")
+                    and observed.get("coppia")==tech.get("coppia") and tech.get("coppia")
+                    and observed.get("pair_key")==tech.get("pair_key") and tech.get("pair_key")):
+                base.update(coppia=tech["coppia"],pair_key=tech["pair_key"],stato=observed.get("stato"),
+                            flusso=spot_flow_at_read(observed.get("flusso"),moment,market_status["stato"]=="RECENTE"))
+        spot_holdings.append(base)
     scanner_read=scanner_candidates_at_read(
         pkt.get("opportunita_esterne_scanner") or [],snapshot=snap,moment=moment,
         multifonte=multifonte)
@@ -1100,6 +1132,8 @@ def read_context(bundle, *, now=None, expected_sha256=None):
             "candidati_scanner_alla_lettura":scanner_read,
             "evidenze_economiche_alla_lettura": economic_read,
             "flusso_futures_alla_lettura": futures_at_read,
+            "mercati_futures_alla_lettura": futures_markets,
+            "flussi_spot_patrimonio_alla_lettura":spot_holdings,
             "rete_defi_alla_lettura": network_at_read,
             "circolazione_capitale_vs_spot": capital_market_context(
                 network_at_read, rows, observations),

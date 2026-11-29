@@ -366,3 +366,295 @@ def at_read(source, now):
     except (ValueError, KeyError, TypeError, OverflowError, ArithmeticError):
         return {"strumento": SYMBOL, "stato": "NON_VERIFICATO",
                 "motivo": "Formato o provenienza non verificabile"}
+
+# KDD-15/16: one shared public catalog/ticker, bounded contract analytics.
+# Do not infer contract availability by constructing symbols from spot tickers.
+CHARTS = "https://futures.kraken.com/api/charts/v1/analytics/"
+MULTI_VERSION = "KDD_FUTURES_MARKETS_V1"
+METRICS = ("open-interest", "cvd", "liquidation-volume", "trade-volume")
+DEEP_LIMIT = 4
+MULTI_LIMIT = "Kraken perpetual USD pubblici; non esposizione del conto, accesso personale, leva globale o heatmap di liquidazioni future."
+
+
+def _asset(token):
+    import re
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,19}", token):
+        raise ValueError("asset non valido")
+    return {"XBT":"BTC","XXBT":"BTC","XDG":"DOGE","XXDG":"DOGE"}.get(token, token)
+
+
+def _contract(row):
+    import re
+    symbol = row.get("symbol")
+    base = row.get("base")
+    if (not isinstance(symbol,str) or not re.fullmatch(r"PF_[A-Z0-9]{2,32}",symbol)
+            or row.get("type") != "flexible_futures" or row.get("quote") != "USD"
+            or row.get("pair") != str(base)+":USD" or row.get("tradeable") is not True
+            or row.get("suspended") is not False or row.get("isExpired") is not False):
+        raise ValueError("contratto non riconciliato")
+    return {"strumento":symbol,"token":_asset(base),"base":base,"quote":"USD",
+            "pair":row["pair"],"tipo":row["type"],
+            "contract_size":str(_number(row.get("contractSize"),positive=True)),
+            "tick_size":str(_number(row.get("tickSize"),positive=True)),
+            "isin":row.get("isin") if isinstance(row.get("isin"),str) else None}
+
+
+def _ticker_multi(ticker, contract, observed, now):
+    if (ticker.get("symbol")!=contract["strumento"]
+            or not isinstance(ticker.get("pair"),str) or ticker["pair"].count(":")!=1
+            or _asset(ticker["pair"].split(":")[0])!=contract["token"] or ticker["pair"].split(":")[1]!="USD"
+            or ticker.get("tag")!="perpetual" or ticker.get("suspended") is not False):
+        raise ValueError("ticker estraneo")
+    last=_date(ticker["lastTime"])
+    if last>observed or not _fresh(observed,now):
+        raise ValueError("ticker scaduto o incoerente")
+    mark=_number(ticker["markPrice"],positive=True)
+    index=_number(ticker["indexPrice"],positive=True)
+    return {"stato":"OSSERVATO","osservato_utc":_stamp(observed),"ultimo_trade_utc":_stamp(last),
+            "open_interest_grezzo":str(_number(ticker["openInterest"])),
+            "mark_usd":str(mark),"index_usd":str(index),
+            "basis_mark_index_pct":str((100*(mark/index-1)).quantize(Decimal("0.000001"))),
+            "volume_quote_24h_usd":str(_number(ticker["volumeQuote"])),
+            "funding_rate_grezzo":str(_number(ticker["fundingRate"],signed=True)),
+            "funding_previsione_grezza":str(_number(ticker["fundingRatePrediction"],signed=True)),
+            "funding_relativo_grezzo":str(_funding_value(ticker["relativeFundingRate"])),
+            "funding_relativo_previsione_grezza":str(_funding_value(ticker["relativeFundingRatePrediction"])),
+            "unita_oi":"Valore grezzo API, non nozionale USD",
+            "unita_funding":"Assoluto USD per unita contrattuale per ora, relativo frazione per ora; non pagamento realizzato",
+            "fonte_unita_funding":"https://support.kraken.com/it/articles/perpetual-contract-specifications-for-clients-in-the-eea"}
+
+
+def _bars(metric, raw, end):
+    """Exact closed contiguous hourly buckets; no zero for absent observations."""
+    if not isinstance(raw,dict) or raw.get("errors"):
+        raise ValueError("analytics unavailable")
+    result=raw["result"]; stamps=result["timestamp"]; values=result["data"]
+    if (result.get("more") is not False or not isinstance(stamps,list)
+            or not 5<=len(stamps)<=25 or any(type(t) is not int or t%3600 for t in stamps)
+            or any(b-a!=3600 for a,b in zip(stamps,stamps[1:]))):
+        raise ValueError("serie non contigua")
+    idx=[i for i,t in enumerate(stamps) if t+3600<=end]
+    if len(idx)<5 or stamps[idx[-1]]+3600!=end:
+        raise ValueError("ultima barra chiusa assente")
+    rows=[]
+    if metric=="cvd":
+        buy=values.get("buy_volume",values.get("buyVolume"))
+        sell=values.get("sell_volume",values.get("sellVolume"))
+        cvd=values["cvd"]
+        if any(not isinstance(v,list) or len(v)!=len(stamps) for v in (buy,sell,cvd)):
+            raise ValueError("CVD shape")
+        for i in idx:
+            rows.append([stamps[i],str(_number(buy[i])),str(_number(sell[i])),str(_number(cvd[i],signed=True))])
+    else:
+        if not isinstance(values,list) or len(values)!=len(stamps):
+            raise ValueError("analytics shape")
+        for i in idx:
+            v=values[i]
+            if metric=="open-interest":
+                if not isinstance(v,list) or len(v)!=4:
+                    raise ValueError("OI shape")
+                v=v[-1]
+            rows.append([stamps[i],str(_number(v))])
+    return rows
+
+
+def _metric_summary(metric, rows, end):
+    if (not isinstance(rows,list) or not 5<=len(rows)<=24
+            or any(not isinstance(r,list) or len(r)!=(4 if metric=="cvd" else 2)
+                   or type(r[0]) is not int or r[0]%3600 for r in rows)
+            or any(b[0]-a[0]!=3600 for a,b in zip(rows,rows[1:]))
+            or rows[-1][0]+3600!=end):
+        raise ValueError("barre non verificabili")
+    vals=[[_number(v,signed=(metric=="cvd" and i==2)) for i,v in enumerate(r[1:])] for r in rows]
+    base={"stato":"OSSERVATO","fine_utc":_stamp(dt.datetime.fromtimestamp(end,UTC)),
+          "inizio_utc":_stamp(dt.datetime.fromtimestamp(rows[0][0],UTC)),
+          "n_barre_orarie":len(rows),"unita":"Unita grezza del contratto riportata da Kraken"}
+    if metric=="open-interest":
+        last,prev=vals[-1][0],vals[-5][0]
+        base.update(ultimo=str(last),quattro_ore_fa=str(prev),variazione_4h=str(last-prev),
+                    variazione_4h_pct=str((100*(last-prev)/prev).quantize(Decimal("0.0001"))) if prev else None)
+    elif metric=="cvd":
+        buy=sum(v[0] for v in vals[-4:]);sell=sum(v[1] for v in vals[-4:])
+        base.update(acquisti_4h=str(buy),vendite_4h=str(sell),delta_4h=str(buy-sell),
+                    cvd_ultimo=str(vals[-1][2]),cvd_quattro_ore_fa=str(vals[-5][2]),
+                    limite="Delta dalle quattro barre; CVD cumulativo dipende dall'inizio della serie")
+    else:
+        base.update(totale_4h=str(sum(v[0] for v in vals[-4:])),
+                    totale_finestra=str(sum(v[0] for v in vals)))
+    return base
+
+
+def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock=None):
+    """Shared ticker for every relevant asset; four detailed contracts per dossier.
+    Rotate the non-BTC slots across dossier requests using last selected contract.
+    No extra scheduled work; public observations only.
+    """
+    import urllib.parse
+    if request is None:
+        import decision_desk as desk
+        request=desk.request
+    clock=clock or (lambda:dt.datetime.now(UTC))
+    targets=[]
+    for t in ["BTC",*tokens,*candidates]:
+        try:
+            value=_asset(t)
+            if value not in targets:targets.append(value)
+        except ValueError:continue
+    targets=targets[:100]
+    result={"schema":MULTI_VERSION,"limite":MULTI_LIMIT,"richieste":0,
+            "budget":2+5*DEEP_LIMIT,"righe":[],"ultimo_approfondito":None}
+    def call(endpoint):
+        result["richieste"]+=1
+        return _read(endpoint,request)
+    try:
+        catalogue=call("instruments")
+        cat_time=_server_time(catalogue,_moment(clock()))
+        tickers=call("tickers")
+        tick_time=_server_time(tickers,_moment(clock()))
+        if not _fresh(cat_time,_moment(clock())):
+            raise ValueError("catalogo scaduto")
+        if not isinstance(catalogue.get("instruments"),list) or not isinstance(tickers.get("tickers"),list):
+            raise ValueError("catalogo o ticker assenti")
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
+        result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
+        return result
+    eligible={}
+    for raw in catalogue["instruments"]:
+        try:
+            row=_contract(raw)
+            eligible.setdefault(row["token"],[]).append(row)
+        except (ValueError,TypeError,AttributeError,ArithmeticError):
+            continue
+    for token in targets:
+        matches=eligible.get(token,[])
+        row={"token":token,"stato":"CONTRATTO_NON_TROVATO" if not matches else "IDENTITA_AMBIGUA"}
+        if len(matches)==1:
+            contract=matches[0];symbol=contract["strumento"]
+            if sum(isinstance(r,dict) and r.get("symbol")==symbol for r in catalogue["instruments"])==1:
+                row.update(stato="CATALOGO_OSSERVATO",contratto=contract,catalogo_utc=_stamp(cat_time))
+                tt=[t for t in tickers["tickers"] if isinstance(t,dict) and t.get("symbol")==symbol]
+                try:
+                    if len(tt)!=1:raise ValueError("ticker non univoco")
+                    row["ticker"]=_ticker_multi(tt[0],contract,tick_time,_moment(clock()))
+                except (ValueError,TypeError,KeyError,ArithmeticError):
+                    row["ticker"]={"stato":"NON_VERIFICATO"}
+                row["approfondimento"]={"stato":"RINVIATO_BUDGET"}
+        result["righe"].append(row)
+    valid=[r for r in result["righe"] if r.get("contratto")]
+    others=[r for r in valid if r["token"]!="BTC"]
+    cursor=previous.get("ultimo_approfondito") if isinstance(previous,dict) else None
+    idx=next((i+1 for i,r in enumerate(others) if r["token"]==cursor),0)
+    rotated=others[idx:]+others[:idx]
+    selected=[r for r in valid if r["token"]=="BTC"]
+    selected+=rotated[:DEEP_LIMIT-len(selected)]
+    if any(r["token"]!="BTC" for r in selected):
+        result["ultimo_approfondito"]=selected[-1]["token"]
+    end=int(_moment(clock()).timestamp())//3600*3600
+    for row in selected:
+        symbol=row["contratto"]["strumento"]
+        deep={"stato":"CAMPIONATO","strumento":symbol,"metriche":{}}
+        row["approfondimento"]=deep
+        for metric in METRICS:
+            url=CHARTS+symbol+"/"+metric+"?"+urllib.parse.urlencode(
+                {"since":end-86400,"to":end,"interval":3600})
+            try:
+                result["richieste"]+=1
+                raw=json.loads(request(url,timeout=13).decode("utf-8"))
+                bars=_bars(metric,raw,end)
+                deep["metriche"][metric]={"fonte":url,"barre":bars,**_metric_summary(metric,bars,end)}
+            except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
+                deep["metriche"][metric]={"stato":"NON_DISPONIBILE","fonte":url}
+        try:
+            raw=call("history?symbol="+symbol)
+            deep["esecuzioni"]=_history(raw,_moment(clock()))
+        except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
+            deep["esecuzioni"]={"stato":"NON_DISPONIBILE"}
+    return result
+
+
+class HistoricalTicker(ValueError):
+    pass
+
+
+def markets_at_read(source, tokens, now):
+    """Keep public data attributable to the requested universe and actual read time."""
+    moment=_moment(now)
+    allowed={"BTC"}
+    for t in tokens:
+        try:allowed.add(_asset(t))
+        except ValueError:continue
+    if not isinstance(source,dict) or source.get("schema")!=MULTI_VERSION:
+        return {"schema":MULTI_VERSION,"stato":"NON_ACQUISITO","righe":[],"limite":MULTI_LIMIT}
+    rows=source.get("righe")
+    if (not isinstance(rows,list) or len(rows)>100 or type(source.get("richieste")) is not int
+            or not 0<=source["richieste"]<=2+5*DEEP_LIMIT):
+        return {"schema":MULTI_VERSION,"stato":"NON_VERIFICATO","righe":[],"limite":MULTI_LIMIT}
+    output=[];seen=set()
+    for original in rows:
+        if not isinstance(original,dict) or original.get("token") not in allowed or original["token"] in seen:
+            continue
+        token=original["token"];seen.add(token)
+        row={"token":token,"stato":original.get("stato")}
+        try:
+            c=original["contratto"]
+            # Contract metadata is the public catalog observation, not a private eligibility check.
+            import re
+            symbol=c["strumento"]
+            if (c["token"]!=token or _asset(c["base"])!=token or c["quote"]!="USD"
+                    or c["pair"]!=c["base"]+":USD" or c["tipo"]!="flexible_futures"
+                    or not re.fullmatch(r"PF_[A-Z0-9]{2,32}",symbol)):
+                raise ValueError("identita")
+            _number(c["contract_size"],positive=True);_number(c["tick_size"],positive=True)
+            cat=_date(original["catalogo_utc"])
+            if cat>moment:raise ValueError("future catalogue")
+            row.update(contratto=c,catalogo_utc=_stamp(cat))
+            ticker=original.get("ticker",{})
+            try:
+                observed=_date(ticker["osservato_utc"])
+                if ticker.get("stato")=="SCADUTO" and observed<=moment and not _fresh(observed,moment):
+                    raise HistoricalTicker("historical ticker")
+                if ticker.get("stato")!="OSSERVATO":raise ValueError("ticker status")
+                if observed>moment or _date(ticker["ultimo_trade_utc"])>observed:raise ValueError("clock")
+                for field in ("mark_usd","index_usd"): _number(ticker[field],positive=True)
+                for field in ("open_interest_grezzo","volume_quote_24h_usd"): _number(ticker[field])
+                for field in ("funding_rate_grezzo","funding_previsione_grezza"):
+                    _number(ticker[field],signed=True)
+                for field in ("funding_relativo_grezzo","funding_relativo_previsione_grezza"):
+                    _funding_value(ticker[field])
+                expected=(100*(_number(ticker["mark_usd"])/_number(ticker["index_usd"])-1)).quantize(Decimal("0.000001"))
+                if _number(ticker["basis_mark_index_pct"],signed=True)!=expected:raise ValueError("basis")
+                row["ticker"]=ticker if _fresh(observed,moment) else {"stato":"SCADUTO","osservato_utc":_stamp(observed)}
+            except HistoricalTicker:
+                row["ticker"]={"stato":"SCADUTO","osservato_utc":_stamp(observed)}
+            except (ValueError,TypeError,KeyError,ArithmeticError):
+                row["ticker"]={"stato":"NON_VERIFICATO"}
+            deep=original.get("approfondimento",{})
+            if deep.get("stato")=="RINVIATO_BUDGET":
+                row["approfondimento"]={"stato":"RINVIATO_BUDGET"}
+            elif deep.get("strumento")==symbol:
+                out={"stato":"CAMPIONATO","strumento":symbol,"metriche":{}}
+                row["approfondimento"]=out
+                for metric in METRICS:
+                    src=deep.get("metriche",{}).get(metric,{})
+                    try:
+                        end=int(_date(src["fine_utc"]).timestamp())
+                        if src.get("stato")=="SCADUTO" and moment.timestamp()-end>3600:
+                            out["metriche"][metric]={"stato":"SCADUTO","fine_utc":src["fine_utc"]}
+                            continue
+                        if not src["fonte"].startswith(CHARTS+symbol+"/"+metric+"?"):raise ValueError("fonte")
+                        summary=_metric_summary(metric,src["barre"],end)
+                        if any(src.get(k)!=v for k,v in summary.items()):raise ValueError("totale")
+                        if end>moment.timestamp():raise ValueError("future bar")
+                        out["metriche"][metric]=src if moment.timestamp()-end<=3600 else {"stato":"SCADUTO","fine_utc":src["fine_utc"]}
+                    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+                        out["metriche"][metric]={"stato":"NON_DISPONIBILE"}
+                try:
+                    out["esecuzioni"]=_read_history(deep.get("esecuzioni"),moment)
+                except (ValueError,TypeError,KeyError,ArithmeticError):
+                    out["esecuzioni"]={"stato":"NON_VERIFICATO"}
+        except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+            if original.get("contratto") is not None:row={"token":token,"stato":"NON_VERIFICATO"}
+        output.append(row)
+    return {"schema":MULTI_VERSION,"stato":"EVIDENZE_CON_LIMITI","righe":output,
+            "richieste":source["richieste"],"budget":2+5*DEEP_LIMIT,
+            "ultimo_approfondito":source.get("ultimo_approfondito"),"limite":MULTI_LIMIT}

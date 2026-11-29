@@ -530,6 +530,79 @@ class FuturesFlowTests(unittest.TestCase):
         self.assertEqual(bridge.read_context(old, now=moment)
                          ["flusso_futures_alla_lettura"]["stato"], "NON_VERIFICATO")
 
+    def test_multicontract_public_catalog_rotation_series_and_reader(self):
+        import copy
+        import urllib.parse
+        calls=[]
+        now=self.now
+        end=int(now.timestamp())//3600*3600
+        stamp=(now-dt.timedelta(seconds=2)).isoformat()
+        tokens=["BTC","SOL","ADA","ETH","DOGE"]
+        symbols={t:"PF_"+("XBT" if t=="BTC" else t)+"USD" for t in tokens}
+        contracts=[dict(symbol=symbols[t],base=t,quote="USD",pair=t+":USD",
+                       type="flexible_futures",tradeable=True,suspended=False,isExpired=False,
+                       contractSize=1,tickSize=0.01) for t in tokens]
+        ticker=[dict(symbol=symbols[t],pair=("XBT" if t=="BTC" else t)+":USD",
+                     tag="perpetual",suspended=False,lastTime=stamp,markPrice=101,indexPrice=100,
+                     openInterest=1000,volumeQuote=5000,fundingRate=1.55 if t=="BTC" else .002,
+                     fundingRatePrediction=2 if t=="BTC" else .003,
+                     relativeFundingRate=.00002,relativeFundingRatePrediction=.00003) for t in tokens]
+        stamps=list(range(end-24*3600,end+3600,3600))
+        def request(url,timeout=13):
+            calls.append(url)
+            if url.endswith("/instruments"):payload={"result":"success","serverTime":stamp,"instruments":contracts}
+            elif url.endswith("/tickers"):payload={"result":"success","serverTime":stamp,"tickers":ticker}
+            elif "/history?" in url:payload={"result":"success","serverTime":stamp,"history":[
+                {"time":stamp,"price":100,"size":2,"type":"liquidation","trade_id":1}]}
+            else:
+                metric=urllib.parse.urlparse(url).path.split("/")[-1]
+                if metric=="open-interest":data=[[100+i]*4 for i in range(len(stamps))]
+                elif metric=="cvd":data={"buy_volume":[3]*len(stamps),"sell_volume":[1]*len(stamps),"cvd":list(range(len(stamps)))}
+                else:data=[2]*len(stamps)
+                payload={"result":{"timestamp":stamps,"more":False,"data":data}}
+            return json.dumps(payload).encode()
+        source=flow.collect_markets(tokens[1:]+["UNKNOWN"],request=request,clock=lambda:now)
+        self.assertEqual(len(calls),22)
+        self.assertEqual(source["richieste"],22)
+        read=flow.markets_at_read(source,tokens+["UNKNOWN"],now)
+        rows={r["token"]:r for r in read["righe"]}
+        self.assertEqual(rows["BTC"]["ticker"]["funding_rate_grezzo"],"1.55")
+        self.assertEqual(rows["BTC"]["ticker"]["funding_relativo_grezzo"],"0.00002")
+        m=rows["SOL"]["approfondimento"]["metriche"]
+        self.assertEqual(m["open-interest"]["variazione_4h"],"4")
+        self.assertEqual(m["open-interest"]["ultimo"],"123")
+        self.assertEqual(m["cvd"]["delta_4h"],"8")
+        self.assertEqual(m["liquidation-volume"]["totale_4h"],"8")
+        self.assertEqual(m["trade-volume"]["n_barre_orarie"],24)
+        self.assertEqual(rows["UNKNOWN"]["stato"],"CONTRATTO_NON_TROVATO")
+        self.assertEqual(flow.markets_at_read(read,tokens+["UNKNOWN"],now),read)
+        stale=flow.markets_at_read(read,tokens+["UNKNOWN"],now+dt.timedelta(hours=2))
+        self.assertEqual(stale["righe"][0]["ticker"]["stato"],"SCADUTO")
+        self.assertNotIn("funding_rate_grezzo",stale["righe"][0]["ticker"])
+        self.assertEqual(stale["righe"][0]["approfondimento"]["metriche"]["cvd"]["stato"],"SCADUTO")
+        self.assertEqual(flow.markets_at_read(stale,tokens+["UNKNOWN"],now+dt.timedelta(hours=2)),stale)
+        bad=copy.deepcopy(source)
+        bad["righe"][0]["approfondimento"]["metriche"]["cvd"]["delta_4h"]="999"
+        self.assertEqual(flow.markets_at_read(bad,tokens,now)["righe"][0]["approfondimento"]["metriche"]["cvd"]["stato"],"NON_DISPONIBILE")
+        bad=copy.deepcopy(source)
+        bad["righe"][0]["contratto"]["base"]="ETH"
+        self.assertEqual(flow.markets_at_read(bad,tokens,now)["righe"][0]["stato"],"NON_VERIFICATO")
+        rotated=flow.collect_markets(tokens[1:],previous=source,request=request,clock=lambda:now)
+        self.assertEqual(rotated["righe"][4]["approfondimento"]["stato"],"CAMPIONATO")
+        self.assertEqual(rotated["richieste"],22)
+        self.assertEqual(flow.markets_at_read(source,["BTC"],now)["righe"][0]["token"],"BTC")
+        self.assertEqual(len(flow.markets_at_read(source,["BTC"],now)["righe"]),1)
+
+    def test_multicontract_rejects_gaps_and_ongoing_bars(self):
+        end=int(self.now.timestamp())//3600*3600
+        stamps=list(range(end-6*3600,end+3600,3600))
+        raw={"result":{"timestamp":stamps,"more":False,"data":[1]*7}}
+        rows=flow._bars("liquidation-volume",raw,end)
+        self.assertEqual(len(rows),6)
+        raw["result"]["timestamp"][1]+=60
+        with self.assertRaises(ValueError):
+            flow._bars("liquidation-volume",raw,end)
+
 
 if __name__ == "__main__":
     unittest.main()
