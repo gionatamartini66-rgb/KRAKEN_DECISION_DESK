@@ -65,6 +65,125 @@ class DeskTests(unittest.TestCase):
             'OUT': {'c':['3'],'o':'3','a':['3'],'b':['2.99'],'v':['8','90']}
         }
         self.now=dt.datetime(2026,10,16,12,tzinfo=dt.timezone.utc)
+    def test_usdc_operating_currency_selects_native_and_preserves_native_volume(self):
+        import mercati_spot as multi
+        def ticker(p,b,a,vol):
+            return dict(c=[str(p)],o=str(p),b=[str(b)],a=[str(a)],v=["1",str(vol)])
+        pairs={k:{"wsname":n,"status":"online"} for k,n in {
+            "EU":"EUR/USD","CE":"USDC/EUR","CU":"USDC/USD",
+            "AE":"AAA/EUR","AU":"AAA/USD","AC":"AAA/USDC",
+            "BU":"BBB/USD","BE":"BBB/EUR"}.items()}
+        t={"EU":ticker(1.25,1.249,1.251,1e6),
+           "CE":ticker(.8,.799,.801,1e6),
+           "CU":ticker(1,.99,1.01,1e6),
+           "AE":ticker(8,7.99,8.01,2e5),"AU":ticker(10,9.99,10.01,3e5),
+           "AC":ticker(10,9.99,10.01,1e5),
+           "BU":ticker(10,9.9,10.1,3e5),"BE":ticker(8,7.99,8.01,2e5)}
+        rows,_=multi.assemble(pairs,t,max_spread=3)
+        a=rows["AAA"];b=rows["BBB"]
+        self.assertEqual(a["pair_key"],"AC")
+        self.assertEqual(a["percorso_usdc"]["tipo"],"NATIVA")
+        self.assertEqual(b["pair_key"],"BU")
+        self.assertEqual(b["percorso_usdc"]["tipo"],"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO")
+        self.assertAlmostEqual(b["percorso_usdc"]["bid_usdc"],9.9/1.01)
+        self.assertAlmostEqual(b["percorso_usdc"]["ask_usdc"],10.1/.99)
+        self.assertEqual(b["percorso_usdc"]["pair_keys"],["BU","CU"])
+        self.assertEqual(b["n_coppie"],2)
+        self.assertAlmostEqual(b["volume_token_kraken_eur_stimato"],4e6)
+        # A listed but unobserved native USDC market must not be called synthetic.
+        pairs["BC"]={"wsname":"BBB/USDC","status":"online"}
+        rows,_=multi.assemble(pairs,t,max_spread=3)
+        self.assertEqual(rows["BBB"]["percorso_usdc"]["tipo"],"NON_VERIFICABILE")
+        # A weak native USDC series doesn't disable a liquid USD reference.
+        t["AC"]=ticker(10,9.99,10.01,1)
+        rows,_=multi.assemble(pairs,t,max_spread=3)
+        self.assertEqual(rows["AAA"]["pair_key"],"AU")
+        self.assertEqual(rows["AAA"]["percorso_usdc"]["tipo"],"NATIVA")
+
+    def test_usdc_canonical_market_collision_before_ticker_filter(self):
+        import patrimonio_4tf as four
+        import decision_desk as desk
+        import mercati_spot as multi
+        def ticker(price):
+            return {"b":[str(price)],"a":[str(price)],"c":[str(price)],
+                    "o":str(price),"v":["1","1000000"]}
+        for left,right,token in (("XBT","BTC","BTC"),("XXDG","XDG","DOGE")):
+            with self.subTest(token=token):
+                pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in {
+                    "A1":left+"/USDC","A2":right+"/USDC","AE":left+"/EUR",
+                    "CE":"USDC/EUR","BE":"BBB/EUR"}.items()}
+                ticks={k:ticker(v) for k,v in {"A1":100,"A2":200,"AE":90,"CE":.9,"BE":10}.items()}
+                catalog={k:{"pair_key":k,"pair":m["wsname"],"base":m["wsname"].split("/")[0],
+                            "quote":m["wsname"].split("/")[1]} for k,m in pairs.items()}
+                for missing in (False,True):
+                    sample=dict(ticks)
+                    if missing:sample.pop("A2")
+                    rows,_=multi.assemble(pairs,sample)
+                    self.assertNotIn(token,rows)
+                    self.assertIn("BBB",rows)
+                    self.assertEqual(four.select_pair(token,catalog)[1],"COPPIA_AMBIGUA")
+                    # An independently unambiguous EUR valuation remains valid.
+                    self.assertEqual(desk.market_pairs_and_ticker(pairs,sample)[token]["pair_key"],"AE")
+                pairs["A2"]["status"]="cancel_only"
+                rows,_=multi.assemble(pairs,ticks)
+                self.assertEqual(rows[token]["n_coppie"],2)
+                self.assertEqual(rows[token]["percorso_usdc"]["pair_keys"],["A1"])
+                # Separate real EUR identity collision must not choose a winner.
+                pairs["E2"]={"wsname":right+"/EUR","status":"online"}
+                ticks["E2"]=ticker(200)
+                self.assertNotIn(token,desk.market_pairs_and_ticker(pairs,ticks))
+                self.assertNotIn(token,multi.assemble(pairs,ticks)[0])
+                self.assertIn("BBB",multi.assemble(pairs,ticks)[0])
+
+    def test_usdc_cross_cost_one_fee_per_direction_and_depth(self):
+        import costi_spot as costs
+        route={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+               "coppia_operativa":"AAA/USDC","mercati_sottostanti":["AAA/USD","USDC/USD"]}
+        book={"bids":[["10","1000"]],"asks":[["10","1000"]]}
+        fx={"bids":[["1","1000"]],"asks":[["1","1000"]]}
+        rates={"USDC":{"eur":.8}}
+        result=costs.simulate_synthetic_usdc(route,{"AAA/USD":book},{"USDC/USD":fx},
+                                             rates,80,crypto_fee=.01)
+        self.assertAlmostEqual(result["ritorno_eur"],80*.99**2)
+        self.assertEqual(result["n_conversioni"],0)
+        self.assertEqual(result["n_gambe_interne"],4)
+        self.assertEqual(result["modalita_ingresso"],"taker")
+        self.assertEqual(result["modalita_uscita"],"taker")
+        self.assertTrue(result["esecuzione_condizionale"])
+        # Opposite FX orientation is the same economic route.
+        reverse=dict(route,mercati_sottostanti=["AAA/USD","USD/USDC"])
+        rev=costs.simulate_synthetic_usdc(reverse,{"AAA/USD":book},{"USD/USDC":fx},
+                                          rates,80,crypto_fee=.01)
+        self.assertAlmostEqual(rev["ritorno_eur"],result["ritorno_eur"])
+        for bad in ({"bids":[["1","5"]],"asks":[["1","5"]]},
+                    {"bids":[["1","1000"],["1","1000"]],"asks":[["1","1000"]]},
+                    {"bids":[["1.1","1000"]],"asks":[["1","1000"]]}):
+            with self.assertRaises(ValueError):
+                costs.simulate_synthetic_usdc(route,{"AAA/USD":book},{"USDC/USD":bad},rates,80)
+
+    def test_usdc_route_consumer_freshness_and_identity(self):
+        from scripts import kdd_wallet_packet_g0 as packet
+        route={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+               "coppia_operativa":"AAA/USDC","mercati_sottostanti":["AAA/USD","USDC/USD"],
+               "pair_keys":["AAUSD","USDCUSD"],"bid_usdc":9.9,"ask_usdc":10.1,
+               "spread_pct":200*(10.1-9.9)/(10.1+9.9)}
+        now=self.now
+        first=packet.usdc_route_at_read("AAA",route,now.isoformat(),now)
+        self.assertEqual(first["tipo"],route["tipo"])
+        self.assertEqual(first["freschezza"],"RECENTE")
+        self.assertIsNotNone(first["bid_usdc"])
+        self.assertEqual(first["accesso_conto"],"NON_VERIFICATO")
+        old=packet.usdc_route_at_read("AAA",first,first["osservato_utc"],
+                                     now+dt.timedelta(hours=2))
+        self.assertEqual(old["freschezza"],"DA_AGGIORNARE")
+        self.assertIsNone(old["bid_usdc"])
+        for bad in (dict(route,coppia_operativa="BBB/USDC"),
+                    dict(route,mercati_sottostanti=["AAA/USD","USDC/EUR"]),
+                    dict(route,pair_keys=["AAUSD","AAUSD"]),
+                    dict(route,spread_pct=0)):
+            self.assertEqual(packet.usdc_route_at_read("AAA",bad,now.isoformat(),now)["tipo"],
+                             "NON_VERIFICABILE")
+
     def test_checkpoint_documentato(self):
         # Sul checkout pubblico manca la configurazione privata. Qui NON
         # inventiamo il checkpoint locale: il test deve eseguirsi sul Samsung.
@@ -1133,13 +1252,65 @@ class DeskTests(unittest.TestCase):
              for k in range(40)]
         source={"markets":{x:{"pair_key":x+"EUR","pair":x+"/EUR"}
                            for x in ("BTC","ETH","SUI","BNB")}}
-        with mock.patch.object(dtc.desk,"kraken",return_value={"X":raw}) as api, \
+        pairs={x+"EUR":{"status":"online","wsname":x+"/EUR","altname":x+"ALIAS"}
+               for x in ("BTC","ETH","SUI","BNB")}
+        with mock.patch.object(dtc.desk,"kraken",side_effect=lambda endpoint,**kw:
+                              {pairs[kw["pair"]]["altname"]:raw,"last":0}) as api, \
              mock.patch.object(dtc.time,"sleep"):
-            out=dtc.recupera_4h(source,[],start+40*14400)
+            out=dtc.recupera_4h(source,[],start+40*14400,asset_pairs=pairs)
         self.assertEqual(list(out),["BTC","ETH","SUI","BNB"])
         self.assertTrue(all(out[k]["stato"]=="OK" for k in out))
         self.assertEqual(api.call_count,4)
         self.assertTrue(all(x.kwargs["interval"]==240 for x in api.call_args_list))
+
+    def test_rt86_ohlc_wrong_market_rejected_before_dossier_and_scanner(self):
+        import dossier_trade as dtc
+        import serve, ricerca_setup as scanner, patrimonio_4tf as four
+        from unittest import mock
+        start=1800000000//14400*14400
+        bars=[[start+k*14400,100,105,95,100,100,10] for k in range(160)]
+        pairs={"SUIUSD":{"status":"online","wsname":"SUI/USD","altname":"SUIXUSD"},
+               "ETHUSD":{"status":"online","wsname":"ETH/USD"}}
+        source={"mercati_analisi":{"SUI":{"pair_key":"SUIUSD","pair":"SUI/USD"}}}
+        catalog=serve.spot_catalog(lambda _:pairs)
+        bad=lambda *a,**k:{"ETHUSD":bars,"last":0}
+        with mock.patch.object(dtc.desk,"kraken",side_effect=bad),mock.patch.object(dtc.time,"sleep"):
+            out=dtc.recupera_4h(source,[],start+160*14400,asset_pairs=pairs)
+        self.assertEqual(out["SUI"]["stato"],"NON_DISPONIBILE")
+        self.assertNotIn("serie_ohlcv_chiuse",out["SUI"])
+        for payload in ({"ETHUSD":bars},{"SUIUSD":bars,"ETHUSD":bars}):
+            with self.assertRaises(serve.KrakenPairMismatch):
+                serve.verified_ohlc_fetch(lambda *a,**k:payload,catalog,"OHLC",pair="SUIUSD",interval=1440)
+        markets={"SUI":{"token":"SUI","pair":"SUI/USD","pair_key":"SUIUSD",
+                        "volume_24h_eur_stimato":1000000,"spread_pct":.1,
+                        "var_oggi_utc_pct":5,"prezzo_eur":2}}
+        with mock.patch.object(scanner.time,"sleep"):
+            _,coverage,cache=scanner.scan(markets,{},lambda endpoint,**kw:
+                serve.verified_ohlc_fetch(bad,catalog,endpoint,**kw),start+160*14400)
+        self.assertNotIn("SUIUSD",cache)
+        self.assertEqual(coverage["analizzati"],0)
+        good=lambda *a,**k:{"SUIXUSD":bars,"last":0}
+        with mock.patch.object(dtc.desk,"kraken",side_effect=good),mock.patch.object(dtc.time,"sleep"):
+            out=dtc.recupera_4h(source,[],start+160*14400,asset_pairs=pairs)
+        self.assertEqual(out["SUI"]["stato"],"OK")
+        self.assertEqual(out["SUI"]["pair_key"],"SUIUSD")
+        now=dtc.dt.datetime.fromtimestamp(start+160*14400,dtc.dt.timezone.utc)
+        self.assertIsNotNone(four.from_old_4h(out["SUI"],catalog["SUIUSD"],now))
+        self.assertIsNone(four.from_old_4h(dict(out["SUI"],pair_key="ETHUSD"),catalog["SUIUSD"],now))
+
+    def test_rt86_native_cost_producer_binds_each_actual_book(self):
+        import costi_spot as cost
+        book={"bids":[["10","10000"]],"asks":[["10.1","10000"]]}
+        fx={"EUR/USD":{"bids":[["1","10000"]],"asks":[["1.001","10000"]]}}
+        times={"SUI/USD":"2026-11-29T16:00:00+00:00","EUR/USD":"2026-11-29T15:39:00+00:00"}
+        rows=cost.compare_for_token([{"pair":"SUI/USD"}],{"SUI/USD":book},fx,
+             {"EUR":{"eur":1},"USD":{"eur":1}},book_times=times)
+        self.assertEqual(rows[0]["osservato_utc"],times["EUR/USD"])
+        self.assertEqual(rows[0]["mercati_sottostanti"],["EUR/USD","SUI/USD"])
+        self.assertEqual(rows[0]["orari_book_utc"],[times["EUR/USD"],times["SUI/USD"]])
+        incomplete=cost.compare_for_token([{"pair":"SUI/USD"}],{"SUI/USD":book},fx,
+             {"EUR":{"eur":1},"USD":{"eur":1}},book_times={"SUI/USD":times["SUI/USD"]})
+        self.assertNotIn("costo_roundtrip_eur",incomplete[0])
 
     def test_gpt_mobile_first_summary_before_details(self):
         import piano_gpt as pg

@@ -9,6 +9,7 @@ Non verifica la negoziabilità sul conto dell'utente e non calcola fee reali.
 from collections import defaultdict
 
 QUOTES = {"EUR", "USD", "USDC"}
+ANALYSIS_QUOTES = ("USDC", "USD", "EUR")
 EXCLUDE_BASE = {
     "EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "SGD",
     "USDC", "USDT", "EURC", "DAI", "RLUSD", "PYUSD", "ZCHF",
@@ -17,7 +18,31 @@ EXCLUDE_BASE = {
     # Prodotti tokenizzati gold/commodities restano fuori dal radar spot.
     "PAXG", "XAUT",
 }
-ALIASES = {"XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE"}
+ALIASES = {"XBT": "BTC", "XXBT": "BTC", "XDG": "DOGE", "XXDG": "DOGE"}
+
+
+def canonical_base(value):
+    return ALIASES.get(value, value)
+
+
+def canonical_market_identity(base, quote):
+    """Identity of a native book after only documented Kraken aliases."""
+    return canonical_base(base), quote
+
+
+def market_identity_conflicts(pairs):
+    """Count catalogue identities before any ticker/FX/volume filter."""
+    owners=defaultdict(list)
+    for key,meta in pairs.items():
+        if (not isinstance(meta,dict) or meta.get("status")!="online"
+                or not isinstance(key,str) or ".d" in key.lower()):
+            continue
+        name=meta.get("wsname")
+        if not isinstance(name,str) or name.count("/")!=1:
+            continue
+        base,quote=name.split("/")
+        owners[canonical_market_identity(base.upper(),quote)].append(key)
+    return {identity for identity,keys in owners.items() if len(keys)>1}
 
 
 def num(value):
@@ -39,10 +64,14 @@ def ticker_mid(ticker):
 def eur_per_quote(pairs, tickers):
     """Richiediamo cambi diretti Kraken; niente ipotesi di parità per USDC."""
     rates = {"EUR": {"eur": 1.0, "source": "EUR"}}
+    conflicts=market_identity_conflicts(pairs)
     for key, meta in pairs.items():
-        if meta.get("status") != "online":
+        if (not isinstance(meta,dict) or meta.get("status") != "online"
+                or not isinstance(key,str) or ".d" in key.lower()):
             continue
         w = meta.get("wsname", "")
+        if not isinstance(w,str) or w.count("/")!=1 or canonical_market_identity(*w.split("/")) in conflicts:
+            continue
         ticker = tickers.get(key)
         mid = ticker_mid(ticker)
         if not mid:
@@ -58,28 +87,128 @@ def eur_per_quote(pairs, tickers):
     return rates
 
 
+def analysis_reference(options, *, min_vol=None, max_spread=None):
+    """Select an actual native series, never a fabricated synthetic REST key.
+
+    Scanner quality filters take precedence over currency preference. Without
+    eligible rows retain the most liquid observed row (exploratory evidence).
+    The portfolio can use the same observed selection, or the quote order
+    when only a verified instrument catalogue is available.
+    """
+    if not options:
+        return None
+    if min_vol is None or max_spread is None:
+        return min(options, key=lambda p: ANALYSIS_QUOTES.index(p["quote"]))
+    good = [p for p in options if p["spread_pct"] <= max_spread
+            and p["volume_24h_eur_stimato"] >= min_vol]
+    if good:
+        return min(good, key=lambda p: (ANALYSIS_QUOTES.index(p["quote"]),
+                    -p["volume_24h_eur_stimato"], p["spread_pct"]))
+    spread_ok = [p for p in options if p["spread_pct"] <= max_spread]
+    return min(spread_ok or options,
+               key=lambda p: (-p["volume_24h_eur_stimato"], p["spread_pct"]))
+
+
+def usdc_route(options, native_usdc, fx_by_quote):
+    """Observed route candidates; cross rates are estimates, not Pro listings."""
+    by_quote = defaultdict(list)
+    for row in options:
+        by_quote[row["quote"]].append(row)
+    if len(native_usdc) > 1 or len(by_quote["USDC"]) > 1:
+        return {"tipo": "NON_VERIFICABILE", "motivo": "Identita USDC ambigua"}
+    if len(by_quote["USDC"]) == 1:
+        row = by_quote["USDC"][0]
+        return {"tipo": "NATIVA", "coppia_operativa": row["pair"],
+                "mercati_sottostanti": [row["pair"]],
+                "pair_keys": [row["pair_key"]],
+                "bid_usdc": row["bid"], "ask_usdc": row["ask"],
+                "spread_pct": row["spread_pct"], "accesso_conto": "NON_VERIFICATO"}
+    if native_usdc:
+        return {"tipo": "NON_VERIFICABILE", "motivo": "Coppia USDC nativa senza ticker valido"}
+    for quote in ("USD", "EUR"):
+        if len(by_quote[quote]) != 1 or len(fx_by_quote.get(quote, [])) != 1:
+            continue
+        row = by_quote[quote][0]
+        key, name, bid, ask = fx_by_quote[quote][0]
+        if not 0 < bid <= ask:
+            continue
+        if name.startswith(quote+"/"):
+            bid, ask = 1/ask, 1/bid
+        cross_bid, cross_ask = row["bid"]/ask, row["ask"]/bid
+        if not 0 < cross_bid <= cross_ask < float("inf"):
+            continue
+        return {"tipo": "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+                "coppia_operativa": row["pair"].split("/")[0]+"/USDC",
+                "mercati_sottostanti": [row["pair"], name],
+                "pair_keys": [row["pair_key"], key],
+                "bid_usdc": cross_bid, "ask_usdc": cross_ask,
+                "spread_pct": 200*(cross_ask-cross_bid)/(cross_ask+cross_bid),
+                "accesso_conto": "NON_VERIFICATO",
+                "limite": "Stima da due ticker nativi; non prova listing sintetico, routing Kraken o fill"}
+    return {"tipo": "NON_DISPONIBILE", "motivo": "Percorso USDC non osservabile"}
+
+
+def route_catalog(pairs, tickers):
+    """Index native and FX identities once per refresh, before ticker filtering."""
+    native = defaultdict(list)
+    fx = defaultdict(list)
+    for key, meta in pairs.items():
+        if (not isinstance(meta, dict) or meta.get("status") != "online"
+                or ".d" in key.lower()):
+            continue
+        name = meta.get("wsname")
+        if not isinstance(name, str) or name.count("/") != 1:
+            continue
+        base, quote = name.split("/")
+        token = ALIASES.get(base, base)
+        if quote == "USDC" and token not in EXCLUDE_BASE:
+            native[token].append(key)
+        for common in ("USD", "EUR"):
+            if name not in ("USDC/"+common, common+"/USDC"):
+                continue
+            t = tickers.get(key) or {}
+            bid = num((t.get("b") or [0])[0])
+            ask = num((t.get("a") or [0])[0])
+            fx[common].append((key, name, bid, ask))
+    return native, fx
+
+
+def checked_depth(raw, key, pair, catalog):
+    """Exact catalogue-bound Depth result; no first-entry fallback."""
+    meta=catalog.get(key)
+    if not isinstance(meta,dict) or meta.get("pair")!=pair or not isinstance(raw,dict):
+        raise ValueError("Identita Depth non verificata")
+    allowed={key}
+    if meta.get("altname"):
+        allowed.add(meta["altname"])
+    if len(raw)!=1 or next(iter(raw)) not in allowed:
+        raise ValueError("Risposta Depth di un altro mercato")
+    book=next(iter(raw.values()))
+    if not isinstance(book,dict):
+        raise ValueError("Depth non strutturata")
+    return book
+
+
 def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
     """Ritorna token→riga osservata e tassi. Somma solo coppie spot distinte."""
     rates = eur_per_quote(pairs, tickers)
     groups = defaultdict(list)
-    # Do not pick an arbitrary REST key if two AssetPairs entries claim the
-    # same display market. This ambiguity is reported by the audit function.
-    owners=defaultdict(list)
-    for key,meta in pairs.items():
-        if isinstance(meta,dict) and meta.get('status')=='online':
-            owners[meta.get('wsname')].append(key)
-    ambiguous={name for name,keys in owners.items() if len(keys)>1}
+    # Match the 4TF rule: a canonical token with a conflicting permitted
+    # native quote has no unambiguous analysis reference, even if one of the
+    # colliding tickers is missing. Other assets remain usable.
+    conflicts=market_identity_conflicts(pairs)
+    ambiguous_tokens={base for base,quote in conflicts if quote in QUOTES}
     for key, meta in pairs.items():
-        if not isinstance(meta,dict) or meta.get('wsname') in ambiguous:
+        if not isinstance(meta,dict):
             continue
         if meta.get("status") != "online" or ".d" in key.lower():
             continue
         name = meta.get("wsname", "")
-        if name.count("/") != 1:
+        if not isinstance(name,str) or name.count("/") != 1:
             continue
         base, quote = name.split("/")
-        base = ALIASES.get(base.upper(), base.upper())
-        if quote not in QUOTES or base in EXCLUDE_BASE or base == quote:
+        base = canonical_base(base.upper())
+        if quote not in QUOTES or base in EXCLUDE_BASE or base == quote or base in ambiguous_tokens:
             continue
         rate = rates.get(quote)
         t = tickers.get(key)
@@ -102,27 +231,17 @@ def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
             "eur_per_quote": rate["eur"], "conversione_fonte": rate["source"],
             "var_oggi_utc_pct": 100 * (price / opening - 1),
             "volume_24h_eur_stimato": volume_eur,
-            "spread_pct": spread,
+            "spread_pct": spread, "bid": bid, "ask": ask,
             "costo_min_quote": num(meta.get("costmin")),
             "quantita_min": num(meta.get("ordermin")),
         })
     result = {}
+    native_usdc, fx_by_quote = route_catalog(pairs, tickers)
     for token, options in groups.items():
-        # Scelta coppia di ANALISI: privilegia liquidità singola coppia e spread,
-        # non una 'migliore esecuzione' (mancano saldi, fee e slippage per importo).
-        good = [p for p in options if p["spread_pct"] <= max_spread]
-        ranked = sorted(good or options,
-                        key=lambda p: (-p["volume_24h_eur_stimato"], p["spread_pct"]))
-        primary = ranked[0]
-        eur_option = next((p for p in options if p["quote"] == "EUR"), None)
-        if (eur_option is not None and primary["quote"] != "EUR"
-                and eur_option["spread_pct"] <= max_spread
-                and eur_option["spread_pct"] <= primary["spread_pct"] + 0.10
-                and eur_option["volume_24h_eur_stimato"] >= 0.75 * primary["volume_24h_eur_stimato"]
-                and eur_option["volume_24h_eur_stimato"] >= min_vol):
-            primary = eur_option
+        primary = analysis_reference(options, min_vol=min_vol, max_spread=max_spread)
         ordered = sorted(options, key=lambda p: -p["volume_24h_eur_stimato"])
         x = dict(primary)
+        x["percorso_usdc"] = usdc_route(options, native_usdc[token], fx_by_quote)
         x["volume_token_kraken_eur_stimato"] = sum(p["volume_24h_eur_stimato"] for p in options)
         x["n_coppie"] = len(options)
         x["alternative"] = [
@@ -149,6 +268,8 @@ def coverage(pairs, tickers, markets):
              'coppie_convertite':sum(x['n_coppie'] for x in markets.values())}
     excluded={}
     names=defaultdict(list)
+    conflicts=market_identity_conflicts(pairs)
+    ambiguous_tokens={base for base,quote in conflicts if quote in QUOTES}
     for key,meta in pairs.items():
         if not isinstance(meta,dict) or meta.get('status')!='online':
             excluded['NON_ONLINE']=excluded.get('NON_ONLINE',0)+1;continue
@@ -157,11 +278,13 @@ def coverage(pairs, tickers, markets):
         if not isinstance(wsname,str) or wsname.count('/')!=1 or '.d' in key.lower():
             excluded['IDENTITA_O_MERCATO_NON_SPOT']=excluded.get('IDENTITA_O_MERCATO_NON_SPOT',0)+1;continue
         base,quote=wsname.split('/')
-        names[wsname].append(key)
-        base=ALIASES.get(base.upper(),base.upper())
+        base=canonical_base(base.upper())
+        names[canonical_market_identity(base,quote)].append(key)
         if quote not in QUOTES or base in EXCLUDE_BASE or base==quote:
             excluded['QUOTE_O_ASSET_ESCLUSO']=excluded.get('QUOTE_O_ASSET_ESCLUSO',0)+1;continue
         numbers['coppie_spot_quote_consentite']+=1
+        if base in ambiguous_tokens:
+            excluded['IDENTITA_CANONICA_AMBIGUA']=excluded.get('IDENTITA_CANONICA_AMBIGUA',0)+1;continue
         row=tickers.get(key)
         if not isinstance(row,dict):
             excluded['TICKER_ASSENTE']=excluded.get('TICKER_ASSENTE',0)+1;continue

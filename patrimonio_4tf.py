@@ -15,20 +15,14 @@ import grafico_4h as charts
 import kdd_candles
 
 LABELS = (("15m", "15m"), ("1H", "1h"), ("4H", "4h"), ("1D", "1d"))
-QUOTES = ("EUR", "USD", "USDC")
+from mercati_spot import ANALYSIS_QUOTES, analysis_reference, canonical_base
+
+QUOTES = ANALYSIS_QUOTES
 MAX_OHLC_PER_REFRESH = 80  # request budget; NEVER a wallet-position limit
 SOURCE = "Kraken Spot pubblico /0/public/OHLC"
 
 
-def canonical_base(raw):
-    if raw in ("XBT", "XXBT", "BTC"):
-        return "BTC"
-    if raw in ("XDG", "XXDG", "DOGE"):
-        return "DOGE"
-    return raw
-
-
-def select_pair(token, catalog):
+def select_pair(token, catalog, observed=None):
     """Choose an actual online Kraken pair, rejecting alias collisions."""
     matches = {}
     for key, meta in catalog.items():
@@ -36,11 +30,18 @@ def select_pair(token, catalog):
             continue
         matches.setdefault(meta["quote"], []).append(meta)
     for quote in QUOTES:
-        candidates = matches.get(quote, [])
-        if len(candidates) > 1:
+        if len(matches.get(quote, [])) > 1:
             return None, "COPPIA_AMBIGUA", "Più identificativi Kraken per " + quote
-        if len(candidates) == 1:
-            return candidates[0], None, None
+    chosen = analysis_reference([p[0] for p in matches.values() if p])
+    if isinstance(observed, dict) and chosen is not None:
+        # The common scanner reference is accepted only with exact catalogue identity.
+        ref = catalog.get(observed.get("pair_key"))
+        if (ref and ref.get("pair") == observed.get("pair")
+                and canonical_base(ref["base"]) == canonical_base(token)
+                and ref["quote"] == observed.get("quote")):
+            chosen = ref
+    if chosen is not None:
+        return chosen, None, None
     return None, "COPPIA_NON_DISPONIBILE", "Nessuna coppia Kraken Spot EUR/USD/USDC online verificata"
 
 
@@ -48,6 +49,7 @@ def from_old_4h(observation, meta, now):
     """Only reuse validated, same-pair 4H close bars from this refresh."""
     if not isinstance(observation, dict) or (observation.get("stato") != "OK"
             or observation.get("coppia") != meta["pair"]
+            or observation.get("pair_key") != meta["pair_key"]
             or canonical_base(observation.get("token")) != canonical_base(meta["base"])):
         return None
     raw = observation.get("serie_ohlcv_chiuse")
@@ -164,7 +166,8 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
         elif catalog_error:
             entry.update(stato="CATALOGO_NON_DISPONIBILE", motivo=catalog_error)
         else:
-            meta, state, reason = select_pair(sym, catalog)
+            observed = (source.get("mercati_analisi") or {}).get(canonical_base(sym))
+            meta, state, reason = select_pair(sym, catalog, observed)
             if state:
                 entry.update(stato=state, motivo=reason)
             else:
@@ -172,8 +175,12 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                              pair_key=meta["pair_key"], asset_base=meta["base"],
                              valuta_quotazione=meta["quote"],
                              eleggibilita_conto="NON_VERIFICATA",
-                             metodo_scelta="EUR preferita; altrimenti USD, USDC; solo coppie Kraken online")
+                             metodo_scelta="Mercato nativo osservato; riferimento USDC, USD, EUR con filtri di liquidita")
                 entry["_meta"] = meta
+                if isinstance(observed,dict):
+                    entry["percorso_usdc"] = observed.get("percorso_usdc")
+                    entry["percorso_usdc_osservato_utc"] = (
+                        source.get("orari_fonti") or {}).get("kraken_ticker_risposta_utc")
         if entry["stato"] != "IN_ANALISI":
             for label, _ in LABELS:
                 entry["timeframe"][label]["motivo"] = entry["stato"]

@@ -295,6 +295,60 @@ class BridgeG2Tests(unittest.TestCase):
         self.assertEqual(aged["quattro_tf_aggiornati"],0)
         self.assertEqual(aged["mercato"]["stato"],"DA_AGGIORNARE")
 
+    def test_usdc_reference_pipeline_uses_native_candles_and_keeps_eur_valuation(self):
+        from scripts import test_kdd_portfolio_4tf as four
+        from unittest import mock as patcher
+        import decision_desk as desk
+        import dossier_trade as dossier
+        import mercati_spot as multi
+        instance=four.PortfolioFourTFTests("test_07_full_original_dossier_to_private_gpt_packet")
+        instance.setUp()
+        self.addCleanup(instance.doCleanups)
+        tokens=["BTC","SOL"]
+        source=instance.source(tokens)
+        portfolio={"posizioni":four.positions(tokens)}
+        pairs=four.catalogue(tokens)
+        pairs.update({"BTCUSDC":{"wsname":"XBT/USDC","altname":"BTCUSDC","status":"online"},
+                      "SOLUSD":{"wsname":"SOL/USD","altname":"SOLUSD","status":"online"},
+                      "EURUSD":{"wsname":"EUR/USD","altname":"EURUSD","status":"online"},
+                      "USDCEUR":{"wsname":"USDC/EUR","altname":"USDCEUR","status":"online"},
+                      "USDCUSD":{"wsname":"USDC/USD","altname":"USDCUSD","status":"online"}})
+        tickers={key:{"c":["100"],"o":"100","b":["99.99"],"a":["100.01"],"v":["1","100000"]}
+                 for key in pairs}
+        for key,price in (("EURUSD",1.25),("USDCEUR",.8),("USDCUSD",1)):
+            tickers[key].update(c=[str(price)],o=str(price),b=[str(price)],a=[str(price)])
+        markets,_=multi.assemble(pairs,tickers)
+        source["mercati_analisi"]={t:markets[t] for t in tokens}
+        source["orari_fonti"]={"kraken_ticker_risposta_utc":instance.now.isoformat()}
+        (instance.root/"portafoglio.json").write_text(json.dumps(portfolio))
+        (instance.root/"ultima_rilevazione.json").write_text(json.dumps(source))
+        with patcher.patch.object(desk,"DIR",instance.root), \
+             patcher.patch.object(desk,"NOW",return_value=instance.now), \
+             patcher.patch.object(dossier,"recupera_4h",return_value={}), \
+             patcher.patch.object(dossier,"global_context",return_value={}), \
+             patcher.patch.object(dossier,"derivatives_context",return_value={}), \
+             patcher.patch.object(dossier.time,"sleep"), \
+             patcher.patch.object(desk,"kraken",side_effect=instance.net), \
+             patcher.patch.object(desk.piano_gpt,"load",return_value=None), \
+             patcher.patch("verifica_piani.archivia_piano",return_value=None):
+            status=desk.prepara_dossier_aggiornamento(source,asset_pairs=pairs)
+            self.assertEqual(status["copertura_patrimonio_4tf"]["completate"],2)
+            desk.output(source)
+        bundle=bridge.prepare(instance.root,now=instance.now,_fixture=True)
+        rows=bundle["packet"]["patrimonio"]["posizioni"]
+        self.assertEqual([r["fonte_prezzo_eur"]["pair"] for r in rows],["XBT/EUR","SOL/EUR"])
+        self.assertEqual([r["analisi_4tf"]["coppia"] for r in rows],["XBT/USDC","SOL/USD"])
+        self.assertEqual([r["percorso_usdc"]["tipo"] for r in rows],
+                         ["NATIVA","PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"])
+        self.assertEqual(rows[1]["percorso_usdc"]["coppia_operativa"],"SOL/USDC")
+        current=bridge.read_context(bundle,now=instance.now)
+        self.assertEqual(current["quattro_tf_aggiornati"],2)
+        self.assertIsNotNone(current["copertura"][1]["percorso_usdc"]["bid_usdc"])
+        aged=bridge.read_context(bundle,now=instance.now+dt.timedelta(hours=2))
+        self.assertIsNone(aged["copertura"][1]["percorso_usdc"]["bid_usdc"])
+        self.assertEqual(aged["copertura"][1]["percorso_usdc"]["tipo"],
+                         "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO")
+
     def test_26_false_ohlc_completeness_at_read_rejected(self):
         p=copy.deepcopy(self.bundle)
         tf=p["packet"]["patrimonio"]["posizioni"][0]["analisi_4tf"]

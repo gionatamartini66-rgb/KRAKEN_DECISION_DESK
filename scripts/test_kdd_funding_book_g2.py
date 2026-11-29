@@ -11,6 +11,72 @@ T = dt.datetime(2026, 10, 25, 18, 0, tzinfo=UTC)
 
 
 class FundingBookTests(unittest.TestCase):
+    def test_usdc_capacity_two_ladders_shared_fx_and_consumer(self):
+        import costi_spot, dossier_trade, mercati_spot
+        import copy
+        pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in
+               {"AAAUSD":"AAA/USD","BBBUSD":"BBB/USD","CCCUSDC":"CCC/USDC",
+                "USDCUSD":"USDC/USD"}.items()}
+        def route(token, native=False):
+            legs=[token+"/USDC"] if native else [token+"/USD","USDC/USD"]
+            return {"tipo":"NATIVA" if native else "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+                    "coppia_operativa":token+"/USDC","mercati_sottostanti":legs,
+                    "pair_keys":[p.replace("/","") for p in legs]}
+        routes=[route("AAA"),route("BBB"),route("CCC",True)]
+        tokens=["AAA","BBB","CCC"]
+        source={"_verified_asset_pairs":pairs,"rilevazione_utc":T.isoformat(),
+                "mercati_analisi":{t:{"prezzo_eur":10,"percorso_usdc":r}
+                                    for t,r in zip(tokens,routes)}}
+        portfolio={"posizioni":[{"token":t,"quantita":"10","disponibile_spot":"10"} for t in tokens]}
+        book={"bids":[["10","10"]],"asks":[["11","10"]]}
+        fx={"bids":[["1","100"]],"asks":[["1","20"],["2","10"]]}
+        calls=[]
+        def fetch(ep,**kw):
+            self.assertEqual(ep,"Depth")
+            calls.append(kw["pair"])
+            return {kw["pair"]: fx if kw["pair"]=="USDCUSD" else book}
+        with mock.patch.object(dossier_trade.desk,"NOW",return_value=T),mock.patch.object(dossier_trade.time,"sleep"):
+            raw=dossier_trade.liquidabilita_usdc_book(source,portfolio,saldo_recente=True,kraken_client=fetch)
+        self.assertEqual(len(calls),4)
+        self.assertEqual(calls.count("USDCUSD"),1)
+        self.assertEqual(raw["richieste_depth"],4)
+        self.assertEqual(raw["righe"][0]["stima"]["quantita_base_teorica"],"4")
+        self.assertEqual(raw["righe"][0]["stima"]["quantita_senza_profondita"],"6")
+        self.assertEqual(raw["righe"][0]["stima"]["lordo_usdc"],"30")
+        self.assertEqual(raw["righe"][0]["stima"]["netto_fee_ipotetica_usdc"],"29.76")
+        self.assertEqual(raw["righe"][1]["stima"],raw["righe"][0]["stima"])
+        self.assertEqual(raw["righe"][2]["stima"]["netto_fee_ipotetica_usdc"],"99.2")
+        positions=[{"indice":i,"token":t,"stato_identita":"VALIDA","quantita_spot":"10",
+                    "disponibile_spot":"10","percorso_usdc":r} for i,(t,r) in enumerate(zip(tokens,routes))]
+        dossier={"fotografia_portafoglio_sha256":"hash","profondita_book_pubblica":raw}
+        packet=p.book_150_per_gpt(dossier,positions,"hash",T.isoformat(),T,target_eur=None)
+        self.assertEqual(packet["schema"],"USDC_V1")
+        b={"patrimonio":{"profondita_book_pubblica":packet}}
+        read=bridge.stato_book_150_alla_lettura(b,T,mercato_stato="RECENTE",saldo_stato="RECENTE")
+        self.assertEqual(read["book_recenti"],3)
+        self.assertEqual(read["righe_usdc"][0]["stima"]["netto_fee_ipotetica_usdc"],"29.76")
+        for moment,balance in ((T+dt.timedelta(minutes=6),"RECENTE"),(T,"DA_AGGIORNARE")):
+            stale=bridge.stato_book_150_alla_lettura(b,moment,mercato_stato="RECENTE",saldo_stato=balance)
+            self.assertTrue(all(x["stima"] is None for x in stale["righe_usdc"]))
+        for key,value in (("stima",dict(raw["righe"][0]["stima"],netto_fee_ipotetica_usdc="999")),
+                          ("orari_book_utc",[T.isoformat(),(T+dt.timedelta(seconds=1)).isoformat()])):
+            bad=copy.deepcopy(dossier)
+            bad["profondita_book_pubblica"]["righe"][0][key]=value
+            self.assertEqual(p.book_150_per_gpt(bad,positions,"hash",T.isoformat(),T,target_eur=None)["stato"],"NON_ATTESTATO")
+        with self.assertRaises(ValueError):
+            mercati_spot.checked_depth({"BBBUSD":book},"AAAUSD","AAA/USD",{"AAAUSD":{"pair":"AAA/USD"}})
+        calls.clear()
+        with mock.patch.object(dossier_trade.desk,"NOW",return_value=T),mock.patch.object(dossier_trade.time,"sleep"):
+            budget=dossier_trade.liquidabilita_usdc_book(source,portfolio,saldo_recente=True,
+                                                         kraken_client=fetch,max_calls=2)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(budget["righe"][1]["stato"],"RINVIATO_LIMITE_RICHIESTE")
+        self.assertEqual(budget["righe"][2]["stato"],"RINVIATO_LIMITE_RICHIESTE")
+        reverse=dict(routes[0],mercati_sottostanti=["AAA/USD","USD/USDC"])
+        inverse={"bids":[["1","20"],["0.5","20"]],"asks":[["1","100"]]}
+        self.assertEqual(costi_spot.stima_liquidabilita_usdc(reverse,[book,inverse],"10"),
+                         raw["righe"][0]["stima"])
+
     def test_recent_book_does_not_override_stale_market_or_balance(self):
         from scripts import kdd_bridge_g2 as bridge
         packet = {"patrimonio": {"book_pubblico_150": {

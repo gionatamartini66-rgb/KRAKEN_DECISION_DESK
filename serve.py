@@ -624,6 +624,18 @@ def decision_home():
                      esc(gpt.get("costi")) + "</p>")
         else:
             body += "<p>GPT: nessuna valutazione collegabile a questa posizione.</p>"
+        route = holding.get("percorso_usdc")
+        if isinstance(route,dict):
+            kind = route.get("tipo")
+            if kind in ("NATIVA","PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
+                label = ("nativa" if kind=="NATIVA" else "via mercati sottostanti, ipotesi non attestata Pro")
+                body += ("<p><b>Riferimento operativo USDC:</b> "
+                         + esc(route.get("coppia_operativa")) + " · " + esc(label)
+                         + " · " + esc(" / ".join(str(v) for v in (route.get("mercati_sottostanti") or [])))
+                         + ". Accesso al conto da verificare; fotografia del report.</p>")
+            else:
+                body += ("<p><b>Riferimento operativo USDC:</b> "
+                         + esc(route.get("motivo") or "non acquisito") + ".</p>")
         if verified_pair:
             body += ("<p><b>Coppia documentata da dossier KDD:</b> " +
                      esc(entry["coppia"]) + ". Fonte: dossier KDD e fotografia Kraken " +
@@ -1176,6 +1188,14 @@ def checked_spot_ohlc(raw, meta):
     return raw
 
 
+def verified_ohlc_fetch(fetch, catalog, endpoint, **params):
+    """Validate identity before any consumer sees an OHLC response."""
+    if endpoint != "OHLC":
+        return fetch(endpoint, **params)
+    meta = spot_lookup(params.get("pair"), catalog)
+    return checked_spot_ohlc(fetch(endpoint, **params), meta)
+
+
 def spot_request_pair(path, query):
     """Return None only for the selector route; reject missing/duplicate pairs."""
     if path == "/mercati/spot":
@@ -1315,9 +1335,23 @@ def spot_selector(catalog, snapshot=None, *, now=None, preview=None):
     home = "http://127.0.0.1:8765/" if preview else "/"
     intro = ("Questa è una preview pubblica isolata, senza posizioni, piani o aggiornamento."
              if preview else "Questa sezione appartiene al KDD patrimoniale originale.")
+    # Native identifiers only. For non-native USDC search, show the underlying
+    # market as such, not a synthetic REST key or a verified Pro listing.
+    import mercati_spot as multi
+    native_usdc = {multi.ALIASES.get(p["base"],p["base"]) for p in catalog.values()
+                   if p["quote"] == "USDC"}
+    cross_quotes = {q for q in ("USD","EUR") if any(
+        p["pair"] in ("USDC/"+q,q+"/USDC") for p in catalog.values())}
+    def option_label(p):
+        label=spot_friendly_label(p["pair"])
+        base=multi.ALIASES.get(p["base"],p["base"])
+        if (base not in native_usdc and base not in multi.EXCLUDE_BASE
+                and p["quote"] in cross_quotes):
+            label += " · "+base+"/USDC: sottostante possibile, non listing Pro"
+        return label
     options = "".join(
-        '<option value="' + html.escape(p["pair_key"], quote=True) + '">' +
-        html.escape(spot_friendly_label(p["pair"])) + ' · ' + html.escape(p["pair_key"]) + '</option>'
+        '<option value="'  + html.escape(p["pair_key"], quote=True) + '">' +
+        html.escape(option_label(p)) + ' · ' + html.escape(p["pair_key"]) + '</option>'
         for p in sorted(catalog.values(), key=lambda p: (p["pair"], p["pair_key"]))
     )
     return ("""<!doctype html><html lang="it"><head>
@@ -1342,7 +1376,9 @@ Per aggiornare prezzi, posizioni e segnalazioni, usa
 <a href="__HOME_URL__">il cruscotto KDD e il pulsante Aggiorna</a>.
 Qui i grafici interrogano Kraken quando li apri; il catalogo non rinnova lo scanner.</p>
 <p>BTC è chiamato XBT da Kraken: BTC/USDC e XBT/USDC sono la stessa coppia.
-Catalogo pubblico AssetPairs online; la negoziabilità per il conto italiano
+Catalogo pubblico AssetPairs nativo online; le sintetiche Pro non sono qui quotate.
+La ricerca USDC può mostrare sottostanti possibili, non listing attestati.
+La negoziabilità per il conto italiano
 non è verificata. Nessuna coppia preselezionata e nessun ordine.</p>
 __PRIORITY__
 <h2>Esplora qualsiasi altra coppia Kraken Spot</h2>

@@ -157,12 +157,14 @@ def pct(current, old):
 def market_pairs_and_ticker(pairs, tickers):
     """Solo coppie spot EUR online, una riga per token, segnalando copertura incompleta."""
     out = {}
+    conflicts=multi.market_identity_conflicts(pairs)
     for key, meta in pairs.items():
+        if not isinstance(meta,dict): continue
         name = meta.get('wsname', '')
-        if '/' not in name or meta.get('status') != 'online': continue
+        if not isinstance(name,str) or name.count('/')!=1 or meta.get('status') != 'online': continue
         base, quote = name.split('/', 1)
         base = canonical(base)
-        if quote != 'EUR' or base in SKIP_BASE or '.d' in key.lower(): continue
+        if quote != 'EUR' or base in SKIP_BASE or '.d' in key.lower() or (base,quote) in conflicts: continue
         t = tickers.get(key)
         if not t: continue
         last = num(t.get('c', [0])[0]); op = num(t.get('o'))
@@ -423,6 +425,10 @@ def build_report(data, portfolio, conf, ctx, decisions):
         base = {'token': symbol, 'quantita': visible_quantity, 'decisione': decision,
                 'identita_valida': bool(identity_ok), 'quantita_stato': qty_state,
                 'identificativo_duplicato': canonical(symbol) in duplicates}
+        if identity_ok and canonical(symbol) not in duplicates:
+            ref = (data.get("mercati_analisi") or {}).get(canonical(symbol))
+            if isinstance(ref,dict):
+                base["percorso_usdc"] = ref.get("percorso_usdc")
         if not identity_ok:
             base['errore'] = 'Identificativo token assente o malformato: verificare la posizione.'
         elif canonical(symbol) in duplicates:
@@ -844,10 +850,20 @@ def render(report):
                 '</tr></thead><tbody>' + ''.join(conditional) +
                 '</tbody></table></div></details>'
                 if conditional else '')
+            synthetic = c.get('simulazione_sintetica_usdc')
+            synthetic_html = ''
+            if isinstance(synthetic, dict):
+                detail = (fmt(synthetic['costo_roundtrip_eur']) + ' €'
+                          if 'costo_roundtrip_eur' in synthetic else
+                          esc(synthetic.get('errore', 'non disponibile')))
+                synthetic_html = ('<p><b>Ipotesi via USDC sintetica (non attestata Pro):</b> '
+                                  + esc(synthetic.get('coppia')) + ' · ' + detail
+                                  + ' · due book, una fee taker ipotetica per direzione; '
+                                    'non incluso nella classifica delle vie native.</p>')
             costs_html = (
                 f'<details><summary>Confronto costi spot: simulazione da {fmt(example_eur,0)} € '
                 '(EUR o USDC)</summary>'
-                + ''.join(by_wallet)
+                + ''.join(by_wallet) + synthetic_html
                 + '<div class="scroll"><table><thead><tr><th>Saldo</th><th>Coppia</th>'
                 '<th>Costo round-trip</th><th>Percorso</th></tr></thead><tbody>'
                 + ''.join(table_rows) + '</tbody></table></div>' + scenarios_html +
@@ -1207,6 +1223,13 @@ def refresh(*, prepare_dossier=True):
     ticker_started = NOW().isoformat(timespec='seconds')
     tickers = kraken('Ticker')
     ticker_received = NOW().isoformat(timespec='seconds')
+    import serve
+    try:
+        verified_catalog = serve.spot_catalog(lambda _: pairs)
+    except (ValueError,TypeError,RuntimeError,KeyError):
+        verified_catalog = {}
+    def verified_public(endpoint, **params):
+        return serve.verified_ohlc_fetch(kraken, verified_catalog, endpoint, **params)
     markets = market_pairs_and_ticker(pairs, tickers)  # prezzo EUR portafoglio e radar storico
     markets_multi, rates = multi.assemble(
         pairs, tickers, min_vol=num(conf.get('scanner',{}).get('volume_24h_min_eur',500000)),
@@ -1221,16 +1244,23 @@ def refresh(*, prepare_dossier=True):
                      for h in (portfolio.get('posizioni') or [])
                      if isinstance(h, dict) and wallet_symbol(h.get('token'))[1]})
     trends = {}
+    ambiguous_tokens={base for base,quote in multi.market_identity_conflicts(pairs)
+                      if quote in multi.QUOTES}
     for tok in tokens:
-        row = markets.get(tok)
+        if canonical(tok) in ambiguous_tokens:
+            trends[tok] = {'errore':'Identita mercato nativo ambigua'}
+            continue
+        row = markets_multi.get(tok) or markets.get(tok)
         if not row:
-            trends[tok] = {'errore':'Token senza coppia EUR disponibile'}
+            trends[tok] = {'errore':'Token senza mercato nativo osservato'}
             continue
         try:
             time.sleep(1.1)
-            c = kraken('OHLC', pair=row['pair_key'], interval=1440)
+            c = verified_public('OHLC', pair=row['pair_key'], interval=1440)
             bars = [v for k,v in c.items() if k != 'last'][0]
             trends[tok] = trend_spot_quotato(bars, row)
+            trends[tok].update(coppia=row['pair'], pair_key=row['pair_key'],
+                               valuta_quotazione=row.get('quote', 'EUR'))
         except Exception as exc:
             trends[tok] = {'errore': f'OHLC non disponibile ({type(exc).__name__})'}
     # Campione stratificato per movimento E liquidità: 24 OHLC 1h MAX;
@@ -1241,7 +1271,7 @@ def refresh(*, prepare_dossier=True):
     prior_search=(prior_snapshot.get('ricerca_setup')
                   if isinstance(prior_snapshot,dict) else None)
     shortlist,ricerca,ore_cache=explorer.scan(
-        markets_multi,conf.get('scanner',{}),kraken,ora_candele,
+        markets_multi,conf.get('scanner',{}),verified_public,ora_candele,
         previous=prior_search)
     ricerca['catalogo_kraken']=multi.coverage(pairs,tickers,markets_multi)
     ricerca['riferimento_candele_utc']=dt.datetime.fromtimestamp(
@@ -1250,6 +1280,7 @@ def refresh(*, prepare_dossier=True):
         ricerca['ripiego']='NESSUNO: movimento percentuale positivo da solo non costituisce un setup verificato'
     schede = []
     depth_by_pair = {}  # sola memoria del refresh, non persistito
+    depth_times = {}  # orario effettivo del campione, non composizione report
     # Il confronto BTC va fatto con lo STESSO quote del token (USD vs USD, ecc.).
     btc_hours_by_quote = {}
     btc_pair_by_quote = {p['quote']: p['pair_key']
@@ -1265,20 +1296,21 @@ def refresh(*, prepare_dossier=True):
         else:
             try:
                 if quote not in btc_hours_by_quote:
-                    btc_raw = kraken('OHLC', pair=btc_pair, interval=60)
+                    btc_raw = verified_public('OHLC', pair=btc_pair, interval=60)
                     btc_hours_by_quote[quote] = next(v for k, v in btc_raw.items() if k != 'last')
                 time.sleep(0.65)
                 hours = ore_cache.get(item['pair_key'])
                 if hours is None:
-                    hourly = kraken('OHLC', pair=item['pair_key'], interval=60)
+                    hourly = verified_public('OHLC', pair=item['pair_key'], interval=60)
                     hours = next(v for k,v in hourly.items() if k!='last')
                 time.sleep(0.65)
-                quarters = kraken('OHLC', pair=item['pair_key'], interval=15)
+                quarters = verified_public('OHLC', pair=item['pair_key'], interval=15)
                 time.sleep(0.65)
                 depth = kraken('Depth', pair=item['pair_key'], count=10)
                 mins = next(v for k, v in quarters.items() if k != 'last')
-                levels = next(v for k, v in depth.items() if k != 'last')
+                levels = multi.checked_depth(depth,item['pair_key'],row['pair'],verified_catalog)
                 depth_by_pair[row['pair']] = levels
+                depth_times[row['pair']] = NOW().isoformat(timespec='seconds')
                 # Le stesse ore CHIUSE della preselezione, anche attraversando un'ora.
                 metrics = tactical.momentum(hours, mins, btc_hours_by_quote[quote],
                                             now=ora_candele)
@@ -1287,6 +1319,7 @@ def refresh(*, prepare_dossier=True):
                 error = f"Kraken / metriche ({type(exc).__name__})"
         card=tactical.evaluate(row, item['categoria'], metrics, book,error=error,
                                config=conf.get('scanner',{}))
+        card['percorso_usdc'] = row.get('percorso_usdc')
         card['perche_selezionato']=item.get('perche','Solo controllo senza setup')
         card['preselezione']=item.get('preselezione')
         card['origine_scanner']={
@@ -1324,7 +1357,8 @@ def refresh(*, prepare_dossier=True):
         try:
             time.sleep(0.55)
             raw = kraken('Depth', pair=key, count=10)
-            fx_books[w] = next(v for k,v in raw.items() if k != 'last')
+            fx_books[w] = multi.checked_depth(raw,key,w,verified_catalog)
+            depth_times[w] = NOW().isoformat(timespec="seconds")
         except Exception as ex:
             cost_errors.append(f"FX book {w}: {type(ex).__name__}")
     # Deduplica gli order book, incluse le coppie già viste dal radar.
@@ -1335,12 +1369,28 @@ def refresh(*, prepare_dossier=True):
             try:
                 time.sleep(0.55)
                 data_depth = kraken('Depth', pair=alt['pair_key'], count=10)
-                depth_by_pair[alt['pair']] = next(v for k,v in data_depth.items() if k != 'last')
+                depth_by_pair[alt['pair']] = multi.checked_depth(data_depth,alt['pair_key'],alt['pair'],verified_catalog)
+                depth_times[alt['pair']] = NOW().isoformat(timespec='seconds')
             except Exception as ex:
                 cost_errors.append(f"{alt['pair']}: {type(ex).__name__}")
         card['costi_roundtrip'] = costs.compare_for_token(
             card.get('alternative', []), depth_by_pair, fx_books, rates,
-            amount_eur=notional, crypto_fee=crypto_taker, fx_fee=fx_taker)
+            amount_eur=notional, crypto_fee=crypto_taker, fx_fee=fx_taker, book_times=depth_times)
+        route = card.get('percorso_usdc')
+        if isinstance(route, dict) and route.get('tipo') == 'PERCORSO_INCROCIATO_NON_ATTESTATO_PRO':
+            try:
+                synthetic = costs.simulate_synthetic_usdc(
+                    route, depth_by_pair, fx_books, rates, notional, crypto_fee=crypto_taker)
+                times = [depth_times[p] for p in route['mercati_sottostanti']]
+                if (dt.datetime.fromisoformat(max(times))-dt.datetime.fromisoformat(min(times))).total_seconds()>300:
+                    raise ValueError("Campioni book non contemporanei")
+                synthetic.update(orari_book_utc=times,osservato_utc=min(times),
+                                 pair_keys=list(route['pair_keys']))
+                card['simulazione_sintetica_usdc'] = synthetic
+            except (ValueError, KeyError, TypeError, ArithmeticError) as ex:
+                card['simulazione_sintetica_usdc'] = {
+                    'tipo': 'SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO',
+                    'coppia': route.get('coppia_operativa'), 'errore': str(ex)}
         # Scenari maker SOLO per la coppia col minore costo taker per saldo:
         # evita tabelle di 16 righe e promesse di fill non verificabili.
         card['costi_modalita'] = []
@@ -1357,7 +1407,7 @@ def refresh(*, prepare_dossier=True):
             card['costi_modalita'].extend(costs.compare_modes(
                 pair, depth_by_pair[pair], start_currency, notional,
                 rate_map, fx_books,
-                crypto_fee=crypto_taker, maker_fee=crypto_maker, fx_fee=fx_taker))
+                crypto_fee=crypto_taker, maker_fee=crypto_maker, fx_fee=fx_taker, book_times=depth_times))
     news = []; failures=[]
     for name,url,kind in FEEDS:
         items,error = fetch_feed(name,url,kind)
@@ -1390,6 +1440,7 @@ def refresh(*, prepare_dossier=True):
                 'nota': 'Orari locali di osservazione, non timestamp Kraken nativi'},
             'binance_reference':binance_ref,
             'rilevazione_utc': composed_utc, 'markets': markets,
+            'mercati_analisi': {t: markets_multi[t] for t in tokens if t in markets_multi},
             'n_coppie_multi': sum(x['n_coppie'] for x in markets_multi.values()),
             'n_token_multi': len(markets_multi), 'fx_rilevati': rates,
             'trends': trends, 'schede_v02': schede, 'ricerca_setup': ricerca,

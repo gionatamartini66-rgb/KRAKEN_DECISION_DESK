@@ -113,6 +113,75 @@ def source_status(timestamp: dt.datetime, current: dt.datetime, *, max_age_min=3
             "eta_minuti": round(age, 2)}
 
 
+def usdc_route_at_read(token, route, observed_utc, now):
+    """Optional route evidence. Never promote a cross estimate to a Pro listing."""
+    if not isinstance(route, dict):
+        return {"tipo":"NON_ACQUISITO"}
+    kind = route.get("tipo")
+    if kind in ("NON_DISPONIBILE", "NON_VERIFICABILE", "NON_ACQUISITO"):
+        return {"tipo":kind, "motivo":str(route.get("motivo") or "")[:180]}
+    try:
+        if kind not in ("NATIVA", "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
+            raise ValueError("Tipo non valido")
+        pair = route.get("coppia_operativa")
+        legs, keys = route.get("mercati_sottostanti"), route.get("pair_keys")
+        if (not isinstance(pair,str) or pair.count("/") != 1
+                or pair.split("/")[1] != "USDC"
+                or canonical_wallet_alias(pair.split("/")[0]) != canonical_wallet_alias(token)):
+            raise ValueError("Identita operativa")
+        n = 1 if kind == "NATIVA" else 2
+        if (not isinstance(legs,list) or not isinstance(keys,list)
+                or len(legs) != n or len(keys) != n
+                or not all(isinstance(k,str) and KRAKEN_PAIR_KEY.fullmatch(k) for k in keys)
+                or len(set(keys)) != n
+                or not all(isinstance(p,str) and p.count("/") == 1 for p in legs)):
+            raise ValueError("Identita sottostante")
+        if kind == "NATIVA":
+            if legs != [pair]:
+                raise ValueError("Book nativo diverso")
+        else:
+            base, quote = legs[0].split("/")
+            if (canonical_wallet_alias(base) != canonical_wallet_alias(token)
+                    or quote not in ("USD","EUR")
+                    or legs[1] not in ("USDC/"+quote,quote+"/USDC")):
+                raise ValueError("Valute incrociate incoerenti")
+        observed = when(observed_utc,"ticker percorso USDC")
+        status = source_status(observed,now)["stato"]
+        if status == "RECENTE" and route.get("freschezza") not in (
+                None, "RECENTE"):
+            status = "NON_VERIFICATA"  # never revive suppressed historical numbers
+        out = {"tipo":kind, "coppia_operativa":pair,
+               "mercati_sottostanti":list(legs), "pair_keys":list(keys),
+               "accesso_conto":"NON_VERIFICATO",
+               "osservato_utc":observed.isoformat(timespec="seconds"),
+               "freschezza":status,
+               "limite":("Ticker nativo indicativo, non fill"
+                         if kind == "NATIVA" else
+                         "Cross di ticker nativi; listing e routing Pro non attestati"),
+               "bid_usdc":None,"ask_usdc":None,"spread_pct":None}
+        if status == "RECENTE":
+            bid = float(amount(route.get("bid_usdc"),"bid USDC"))
+            ask = float(amount(route.get("ask_usdc"),"ask USDC"))
+            spread = float(amount(route.get("spread_pct"),"spread USDC"))
+            if (not math.isfinite(bid+ask) or not 0 < bid <= ask
+                    or not math.isclose(spread,200*(ask-bid)/(ask+bid),
+                                        rel_tol=1e-9,abs_tol=1e-10)):
+                raise ValueError("Ticker incrociato incoerente")
+            out.update(bid_usdc=amount(bid,"bid USDC"),
+                       ask_usdc=amount(ask,"ask USDC"),
+                       spread_pct=amount(spread,"spread USDC"))
+        return out
+    except (ValueError, TypeError, KeyError, OverflowError, ArithmeticError):
+        return {"tipo":"NON_VERIFICABILE","motivo":"Provenienza o dati del percorso USDC incoerenti"}
+
+
+def route_from_snapshot(token, route, snapshot, now):
+    if not isinstance(route,dict):
+        return {"tipo":"NON_ACQUISITO"}
+    times = snapshot.get("orari_fonti") or {}
+    return usdc_route_at_read(token,route,times.get("kraken_ticker_risposta_utc"),now)
+
+
 def portfolio_identity(portfolio: dict) -> str | None:
     """Canonical local JSON content hash, not origin authentication."""
     try:
@@ -476,6 +545,16 @@ def brief_positions(portfolio: dict, report: dict, snapshot: dict, dossier: dict
                 technical[field] = amount(tr[field], field, nonnegative=False)
         if type(tr.get("sopra_media20")) is bool:
             technical["sopra_media20"] = tr["sopra_media20"]
+        analysis_market = (snapshot.get("mercati_analisi") or {}).get(token)
+        if isinstance(analysis_market,dict):
+            if (tr.get("pair_key") == analysis_market.get("pair_key")
+                    and tr.get("coppia") == analysis_market.get("pair")
+                    and tr.get("valuta_quotazione") == analysis_market.get("quote")):
+                technical.update(coppia=tr["coppia"], pair_key=tr["pair_key"],
+                                 valuta_quotazione=tr["valuta_quotazione"])
+            else:
+                technical = {}  # don't attach unbound trend values
+
         chart = dossier.get("grafici_4h", {}).get(token) if dossier_fresh and isinstance(dossier.get("grafici_4h"), dict) else None
         chart_info = {"stato": "NON_DISPONIBILE"}
         if isinstance(chart, dict):
@@ -483,7 +562,8 @@ def brief_positions(portfolio: dict, report: dict, snapshot: dict, dossier: dict
             # KDD's real 4H contract uses OK / LACUNE_TEMPORALI, not COMPLETO.
             # Never attribute a chart without checking both token and exact EUR pair.
             markets = snapshot.get("markets")
-            market = markets.get(token) if isinstance(markets, dict) else None
+            market = (analysis_market if isinstance(analysis_market,dict) else
+                      markets.get(token) if isinstance(markets, dict) else None)
             expected_pair = market.get("pair") if isinstance(market, dict) else None
             if (chart.get("token") == token and isinstance(expected_pair, str)
                     and chart.get("coppia") == expected_pair and status in ("OK", "LACUNE_TEMPORALI")):
@@ -550,6 +630,9 @@ def brief_positions(portfolio: dict, report: dict, snapshot: dict, dossier: dict
         selected.append({"indice":index, "token": token, "stato_identita":"VALIDA", "stato_quantita":qty_state, "quantita_spot": qty,
                          "analisi_4tf": technical4, "fonte_prezzo_eur": price_source,
                          "mercato_spot_kraken": spot_market,
+                         "percorso_usdc": route_from_snapshot(
+                             token, analysis_market.get("percorso_usdc")
+                             if isinstance(analysis_market,dict) else None,snapshot,now),
                          "disponibile_spot": amount(row.get("disponibile_spot"), "disponibile_spot"),
                          "prezzo_eur": price, "valore_eur": val,
                          "pl_indicativo_eur": pnl, "variazione": technical,
@@ -560,7 +643,8 @@ def brief_positions(portfolio: dict, report: dict, snapshot: dict, dossier: dict
     return selected
 
 
-def public_shortlist(snapshot: dict, dossier: dict | None = None) -> list[dict]:
+def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -> list[dict]:
+    now = now or dt.datetime.now(UTC)
     out = []
     src = snapshot.get("schede_v02")
     if not isinstance(src, list):
@@ -649,6 +733,7 @@ def public_shortlist(snapshot: dict, dossier: dict | None = None) -> list[dict]:
                         "confronto_figure":technique.get("confronto_figure_4tf") if technique else None,
                         "limite":"Quadro storico 4TF; freschezza da ricalcolare nel bridge"},
                     "mercato_spot_kraken":market,
+                    "percorso_usdc":route_from_snapshot(token,x.get("percorso_usdc"),snapshot,now),
                     "categoria": str(x.get("categoria") or "")[:100],
                     "esito_kdd": str(x.get("esito") or "")[:100],
                     "coppia_analisi": str(x.get("coppia_analisi") or "")[:70],
@@ -679,6 +764,43 @@ def _analytic_pair(token, pair):
     return (isinstance(token, str) and isinstance(pair, str)
             and pair.split("/")[:1] == [token] and
             pair.count("/") == 1 and pair.split("/")[1] in ("EUR", "USD", "USDC", "USDT"))
+
+
+def cost_book_status(row, now):
+    """A cost is current only if all actual book clocks are present and recent."""
+    try:
+        legs=row.get("mercati_sottostanti")
+        times=row.get("orari_book_utc")
+        if (not isinstance(legs,list) or not isinstance(times,list)
+                or not 1<=len(legs)==len(times)<=4
+                or any(not isinstance(x,str) or x.count("/")!=1 for x in legs)
+                or len(set(legs))!=len(legs)):
+            raise PacketError("Gambe book mancanti")
+        if row.get("tipo")=="VIA_NATIVA":
+            path=row.get("percorso")
+            n=row.get("n_conversioni")
+            if (not isinstance(path,list) or type(n) is not int
+                    or not 0<=n<=4 or len(path)!=n+1
+                    or any(not isinstance(x,str) or " (" not in x for x in path)
+                    or list(dict.fromkeys(x.split(" (",1)[0] for x in path))!=legs
+                    or row.get("coppia") not in legs):
+                raise PacketError("Percorso book non verificabile")
+            quote=row["coppia"].split("/")[1]
+            origin=row.get("valuta_partenza")
+            if origin not in ("EUR","USDC") or (origin!=quote and n<2) or (origin==quote and n!=0):
+                raise PacketError("Conversioni book non verificabili")
+        elif row.get("tipo")=="SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO":
+            if len(legs)!=2:
+                raise PacketError("Gambe sintetiche mancanti")
+        else:
+            raise PacketError("Tipo costo non verificabile")
+        seen=[when(t,"book costo") for t in times]
+        oldest=min(seen)
+        if oldest!=when(row.get("osservato_utc"),"costo") or max(seen)>now:
+            raise PacketError("Orario costo incoerente")
+        return "RECENTE" if (now-oldest).total_seconds()<=300 else "DA_AGGIORNARE"
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        return "NON_VERIFICATA"
 
 
 def analytic_evidence(snapshot, dossier, positions, shortlist, now):
@@ -793,33 +915,73 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
                         "copertura": "Solo ID CoinGecko validato dal produttore",
                         "limite": "Assenza non equivale a zero."}
         costs = []
-        for cost in (item.get("simulazione_costi_eur_wallet") or [])[:6]:
-            if not isinstance(cost, dict) or not _analytic_pair(token, cost.get("coppia")):
-                continue
-            value = _analytic_value(cost.get("costo_roundtrip_eur"))
-            costs.append({"coppia": cost["coppia"], "costo_roundtrip_eur": value,
-                          "stato": "IPOTESI" if value is not None else "NON_VERIFICATO",
-                          "n_conversioni": cost.get("n_conversioni") if type(cost.get("n_conversioni")) is int else None})
-        cost_time = _analytic_time(snapshot.get("rilevazione_utc"), now)
-        cost_recent = cost_time["freschezza"] == "RECENTE"
+        for origin, field in (("EUR","simulazione_costi_eur_wallet"),
+                              ("USDC","simulazione_costi_usdc_wallet")):
+            for cost in (item.get(field) or [])[:6]:
+                if not isinstance(cost, dict) or not _analytic_pair(token, cost.get("coppia")):
+                    continue
+                value = _analytic_value(cost.get("costo_roundtrip_eur"))
+                costs.append({"coppia": cost["coppia"], "costo_roundtrip_eur": value,
+                              "valuta_partenza": origin, "tipo": "VIA_NATIVA",
+                              "stato": "IPOTESI" if value is not None else "NON_VERIFICATO",
+                              "n_conversioni": cost.get("n_conversioni") if type(cost.get("n_conversioni")) is int else None,
+                              **{k:cost.get(k) for k in ("mercati_sottostanti","orari_book_utc","osservato_utc","percorso")}})
+        synthetic = item.get("simulazione_sintetica_usdc")
+        route = route_from_snapshot(token,item.get("percorso_usdc"),snapshot,now)
+        if (isinstance(synthetic,dict)
+                and synthetic.get("tipo") == "SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO"
+                and route.get("tipo") == "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"
+                and synthetic.get("coppia") == route.get("coppia_operativa")
+                and synthetic.get("percorso") == route.get("mercati_sottostanti")
+                and synthetic.get("pair_keys") == route.get("pair_keys")
+                and route.get("freschezza") == "RECENTE"):
+            try:
+                times=synthetic.get("orari_book_utc")
+                if not isinstance(times,list) or len(times)!=2:
+                    raise ValueError("Orari book mancanti")
+                seen=[when(t,"book simulazione USDC") for t in times]
+                oldest=min(seen)
+                if (oldest!=when(synthetic.get("osservato_utc"),"simulazione USDC")
+                        or max(seen)>now or (now-oldest).total_seconds()>300
+                        or oldest<when(route["osservato_utc"],"ticker USDC")-dt.timedelta(minutes=2)):
+                    raise ValueError("Campione book non recente o non allineato")
+                value = _analytic_value(synthetic.get("costo_roundtrip_eur"))
+            except (ValueError,TypeError,KeyError,ArithmeticError):
+                value=None
+            costs.append({"coppia":synthetic["coppia"], "costo_roundtrip_eur":value,
+                          "valuta_partenza":"USDC","tipo":"SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO",
+                          "stato":"IPOTESI" if value is not None else "NON_VERIFICATO",
+                          "n_conversioni":0,"n_gambe_interne":4,
+                          "osservato_utc":synthetic.get("osservato_utc") if value is not None else None,
+                          "mercati_sottostanti":list(route["mercati_sottostanti"]),
+                          "orari_book_utc":synthetic.get("orari_book_utc") if value is not None else None,
+                          "limite":"Una fee taker ipotetica per direzione; routing e fill Pro non attestati"})
+        market_time = _analytic_time(snapshot.get("rilevazione_utc"), now)
         for row in costs:
-            if row["costo_roundtrip_eur"] is None:
-                row["stato"] = "NON_VERIFICABILE"
-            elif cost_recent:
-                row["stato"] = "IPOTESI_RECENTE"
+            state=cost_book_status(row,now)
+            if market_time["freschezza"]=="DA_AGGIORNARE" or state=="DA_AGGIORNARE":
+                row["stato"]="COSTO_STORICO"
+            elif (state=="RECENTE" and market_time["freschezza"]=="RECENTE"
+                  and row["costo_roundtrip_eur"] is not None):
+                row["stato"]="IPOTESI_RECENTE"
             else:
-                row["stato"] = "COSTO_STORICO" if cost_time["freschezza"] == "DA_AGGIORNARE" else "NON_VERIFICABILE"
-            if not cost_recent:
-                row["costo_roundtrip_eur"] = None
+                row["stato"]="NON_VERIFICABILE"
+            if row["stato"]!="IPOTESI_RECENTE":
+                row["costo_roundtrip_eur"]=None
+        current=[row for row in costs if row["stato"]=="IPOTESI_RECENTE"]
+        historical=any(row["stato"]=="COSTO_STORICO" for row in costs)
+        cost_recent=bool(current)
+        cost_time={"freschezza":"RECENTE" if current else "DA_AGGIORNARE" if historical else "NON_VERIFICATA"}
+        cost_observed=min((r["osservato_utc"] for r in current),default=None)
         candidates.append({"token": token, "coppia": pair, "flusso_spot": spot,
                            "fondamentali": fundamentals,
                            "simulazioni_costi": {"fonte": "Kraken Depth / fee ipotetiche KDD",
-                                                 "osservato_utc": snapshot["rilevazione_utc"],
+                                                 "osservato_utc": cost_observed,
                                                  "freschezza": cost_time["freschezza"],
                                                  "stato": ("IPOTESI_RECENTE" if cost_recent else
                                                            "COSTO_STORICO" if cost_time["freschezza"] == "DA_AGGIORNARE" else
                                                            "NON_VERIFICABILE") if costs else "MANCANTE",
-                                                 "copertura": "Solo coppie EUR campionate",
+                                                 "copertura": "Vie native EUR/USDC campionate e, se disponibile, ipotesi incrociata USDC distinta",
                                                  "unita": "EUR / roundtrip ipotetico",
                                                  "righe": costs,
                                                  "limite": ("Stima storica: valori soppressi per evitare uso operativo; "
@@ -1025,6 +1187,60 @@ def alternative_liquidazione_150_lorda(positions: list, total, *,
 
 
 
+def usdc_book_per_gpt(raw, positions, snapshot_utc, now):
+    """Recompute the producer's capacity from retained native ladders."""
+    import costi_spot
+    fallback={"stato":"NON_ATTESTATO","righe":[],"limite":"Book USDC non riconciliato"}
+    items=raw.get("righe")
+    if not isinstance(items,list) or len(items)!=len(positions):
+        return fallback
+    try:
+        snap=when(snapshot_utc,"fotografia book USDC")
+        out=[]
+        for i,(item,pos) in enumerate(zip(items,positions)):
+            if (not isinstance(item,dict) or item.get("indice")!=i
+                    or item.get("token")!=pos.get("token")):
+                return fallback
+            row={"indice":i,"token":pos["token"],"stato":item.get("stato")}
+            if row["stato"]=="BOOK_PUBBLICO_OSSERVATO":
+                if pos.get("stato_identita")!="VALIDA":
+                    return fallback
+                route=pos.get("percorso_usdc")
+                original=item.get("percorso")
+                if not isinstance(route,dict) or not isinstance(original,dict):
+                    return fallback
+                fields=("tipo","coppia_operativa","mercati_sottostanti","pair_keys")
+                if any(route.get(k)!=original.get(k) for k in fields):
+                    return fallback
+                times=item.get("orari_book_utc")
+                if not isinstance(times,list) or len(times)!=len(route["pair_keys"]):
+                    return fallback
+                observed=[when(t,"book sottostante USDC") for t in times]
+                oldest=min(observed)
+                if (oldest<snap-dt.timedelta(minutes=2) or max(observed)>now
+                        or oldest!=when(item.get("osservato_utc"),"book USDC")
+                        or (max(observed)-oldest).total_seconds()>300):
+                    return fallback
+                free=amount(pos.get("disponibile_spot"),"saldo disponibile")
+                held=amount(pos.get("quantita_spot"),"saldo totale")
+                if free is None or held is None or Decimal(free)>Decimal(held):
+                    return fallback
+                est=costi_spot.stima_liquidabilita_usdc(original,item.get("books_osservati"),free)
+                if est!=item.get("stima"):
+                    return fallback
+                fresh=(now-oldest).total_seconds()<=300
+                row.update(percorso={k:route[k] for k in fields},
+                           osservato_utc=oldest.isoformat(timespec="seconds"),
+                           orari_book_utc=times,
+                           freschezza="RECENTE_ALLA_COMPOSIZIONE" if fresh else "SCADUTO",
+                           stima=est if fresh else None)
+            out.append(row)
+        return {"schema":"USDC_V1","stato":"STIMA_BOOK_DISPONIBILITA_CON_FEE_IPOTETICA",
+                "righe":out,"limite":"Capienze USDC alternative, non sommabili; nessun fill o fee reale attestati."}
+    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+        return fallback
+
+
 def book_150_per_gpt(dossier, positions, wallet_sha, snapshot_utc, now, *,
                      target_eur="150"):
     """Valida origine, righe, coppia e ora della stima book prima di esporla a GPT."""
@@ -1035,6 +1251,8 @@ def book_150_per_gpt(dossier, positions, wallet_sha, snapshot_utc, now, *,
     if (not isinstance(raw, dict) or dossier.get("fotografia_portafoglio_sha256") != wallet_sha
             or raw.get("rilevazione_mercato_utc") != snapshot_utc):
         return fallback
+    if target_eur is None and raw.get("schema")=="USDC_V1":
+        return usdc_book_per_gpt(raw,positions,snapshot_utc,now)
     items = raw.get("righe")
     if not isinstance(items, list) or len(items) != len(positions):
         return fallback
@@ -1375,8 +1593,8 @@ def build(root: Path, now: dt.datetime | None = None) -> dict:
                            "stato_totale": report.get("stato_totale", "NON_VERIFICATO"),
                            "n_posizioni": len(positions)},
             "scenario_mercato_kdd": str(report.get("mercato", "NON_DETERMINATO"))[:300],
-            "opportunita_esterne_scanner": public_shortlist(snapshot, dossier),
-            "evidenze_multifonte": analytic_evidence(snapshot, dossier, positions, public_shortlist(snapshot, dossier), now),
+            "opportunita_esterne_scanner": public_shortlist(snapshot, dossier, now=now),
+            "evidenze_multifonte": analytic_evidence(snapshot, dossier, positions, public_shortlist(snapshot, dossier, now=now), now),
             "nessun_ordine": True,
             "richiesta_gpt": "Valuta prima TUTTE le posizioni possedute; per ognuna mantenere/incrementare/alleggerire/uscire/ruotare e alternative, con dati e limiti. Solo poi confronta opportunita esterne. Non inventare prezzi, notizie, commissioni, performance o esecuzioni; ricerca fonti attuali indipendenti e proponi opzioni all'autore, mai ordini automatici.",
             "limiti": ["Prototipo G0 locale: nessun trasferimento a Drive o chat senza consenso dell'autore.",

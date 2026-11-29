@@ -158,6 +158,161 @@ def simulate(token_pair, book, starting_currency, amount_eur, eur_per_quote,
     }
 
 
+def _validated_cross_book(book):
+    """Both legs must be valid, ordered, non-crossed samples."""
+    if not isinstance(book, dict):
+        raise ValueError("Book sottostante assente")
+    for side in ("bids", "asks"):
+        levels = book.get(side)
+        if not isinstance(levels, list) or not 1 <= len(levels) <= 500:
+            raise ValueError("Profondita sottostante assente o fuori limite")
+        prev = None
+        for level in levels:
+            if (not isinstance(level, (list, tuple)) or len(level) < 2
+                    or isinstance(level[0], bool) or isinstance(level[1], bool)):
+                raise ValueError("Livello book non valido")
+            price, quantity = positive(level[0]), positive(level[1])
+            if not price or not quantity or (prev is not None and
+                    (price >= prev if side == "bids" else price <= prev)):
+                raise ValueError("Livello book duplicato o fuori ordine")
+            prev = price
+    price_mid(book)
+    return book
+
+
+def simulate_synthetic_usdc(route, depths_by_pair, fx_books, rates, amount_eur,
+                            *, crypto_fee=0.008):
+    """Conditional model of a synthetic Pro trade, NOT two separate trades.
+
+    Books are native samples. The assumed route may differ from Kraken's
+    real routing. Apply one taker fee per completed synthetic direction;
+    received-asset fee convention is a simulation, not account evidence.
+    Both legs must fully cover the size. No maker scenario or claimed fill.
+    """
+    if route.get("tipo") != "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO":
+        raise ValueError("Percorso sintetico ipotetico non identificato")
+    legs = route.get("mercati_sottostanti")
+    if not isinstance(legs, list) or len(legs) != 2 or any(
+            not isinstance(p, str) or p.count("/") != 1 for p in legs):
+        raise ValueError("Percorso sottostante non valido")
+    token, quote = legs[0].split("/")
+    if (quote not in ("USD", "EUR") or route.get("coppia_operativa") != token+"/USDC"
+            or legs[1] not in ("USDC/"+quote, quote+"/USDC")):
+        raise ValueError("Valute del percorso incoerenti")
+    wallet_rate = positive((rates.get("USDC") or {}).get("eur"))
+    if not wallet_rate or not positive(amount_eur) or not 0 <= crypto_fee < 1:
+        raise ValueError("Importo, cambio EUR o commissione non validi")
+    book = _validated_cross_book(depths_by_pair.get(legs[0]))
+    fx = _validated_cross_book(fx_books.get(legs[1]))
+    usdc_is_base = legs[1].startswith("USDC/")
+    source_balance = amount_eur / wallet_rate
+    common, _ = execute_book(fx, "sell" if usdc_is_base else "buy", source_balance, 0)
+    qty_net, entry_fee = execute_book(book, "buy", common, crypto_fee)
+    proceeds, _ = execute_book(book, "sell", qty_net, 0)
+    final_usdc, exit_fee = execute_book(fx, "buy" if usdc_is_base else "sell",
+                                       proceeds, crypto_fee)
+    final_eur = final_usdc * wallet_rate
+    cost_eur = amount_eur - final_eur
+    cross_mid = price_mid(book) / (price_mid(fx) if usdc_is_base else 1/price_mid(fx))
+    fee_eur = (entry_fee * cross_mid + exit_fee) * wallet_rate
+    return {"tipo": "SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO",
+            "coppia": route["coppia_operativa"], "valuta_partenza": "USDC",
+            "importo_eur": amount_eur, "ritorno_eur": final_eur,
+            "costo_roundtrip_eur": cost_eur, "costo_roundtrip_pct": 100*cost_eur/amount_eur,
+            "fee_stimate_eur": fee_eur, "spread_slippage_stimati_eur": cost_eur-fee_eur,
+            "commissione_crypto_pct": 100*crypto_fee,
+            "n_conversioni": 0, "n_gambe_interne": 4,
+            "modalita_ingresso": "taker", "modalita_uscita": "taker",
+            "esecuzione_condizionale": True, "percorso": list(legs),
+            "ipotesi": "Due book campionati, una fee taker ipotetica per direzione; "
+                       "routing, MPP, accesso e fill Pro non attestati"}
+
+
+
+def stima_liquidabilita_usdc(route, books, disponibile, *, fee_ipotesi="0.008"):
+    """Capacity of ONE holding in USDC, not an order or an additive wallet total.
+
+    For an indirect route, consume the two native ladders with a single
+    assumed taker fee on the final USDC. The FX ladder limits the base
+    quantity actually supportable, not just the final proceeds.
+    """
+    from decimal import Decimal, localcontext, ROUND_DOWN
+    from fractions import Fraction
+    def frac(v):
+        if isinstance(v,bool) or not isinstance(v,(str,int,float,Decimal)):
+            raise ValueError("Numero book non valido")
+        d=Decimal(str(v))
+        if not d.is_finite():
+            raise ValueError("Numero book non finito")
+        return Fraction(d)
+    def shown(v):
+        with localcontext() as ctx:
+            ctx.prec=50
+            ctx.rounding=ROUND_DOWN
+            return format(Decimal(v.numerator)/Decimal(v.denominator),"f")
+    held,fee=frac(disponibile),frac(fee_ipotesi)
+    if held<0 or not 0<=fee<1:
+        raise ValueError("Disponibilita o fee non valide")
+    legs=route.get("mercati_sottostanti")
+    kind=route.get("tipo")
+    if (not isinstance(legs,list) or not all(isinstance(p,str) and p.count("/")==1 for p in legs)
+            or not isinstance(books,list) or len(books)!=len(legs)):
+        raise ValueError("Percorso book non valido")
+    if kind=="NATIVA":
+        if len(legs)!=1 or legs[0]!=route.get("coppia_operativa") or not legs[0].endswith("/USDC"):
+            raise ValueError("Identita book nativo")
+        fx=[]
+    elif kind=="PERCORSO_INCROCIATO_NON_ATTESTATO_PRO":
+        if len(legs)!=2:
+            raise ValueError("Numero gambe")
+        base,quote=legs[0].split("/")
+        if (quote not in ("USD","EUR") or route.get("coppia_operativa")!=base+"/USDC"
+                or legs[1] not in ("USDC/"+quote,quote+"/USDC")):
+            raise ValueError("Identita gambe")
+        # Input common currency capacity, output USDC per input unit.
+        fx_book=_validated_cross_book(books[1])
+        if legs[1].startswith("USDC/"):
+            fx=[(frac(r[0])*frac(r[1]),1/frac(r[0])) for r in fx_book["asks"]]
+        else:
+            fx=[(frac(r[1]),frac(r[0])) for r in fx_book["bids"]]
+    else:
+        raise ValueError("Percorso non attestabile")
+    token_book=_validated_cross_book(books[0])
+    remaining=held
+    gross=Fraction(0)
+    fx_index=0
+    fx_left=fx[0][0] if fx else Fraction(0)
+    for level in token_book["bids"]:
+        price,qty=frac(level[0]),frac(level[1])
+        take=min(remaining,qty)
+        if kind=="NATIVA":
+            gross+=take*price
+            remaining-=take
+        else:
+            while take>0 and fx_index<len(fx):
+                use=min(take,fx_left/price)
+                common=use*price
+                gross+=common*fx[fx_index][1]
+                remaining-=use
+                take-=use
+                fx_left-=common
+                if not fx_left:
+                    fx_index+=1
+                    if fx_index<len(fx):
+                        fx_left=fx[fx_index][0]
+        if not remaining or (fx and fx_index==len(fx)):
+            break
+    return {"stato":"CAPACITA_TOTALE_BOOK_OSSERVATA" if not remaining else "CAPACITA_PARZIALE_BOOK_OSSERVATA",
+            "quantita_base_teorica":shown(held-remaining),
+            "quantita_senza_profondita":shown(remaining),
+            "lordo_usdc":shown(gross),"netto_fee_ipotetica_usdc":shown(gross*(1-fee)),
+            "fee_ipotetica_usdc":shown(gross*fee),
+            "fee_taker_ipotizzata_pct":shown(fee*100),
+            "nessun_fill_attestato":True,
+            "usdc_effettivamente_disponibili_da_vendita":None,
+            "limite":"Capienza alternativa per singolo asset, NON sommabile; fee, routing, minimi e fill non attestati."}
+
+
 def price_mid(book):
     bid = positive(book["bids"][0][0])
     ask = positive(book["asks"][0][0])
@@ -166,8 +321,23 @@ def price_mid(book):
     return (bid + ask) / 2
 
 
+def bind_book_times(row, book_times):
+    """Attach actual clocks of every book used, not the composition time."""
+    if book_times is None:
+        return row
+    legs=list(dict.fromkeys(step.split(" (",1)[0] for step in row["percorso"]))
+    try:
+        times=[book_times[leg] for leg in legs]
+        if not all(isinstance(t,str) and t for t in times):
+            raise ValueError("Orari book mancanti")
+    except (KeyError,ValueError,TypeError):
+        return {k:row[k] for k in ("coppia","valuta_partenza")} | {"errore":"Orari book non verificabili"}
+    row.update(mercati_sottostanti=legs,orari_book_utc=times,osservato_utc=min(times))
+    return row
+
+
 def compare_for_token(alternatives, depths_by_pair, fx_books, rates, amount_eur=100,
-                      crypto_fee=0.008, fx_fee=0.002):
+                      crypto_fee=0.008, fx_fee=0.002, *, book_times=None):
     """Scenari per wallet EUR e USDC: nessuna classifica tra quote senza book."""
     results = []
     rates_eur = {key: value["eur"] for key, value in rates.items()}
@@ -182,7 +352,7 @@ def compare_for_token(alternatives, depths_by_pair, fx_books, rates, amount_eur=
             try:
                 result = simulate(pair,book,origin,amount_eur,rates_eur,fx_books,
                                   crypto_fee,fx_fee)
-                results.append(result)
+                results.append(bind_book_times(result,book_times))
             except ValueError as ex:
                 results.append({"coppia":pair,"valuta_partenza":origin,
                                 "errore":str(ex)})
@@ -190,7 +360,7 @@ def compare_for_token(alternatives, depths_by_pair, fx_books, rates, amount_eur=
 
 
 def compare_modes(token_pair, book, starting_currency, amount_eur, eur_per_quote,
-                  fx_books, crypto_fee=0.008, maker_fee=0.004, fx_fee=0.002):
+                  fx_books, crypto_fee=0.008, maker_fee=0.004, fx_fee=0.002, *, book_times=None):
     """Confronto T/T, M/M, M/T, T/M sullo stesso itinerario valutario.
 
     Solo T/T è un'ipotesi di esecuzione immediata soggetta a mutamento del book.
@@ -209,6 +379,7 @@ def compare_modes(token_pair, book, starting_currency, amount_eur, eur_per_quote
                 token_pair, book, starting_currency, amount_eur, eur_per_quote,
                 fx_books, crypto_fee=crypto_fee, fx_fee=fx_fee,
                 buy_mode=inbound, sell_mode=outbound, maker_fee=maker_fee)
+            row=bind_book_times(row,book_times)
             row["scenario"] = name
             outputs.append(row)
         except ValueError as exc:

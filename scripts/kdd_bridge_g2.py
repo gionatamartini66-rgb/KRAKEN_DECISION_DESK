@@ -560,13 +560,26 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
     if not isinstance(rows, list):
         return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
     recent, stale = 0, 0
+    usdc_rows=[]
+    is_usdc=book.get("schema")=="USDC_V1"
+    base_fresh = mercato_stato == "RECENTE" and saldo_stato == "RECENTE"
     for row in rows:
         if not isinstance(row, dict):
             return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
         if row.get("stato") != "BOOK_PUBBLICO_OSSERVATO":
+            if is_usdc:
+                usdc_rows.append({"indice":row.get("indice"),"token":row.get("token"),"stato":row.get("stato"),"stima":None})
             continue
         try:
             seen = instant(row.get("osservato_utc"))
+            if is_usdc:
+                times=row.get("orari_book_utc")
+                path=row.get("percorso") or {}
+                if (not isinstance(times,list) or len(times)!=len(path.get("pair_keys") or [])
+                        or not times or min(instant(t) for t in times)!=seen
+                        or max(instant(t) for t in times)>now
+                        or (max(instant(t) for t in times)-seen).total_seconds()>300):
+                    raise ValueError("Orari gambe USDC incoerenti")
             delta = (now-seen).total_seconds()
         except (BridgeError, TypeError, ValueError):
             return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
@@ -578,11 +591,18 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
             recent += 1
         else:
             stale += 1
-    base_fresh = mercato_stato == "RECENTE" and saldo_stato == "RECENTE"
+        if is_usdc:
+            estimate=row.get("stima")
+            fresh=delta<=300 and base_fresh and isinstance(estimate,dict)
+            usdc_rows.append({"indice":row.get("indice"),"token":row.get("token"),
+                              "stato":"RECENTE_SOLO_FEE_IPOTETICA" if fresh else "NON_UTILIZZABILE",
+                              "percorso":row.get("percorso"),"stima":estimate if fresh else None,
+                              "osservato_utc":row.get("osservato_utc")})
     return {"stato": ("DATI_BASE_NON_RECENTI" if recent and not base_fresh else
                        "SCADUTO" if stale else
                        "RECENTE_SOLO_FEE_IPOTETICA" if recent else "NESSUN_BOOK_USABILE"),
             "book_recenti": recent, "book_scaduti": stale,
+            **({"schema":"USDC_V1","righe_usdc":usdc_rows} if is_usdc else {}),
             "limite": "Fee, negoziabilita e bid restano da confermare prima dell'ordine manuale."}
 
 
@@ -752,11 +772,23 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
             age=(moment-instant(fund_time)).total_seconds()
             fund_current=fund_current and -120<=age<=3600
         else:fund_current=False
+        cost_rows=[]
+        if costs_current:
+            for cost in costs.get("righe",[]):
+                if not isinstance(cost,dict):
+                    continue
+                if (wallet.cost_book_status(cost,moment)!="RECENTE"
+                        or cost.get("stato")!="IPOTESI_RECENTE"):
+                    cost=dict(cost,stato="COSTO_STORICO_O_NON_VERIFICABILE",
+                              costo_roundtrip_eur=None)
+                cost_rows.append(cost)
+        costs_current=any(row.get("stato")=="IPOTESI_RECENTE" and
+                          row.get("costo_roundtrip_eur") is not None for row in cost_rows)
         complementary_at_read={
             "costi_roundtrip":{
                 "stato":"IPOTESI_RECENTE" if costs_current else
                         "NON_ACQUISITO" if not costs else "SCADUTO_O_NON_VERIFICATO",
-                "righe":costs.get("righe",[]) if costs_current else [],
+                "righe":cost_rows,
                 "limite":"Fee ipotetiche e book campionato, nessuna esecuzione"},
             "flusso_spot":{
                 "stato":"DISPONIBILE" if flow_current else
@@ -772,6 +804,9 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                 "offerta_circolante":fundamentals.get("offerta_circolante") if fund_current else None}}
         out.append({
             "token":token,"coppia_analisi":pair,
+            "percorso_usdc":wallet.usdc_route_at_read(token,item.get("percorso_usdc"),
+                (item["percorso_usdc"].get("osservato_utc")
+                 if isinstance(item.get("percorso_usdc"),dict) else None),moment),
             "categoria":item.get("categoria"),"motivazione":item.get("motivazione"),
             "origine_scanner":origin,
             "copertura_scanner":item.get("copertura_scanner"),
@@ -997,6 +1032,10 @@ def read_context(bundle, *, now=None, expected_sha256=None):
                        "limite":"Volume EUR stimato e spread indicativo: NON trasferimenti blockchain"}
         observations.append({"indice": i, "token": row.get("token"),
                              "mercato_spot_kraken_alla_lettura":spot_read,
+                             "percorso_usdc":wallet.usdc_route_at_read(row.get("token"),
+                                 row.get("percorso_usdc"),
+                                 (row["percorso_usdc"].get("osservato_utc")
+                                  if isinstance(row.get("percorso_usdc"),dict) else None),moment),
                              "stato_identita": row.get("stato_identita"),
                              "timeframe_ricalcolati": states,
                              "figure_candlestick_alla_lettura": figure_read_states,
