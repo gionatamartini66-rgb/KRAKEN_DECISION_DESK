@@ -918,6 +918,19 @@ class EconomicEvidenceTests(unittest.TestCase):
                 "macro":e.macro([],T)}
         return source,positions,shortlist
 
+    def test_extended_release_sources_and_fx_transmission(self):
+        for token,repo in {"BNB":"bnb-chain/bsc","NEAR":"near/nearcore","SUI":"MystenLabs/sui","XRP":"XRPLF/rippled"}.items():
+            identity=self.ident(token)
+            self.assertEqual(identity["repository_primario"],repo)
+            ev=e.release_event(identity,{"html_url":"https://github.com/"+repo+"/releases/tag/v1",
+                "tag_name":"v1","name":"Software release","published_at":T.isoformat()},T,T)
+            self.assertEqual(ev["stato"],"VERIFICATO")
+            self.assertEqual(ev["adozione_rete"],"NON_VERIFICATA")
+        fact={"tipo":"USD_EUR","valore":1.25,"unita":"USD per EUR","stato_prova":"OSSERVATO",
+              "fonte":"https://data-api.ecb.europa.eu","periodo":"2026-11-10"}
+        self.assertEqual(e.macro_transmission([fact])[0]["valore_eur_per_1_usd"],0.8)
+        self.assertIsNone(e.macro_transmission([dict(fact,stato_prova="SCADUTO")])[0]["valore_eur_per_1_usd"])
+
     def test_cp2_releases_rotate_all_projects_and_read_as_historical(self):
         """Four curated real repositories, synthetic response bytes, two cycles."""
         import json

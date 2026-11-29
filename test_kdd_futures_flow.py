@@ -593,6 +593,18 @@ class FuturesFlowTests(unittest.TestCase):
         self.assertEqual(flow.markets_at_read(source,["BTC"],now)["righe"][0]["token"],"BTC")
         self.assertEqual(len(flow.markets_at_read(source,["BTC"],now)["righe"]),1)
 
+    def test_participation_context_no_cross_contract_size_sum(self):
+        def row(token,delta,end="2026-11-09T17:00:00+00:00"):
+            return {"token":token,"approfondimento":{"strumento":"PF_"+token+"USD","metriche":{
+                "open-interest":{"stato":"OSSERVATO","fine_utc":end,"variazione_4h":"2"},
+                "cvd":{"stato":"OSSERVATO","fine_utc":end,"delta_4h":delta}}}}
+        a={"righe":[row("BTC","100"),row("SOL","3"),row("SUI","-100000")]}
+        view=flow.participation_context(a)
+        self.assertEqual(view["n_alt_delta_positivo"],1)
+        self.assertEqual(view["n_alt_delta_negativo"],1)
+        a["righe"][2]=row("SUI","-1","2026-11-09T16:00:00+00:00")
+        self.assertIsNone(flow.participation_context(a)["n_alt_delta_negativo"])
+
     def test_multicontract_rejects_gaps_and_ongoing_bars(self):
         end=int(self.now.timestamp())//3600*3600
         stamps=list(range(end-6*3600,end+3600,3600))

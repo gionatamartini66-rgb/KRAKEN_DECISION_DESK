@@ -818,13 +818,16 @@ def _read_assets(raw, owned, candidates, economic, now):
 _BASE_COLLECT = collect
 _BASE_AT_READ = at_read
 
-def collect(now, positions, candidates, *, fetch=None, economics=None, previous=None):
+def collect(now, positions, candidates, *, fetch=None, economics=None, previous=None, defi_extended=False):
     original = _BASE_COLLECT(now, positions, candidates, fetch=fetch)
     if economics is not None:
         old = previous.get("asset_reti") if isinstance(previous, dict) else None
         original["asset_reti"] = _collect_assets(
             _now(now), original["roster_posizioni"], original["roster_candidati"],
             economics, old, fetch or _http)
+        if defi_extended:
+            original["contesto_defi"]=defi_collect(_now(now),original["asset_reti"],
+                previous.get("contesto_defi") if isinstance(previous,dict) else None,fetch or _http)
     return original
 
 
@@ -838,6 +841,8 @@ def at_read(source, positions, candidates, now, *, economics=None):
         result["asset_reti"] = _read_assets(
             enriched, _roster(positions), _roster(candidates, candidate=True),
             economics, _now(now))
+        if "contesto_defi" in original:
+            result["contesto_defi"]=defi_read(original["contesto_defi"],result["asset_reti"],_now(now))
     return result
 
 # KDD-17 G2/2: integrate a single reusable public capital-flow producer into
@@ -864,3 +869,219 @@ def _read_assets(raw, owned, candidates, economic, now):
         result["flussi_capitale"] = kdd_capital_flow.at_read(
             raw["flussi_capitale"], result, economic, now)
     return result
+
+# KDD-19: economic context from bounded chain and protocol observations.
+# Use validated project identity, not symbol matching. A chain aggregate is
+# never attributed to a holder or to a protocol token's cash flow.
+DEFI_SCHEMA = "kdd-defi-context-v001"
+DEFI_CHAINS = {"ethereum":("Ethereum","eth"),"bsc":("BSC","bsc"),
+               "near":("Near","near"),"solana":("Solana","solana"),
+               "sui":("Sui","sui"),"avalanche":("Avalanche","avax")}
+DEFI_PROTOCOLS = {"jupiter-exchange-solana":("jupiter","solana")}
+DEFI_QUERY = "excludeTotalDataChart=true&excludeTotalDataChartBreakdown=true"
+DEFI_BUDGET = 8
+DEFI_DOC = "https://docs.llama.fi/analysts/data-definitions"
+DEFI_LIMIT = ("Dati aggregati USD; TVL varia anche per prezzo, fees sono incassi lordi, "
+              "revenue non equivale a ricavo del tokenholder. Pool campionati, non profondita eseguibile.")
+
+
+def _defi_targets(rows):
+    chains=set();protocols=set()
+    for family in ("posizioni","candidati"):
+        for r in rows.get(family,[]):
+            if not isinstance(r,dict):continue
+            project=r.get("progetto_id")
+            native=NATIVE_IDS.get(project)
+            if native and native[0]==r.get("token") and native[1] in DEFI_CHAINS:
+                chains.add(native[1])
+            if project in DEFI_PROTOCOLS:
+                protocols.add(project);chains.add(DEFI_PROTOCOLS[project][1])
+    return sorted(chains),sorted(protocols)
+
+
+def _defi_url(target, metric):
+    if metric in ("protocol_fees","protocol_revenue"):
+        slug,_=DEFI_PROTOCOLS[target]
+        typ="dailyFees" if metric=="protocol_fees" else "dailyRevenue"
+        return "https://api.llama.fi/summary/fees/"+slug+"?dataType="+typ+"&"+DEFI_QUERY
+    name,network=DEFI_CHAINS[target]
+    if metric=="tvl":return "https://api.llama.fi/v2/historicalChainTvl/"+name
+    if metric=="dex":return "https://api.llama.fi/overview/dexs/"+name+"?"+DEFI_QUERY
+    if metric=="pools":return "https://api.geckoterminal.com/api/v2/networks/"+network+"/pools?page=1"
+    if metric=="bridge":return "https://bridges.llama.fi/bridgevolume/"+name
+    if metric in ("fees","revenue"):
+        typ="dailyFees" if metric=="fees" else "dailyRevenue"
+        return "https://api.llama.fi/overview/fees/"+name+"?"+DEFI_QUERY+"&dataType="+typ
+    raise ValueError("unknown metric")
+
+
+def _defi_tvl(raw, now):
+    if not isinstance(raw,list) or not 2<=len(raw)<=10000:raise ValueError("TVL series")
+    # Use only closed UTC days; exact seven-day lag, never nearest neighbour.
+    end=int(now.timestamp())//86400*86400
+    points={}
+    for r in raw:
+        ts=r.get("date")
+        if type(ts) is not int or ts%86400 or ts in points or ts>end+86400:
+            raise ValueError("TVL timestamp")
+        points[ts]=str(_number(r["tvl"]))
+    closed=[t for t in points if t<end]
+    if not closed:raise ValueError("TVL without closed day")
+    last=max(closed)
+    if end-last>3*86400:raise ValueError("TVL too old")
+    earlier=last-7*86400
+    return {"giorno_utc":dt.datetime.fromtimestamp(last,UTC).date().isoformat(),
+            "tvl_usd":points[last],
+            "giorno_precedente_utc":dt.datetime.fromtimestamp(earlier,UTC).date().isoformat() if earlier in points else None,
+            "tvl_7g_fa_usd":points.get(earlier)}
+
+
+def _defi_parse(target,metric,raw,now):
+    if metric=="tvl":return _defi_tvl(raw,now)
+    if metric=="pools":
+        rows=raw["data"]; network=DEFI_CHAINS[target][1]
+        if not isinstance(rows,list) or not 1<=len(rows)<=20:raise ValueError("pool page")
+        pools=[]
+        for r in rows:
+            a=r["attributes"];address=a["address"]; ident=r["id"]
+            if (r.get("type")!="pool" or not isinstance(address,str) or
+                    not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",address)
+                    or ident!=network+"_"+address or any(p["id"]==ident for p in pools)):
+                raise ValueError("pool identity")
+            pools.append({"id":ident,"riserva_usd":str(_number(a["reserve_in_usd"])),
+                          "volume_24h_usd":str(_number(a["volume_usd"]["h24"]))})
+        return {"pools":pools}
+    if metric=="bridge":
+        # Current free endpoint returns HTTP 402; even a 200 must not be
+        # interpreted until its schema and transfer direction are verified.
+        raise ValueError("bridge schema non attestato")
+    if metric.startswith("protocol_"):
+        slug,_=DEFI_PROTOCOLS[target]
+        if raw.get("gecko_id")!=target or raw.get("slug")!=slug:
+            raise ValueError("protocol identity")
+    elif raw.get("chain")!=DEFI_CHAINS[target][0]:
+        raise ValueError("chain identity")
+    fields=("total24h","total7d","total30d","total14dto7d")
+    values={k:str(_number(raw[k])) if raw.get(k) is not None else None for k in fields}
+    if values["total24h"] is None or values["total7d"] is None:
+        raise ValueError("metric unavailable")
+    return values
+
+
+def _defi_view(target,metric,values,now):
+    if metric=="tvl":
+        day=dt.date.fromisoformat(values["giorno_utc"]);current=_number(values["tvl_usd"])
+        if not 0<(now.date()-day).days<=3:raise ValueError("closed TVL day")
+        prior=values["tvl_7g_fa_usd"];old_day=values["giorno_precedente_utc"]
+        if (prior is None)!=(old_day is None):raise ValueError("TVL lag")
+        old=_number(prior) if prior is not None else None
+        if old is not None and (day-dt.date.fromisoformat(old_day)).days!=7:raise ValueError("TVL lag")
+        return dict(values,variazione_7g_pct=str(((current/old-1)*100).quantize(Decimal(".0001"))) if old else None)
+    if metric=="pools":
+        rows=values["pools"];network=DEFI_CHAINS[target][1]
+        if not isinstance(rows,list) or not 1<=len(rows)<=20:raise ValueError("pool page")
+        ids=set();pools=[]
+        for row in rows:
+            ident=row["id"]
+            if not isinstance(ident,str) or not re.fullmatch(re.escape(network)+r"_[A-Za-z0-9_-]{1,128}",ident) or ident in ids:
+                raise ValueError("pool ID")
+            ids.add(ident)
+            pools.append({"id":ident,"riserva_usd":str(_number(row["riserva_usd"])),
+                          "volume_24h_usd":str(_number(row["volume_24h_usd"]))})
+        return {"pools":pools,"n_pool":len(pools),
+                "somma_riserve_campione_usd":str(sum(_number(r["riserva_usd"]) for r in pools)),
+                "somma_volume_campione_24h_usd":str(sum(_number(r["volume_24h_usd"]) for r in pools)),
+                "limite":"Prima pagina pool, non TVL totale della chain o liquidita del token."}
+    fields=("total24h","total7d","total30d","total14dto7d")
+    if set(values)!=set(fields):raise ValueError("metric fields")
+    clean={k:str(_number(values[k])) if values[k] is not None else None for k in fields}
+    if clean["total24h"] is None or clean["total7d"] is None:raise ValueError("metric missing")
+    prev=_number(clean["total14dto7d"]) if clean["total14dto7d"] is not None else None
+    return dict(clean,variazione_7g_su_7g_pct=str(((_number(clean["total7d"])/prev-1)*100).quantize(Decimal(".0001"))) if prev else None)
+
+
+def defi_collect(now, rows, previous, fetch):
+    chains,protocols=_defi_targets(rows)
+    previous=previous if isinstance(previous,dict) else {}
+    prior=previous.get("prossima_chain")
+    chosen=next((c for c in chains if isinstance(prior,str) and c>=prior),chains[0] if chains else None)
+    prior_p=previous.get("prossimo_protocollo")
+    protocol=next((p for p in protocols if isinstance(prior_p,str) and p>=prior_p),protocols[0] if protocols else None)
+    targets=[(c,m) for c in chains for m in ("tvl","fees","revenue","dex","pools","bridge")]
+    targets += [(p,m) for p in protocols for m in ("protocol_fees","protocol_revenue")]
+    old={(r.get("target"),r.get("metrica")):r for r in previous.get("righe",[]) if isinstance(r,dict)} if isinstance(previous.get("righe",[]),list) else {}
+    output=[];calls=0
+    for target,metric in targets:
+        url=_defi_url(target,metric)
+        selected=target==protocol if metric.startswith("protocol_") else target==chosen
+        row={"target":target,"metrica":metric,"fonte":url,"stato":"RINVIATO_BUDGET","acquisito_utc":None,"valori":None}
+        if metric=="bridge" and old.get((target,metric),{}).get("motivo")=="HTTP_402":
+            row.update(stato="FONTE_NON_DISPONIBILE",motivo="HTTP_402")
+        elif selected:
+            calls+=1
+            try:
+                values=_defi_parse(target,metric,fetch(url),now)
+                _defi_view(target,metric,values,now)
+                row.update(stato="OSSERVATO",acquisito_utc=now.isoformat(timespec="seconds"),valori=values)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError) as exc:
+                row.update(stato="FONTE_NON_DISPONIBILE",motivo="HTTP_"+str(exc.code) if hasattr(exc,"code") else type(exc).__name__)
+        else:
+            last=old.get((target,metric),{})
+            try:
+                when=_timestamp(last["acquisito_utc"])
+                if last["fonte"]==url and last["stato"] in ("OSSERVATO","STORICO_NON_AGGIORNATO") and dt.timedelta(0)<=now-when<=dt.timedelta(days=7):
+                    _defi_view(target,metric,last["valori"],when)
+                    row.update(stato="STORICO_NON_AGGIORNATO",acquisito_utc=last["acquisito_utc"],valori=last["valori"])
+            except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):pass
+        output.append(row)
+    return {"schema":DEFI_SCHEMA,"righe":output,"richieste":calls,"budget":DEFI_BUDGET,
+            "prossima_chain":chains[(chains.index(chosen)+1)%len(chains)] if chosen else None,
+            "prossimo_protocollo":protocols[(protocols.index(protocol)+1)%len(protocols)] if protocol else None}
+
+
+def defi_read(raw, rows, now):
+    chains,protocols=_defi_targets(rows)
+    if not isinstance(raw,dict) or raw.get("schema")!=DEFI_SCHEMA:
+        return {"schema":DEFI_SCHEMA,"stato":"NON_ACQUISITO","righe":[]}
+    targets={(c,m) for c in chains for m in ("tvl","fees","revenue","dex","pools","bridge")}
+    targets|={(p,m) for p in protocols for m in ("protocol_fees","protocol_revenue")}
+    rr=raw.get("righe")
+    if (not isinstance(rr,list) or len(rr)!=len(targets) or type(raw.get("richieste")) is not int
+            or not 0<=raw["richieste"]<=DEFI_BUDGET):raise ValueError("DeFi roster/budget")
+    out=[];seen=set()
+    for r in rr:
+        target,metric=r["target"],r["metrica"];key=(target,metric)
+        if key not in targets or key in seen or r["fonte"]!=_defi_url(*key):raise ValueError("DeFi identity")
+        seen.add(key)
+        state=r["stato"];values=r["valori"];observed=r["acquisito_utc"]
+        item={"target":target,"metrica":metric,"fonte":r["fonte"],"stato":state,
+              "acquisito_utc":observed,"valori":None}
+        if state in ("OSSERVATO","STORICO_NON_AGGIORNATO"):
+            when=_timestamp(observed)
+            if when>now:raise ValueError("future DeFi observation")
+            if metric=="bridge":raise ValueError("bridge schema unsupported")
+            view=_defi_view(target,metric,values,when)
+            fresh=state=="OSSERVATO" and now-when<=dt.timedelta(minutes=30)
+            item.update(stato="OSSERVATO_CON_LIMITI" if fresh else "STORICO_NON_AGGIORNATO",
+                        valori=view if fresh else None,
+                        periodo_storico_utc=observed if not fresh else None)
+        elif state in ("RINVIATO_BUDGET","FONTE_NON_DISPONIBILE"):
+            if observed is not None or values is not None:raise ValueError("invented DeFi measurement")
+            item["motivo"]=r.get("motivo")
+        else:raise ValueError("unknown DeFi state")
+        out.append(item)
+    bindings=[]
+    for family in ("posizioni","candidati"):
+        for r in rows.get(family,[]):
+            c,p=_defi_targets({family:[r]})
+            bindings.append({"gruppo":family,"token":r.get("token"),
+                             "progetto_id":r.get("progetto_id"),"chain_contesto":c,
+                             "protocollo_contesto":p,
+                             "limite":"Contesto di rete/protocollo, non ricavo del possessore."})
+    return {"schema":DEFI_SCHEMA,"stato":"EVIDENZE_CON_LIMITI","righe":out,
+            "associazioni_asset":bindings,
+            "richieste":raw["richieste"],"budget":DEFI_BUDGET,
+            "metodologia":DEFI_DOC,"limite":DEFI_LIMIT,
+            "ipotesi":"Crescita di utilizzo e incassi puo sostenere la tesi economica del protocollo.",
+            "controipotesi":"Prezzi, incentivi, duplicazioni e ripartizione dei ricavi possono spiegare il dato senza domanda del token.",
+            "riesame":"Confrontare periodi omogenei e meccanismo di cattura del valore, non sommare famiglie."}

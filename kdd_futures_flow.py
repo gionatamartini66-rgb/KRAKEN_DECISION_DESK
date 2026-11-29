@@ -658,3 +658,30 @@ def markets_at_read(source, tokens, now):
     return {"schema":MULTI_VERSION,"stato":"EVIDENZE_CON_LIMITI","righe":output,
             "richieste":source["richieste"],"budget":2+5*DEEP_LIMIT,
             "ultimo_approfondito":source.get("ultimo_approfondito"),"limite":MULTI_LIMIT}
+
+def participation_context(verified):
+    """Summarize ONLY the read-validated sample, never sum contract units."""
+    rows=verified.get("righe",[]) if isinstance(verified,dict) else []
+    sample=[];ends=set()
+    for r in rows:
+        deep=r.get("approfondimento",{})
+        m=deep.get("metriche",{})
+        oi=m.get("open-interest",{});cvd=m.get("cvd",{})
+        if oi.get("stato")!="OSSERVATO" or cvd.get("stato")!="OSSERVATO":continue
+        if oi.get("fine_utc")!=cvd.get("fine_utc"):continue
+        try:
+            delta=_number(cvd["delta_4h"],signed=True)
+            change=_number(oi["variazione_4h"],signed=True)
+        except (ValueError,KeyError,TypeError,ArithmeticError):continue
+        ends.add(oi["fine_utc"])
+        sample.append({"token":r["token"],"strumento":deep["strumento"],"fine_utc":oi["fine_utc"],
+                       "delta_4h_segno":"POSITIVO" if delta>0 else "NEGATIVO" if delta<0 else "ZERO",
+                       "oi_4h_segno":"AUMENTO" if change>0 else "DIMINUZIONE" if change<0 else "ZERO"})
+    alt=[r for r in sample if r["token"]!="BTC"]
+    comparable=len(ends)==1 and len(alt)>=2
+    return {"stato":"CAMPIONE_COMPARABILE" if comparable else "COPERTURA_INSUFFICIENTE",
+            "contratti_con_oi_cvd_4h":sample,"n_contratti":len(sample),
+            "n_altcoin_comparabili":len(alt) if comparable else 0,
+            "n_alt_delta_positivo":sum(r["delta_4h_segno"]=="POSITIVO" for r in alt) if comparable else None,
+            "n_alt_delta_negativo":sum(r["delta_4h_segno"]=="NEGATIVO" for r in alt) if comparable else None,
+            "limite":"Conteggio dei soli segni del campione Kraken perpetual, non breadth globale o volume aggregato; una famiglia, nessun voto aggiuntivo al regime."}

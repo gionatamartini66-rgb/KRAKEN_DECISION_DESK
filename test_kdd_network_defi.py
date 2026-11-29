@@ -30,6 +30,13 @@ def fake_fetch(url, payload=None):
                 {"name":"Solana","tvl":5080652974.44}]
     if url==evidence.DEX_URL:
         return {"chain":"Sui","total24h":27216147,"total7d":165543653}
+    if url.startswith(("https://api.llama.fi/v2/historicalChainTvl/",
+                       "https://api.llama.fi/overview/fees/",
+                       "https://api.llama.fi/overview/dexs/",
+                       "https://api.llama.fi/summary/fees/",
+                       "https://api.geckoterminal.com/api/v2/networks/",
+                       "https://bridges.llama.fi/bridgevolume/")):
+        raise OSError("synthetic additional DeFi source unavailable")
     raise AssertionError("unexpected URL")
 
 
@@ -37,6 +44,49 @@ class NetworkDefiTests(unittest.TestCase):
     def rows(self):
         return [{"token":"BTC"},{"token":"SUI"},{"token":"SOL"},
                 {"token":"NEAR"}], [{"token":"SUI","coppia_analisi":"SUI/EUR"}]
+
+    def test_extended_defi_rotation_closed_dates_protocol_and_pool_coverage(self):
+        rows={"posizioni":[{"token":"SOL","progetto_id":"solana"},
+                           {"token":"SUI","progetto_id":"sui"},
+                           {"token":"JUP","progetto_id":"jupiter-exchange-solana"}],"candidati":[]}
+        end=int(T.timestamp())//86400*86400
+        calls=[]
+        def get(url):
+            calls.append(url)
+            if "/historicalChainTvl/" in url:
+                return [{"date":end-8*86400,"tvl":100},{"date":end-86400,"tvl":120},
+                        {"date":end,"tvl":999}]
+            if "/networks/" in url:
+                net=url.split("/networks/")[1].split("/")[0]
+                return {"data":[{"id":net+"_pool1","type":"pool","attributes":
+                    {"address":"pool1","reserve_in_usd":"500","volume_usd":{"h24":"200"}}}]}
+            if "bridgevolume" in url:
+                from urllib.error import HTTPError
+                raise HTTPError(url,402,"Payment Required",None,None)
+            val={"total24h":20,"total7d":100,"total14dto7d":80,"total30d":400}
+            if "/summary/fees/" in url:val.update(slug="jupiter",gecko_id="jupiter-exchange-solana")
+            else:val["chain"]="Solana" if "/Solana?" in url else "Sui"
+            return val
+        raw=evidence.defi_collect(T,rows,None,get)
+        self.assertEqual(len(calls),8)
+        read=evidence.defi_read(raw,rows,T)
+        by={(r["target"],r["metrica"]):r for r in read["righe"]}
+        self.assertEqual(by["solana","tvl"]["valori"]["variazione_7g_pct"],"20.0000")
+        self.assertEqual(by["solana","fees"]["valori"]["variazione_7g_su_7g_pct"],"25.0000")
+        self.assertEqual(by["solana","pools"]["valori"]["n_pool"],1)
+        self.assertEqual(by["solana","bridge"]["motivo"],"HTTP_402")
+        self.assertEqual(by["sui","tvl"]["stato"],"RINVIATO_BUDGET")
+        self.assertEqual(by["jupiter-exchange-solana","protocol_fees"]["stato"],"OSSERVATO_CON_LIMITI")
+        self.assertEqual(read["associazioni_asset"][2]["protocollo_contesto"],["jupiter-exchange-solana"])
+        stale=evidence.defi_read(raw,rows,T+dt.timedelta(hours=1))
+        self.assertIsNone(stale["righe"][0]["valori"])
+        second=evidence.defi_collect(T+dt.timedelta(minutes=1),rows,raw,get)
+        self.assertEqual(second["prossima_chain"],"solana")
+        self.assertEqual(second["righe"][0]["stato"],"STORICO_NON_AGGIORNATO")
+        self.assertEqual(second["righe"][5]["motivo"],"HTTP_402")
+        bad=copy.deepcopy(raw);bad["righe"][0]["fonte"]="https://example.com"
+        with self.assertRaises(ValueError):evidence.defi_read(bad,rows,T)
+        with self.assertRaises(ValueError):evidence._defi_parse("jupiter-exchange-solana","protocol_fees",{"gecko_id":"other","slug":"jupiter"},T)
 
     def test_public_collection_and_full_roster_to_read_with_limits(self):
         positions,candidates=self.rows()

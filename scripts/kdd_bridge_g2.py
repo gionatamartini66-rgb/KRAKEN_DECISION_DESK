@@ -1133,6 +1133,7 @@ def read_context(bundle, *, now=None, expected_sha256=None):
             "evidenze_economiche_alla_lettura": economic_read,
             "flusso_futures_alla_lettura": futures_at_read,
             "mercati_futures_alla_lettura": futures_markets,
+            "partecipazione_futures_multicontratto":kdd_futures_flow.participation_context(futures_markets),
             "flussi_spot_patrimonio_alla_lettura":spot_holdings,
             "rete_defi_alla_lettura": network_at_read,
             "circolazione_capitale_vs_spot": capital_market_context(

@@ -28,7 +28,7 @@ def _load_catalog():
         return {}
 
 _CURATED = _load_catalog()
-PROJECTS = {k: (v["id"], v["name"], v.get("repository"))
+PROJECTS = {k: (v["id"], v["name"], v.get("release_repository",v.get("repository")))
             for k, v in _CURATED.items()}
 PROJECT_CAVEATS = {k: v["caveat"] for k, v in _CURATED.items()
                    if isinstance(v.get("caveat"), str)}
@@ -1363,6 +1363,33 @@ def project_events_view(row, verified_primary):
             "nessuna_causalita_di_prezzo":True}
 
 
+def macro_transmission(facts):
+    """Economic mechanisms only; a published fact cannot imply a price move."""
+    current={r["tipo"]:r for r in facts if isinstance(r,dict)
+             and r.get("stato_prova")=="OSSERVATO" and isinstance(r.get("tipo"),str)}
+    fx=current.get("USD_EUR") or {}
+    rate=numeric(fx.get("valore"))
+    valid=rate is not None and rate>0 and fx.get("unita")=="USD per EUR"
+    # Unit exposure: if the USD price is unchanged, EUR value is divided by
+    # USD-per-EUR. Not the actual wallet and not a stress forecast.
+    currency={"famiglia":"CAMBIO_EUR_USD","stato":"OSSERVATO" if valid else "NON_VALUTABILE",
+              "usd_per_eur":rate if valid else None,"periodo":fx.get("periodo") if valid else None,
+              "fonte":fx.get("fonte") if valid else None,
+              "valore_eur_per_1_usd":round(1/rate,8) if valid else None,
+              "ipotesi":"A prezzo USD invariato, EUR piu forte riduce il controvalore EUR; EUR piu debole lo aumenta.",
+              "controipotesi":"Il prezzo USD puo variare simultaneamente; USDC/USDT non sono USD garantiti.",
+              "riesame":"Confrontare cambio BCE, book FX Kraken, prezzo token e scostamento stablecoin.",
+              "limite":"Sensibilita di una unita USD, non esposizione o rendimento del portafoglio."}
+    liquid=[{"tipo":k,"fonte":current[k].get("fonte"),"periodo":current[k].get("periodo")}
+            for k in ("EA_M3_GROWTH","ECB_DEPOSIT_RATE","ECB_MAIN_REFI_RATE","ETF_BTC_FARSIDE","ETF_ETH_FARSIDE","STABLECOIN_LLAMA")
+            if k in current]
+    return [currency,{"famiglia":"LIQUIDITA_E_ACCESSO","stato":"FATTI_CORRENTI" if liquid else "NON_VALUTABILE",
+             "fonti_correnti":liquid,
+             "ipotesi":"Tassi, flussi ETF e stock stablecoin possono cambiare finanziamento e partecipazione.",
+             "controipotesi":"Stock e flussi non attestano capitali pronti a comprare token, restrizioni o profondita Kraken.",
+             "riesame":"Misurare separatamente flussi, stock, spread, profondita, conversioni ed eleggibilita conto."}]
+
+
 def macro_primary_context(primary, published_feed, now):
     """CP3: economic context from one read-validated primary producer only.
 
@@ -1503,6 +1530,7 @@ def macro_primary_context(primary, published_feed, now):
         "fatti":facts[:20],"fatti_totali_nel_campione":len(facts),
         "fatti_non_mostrati":max(0,len(facts)-20),
         "scenari_condizionali":scenarios,
+        "canali_trasmissione":macro_transmission(facts),
         "copertura_fonti":source_coverage,
         "duplicati_rss_gia_contati":duplicate_links,
         "numero_feed_primari_freschi":sum(x.get("stato_alla_lettura")=="OSSERVATO" for x in rss),
@@ -2001,7 +2029,10 @@ def at_read(source, positions, shortlist, now, *, requested=None, packet_generat
             and abs((now-earlier_read).total_seconds())<=1
             and earlier_context!=macro_context
             and earlier_context!=_historical_provenance_view(
-                macro_context,{}, "macro")):
+                macro_context,{}, "macro")
+            and earlier_context!={k:v for k,v in macro_context.items() if k!="canali_trasmissione"}
+            and earlier_context!=_historical_provenance_view(
+                {k:v for k,v in macro_context.items() if k!="canali_trasmissione"}, {}, "macro")):
         raise ValueError("Macro context at GPT read distorted")
     result["contesto_macro_primario"]=macro_context
     # The existing technical regime is provisional. A single validated final
