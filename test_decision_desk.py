@@ -2514,6 +2514,68 @@ class DeskTests(unittest.TestCase):
                              ['confronto_testuale_A_B']['stato'],
                              'CAMPO_TESTUALE_DIVERSO')
 
+    def test_spot_portfolio_rotation_reuse_and_profile_reader(self):
+        import datetime as dt
+        import flusso_spot as f
+        from scripts import kdd_wallet_packet_g0 as p,kdd_bridge_g2 as bridge
+        from unittest.mock import patch
+        now=1800000000
+        moment=dt.datetime.fromtimestamp(now,dt.timezone.utc)
+        tokens=["AAA","BBB","CCC","DDD","EEE"]
+        pairs={t+"USD":{"wsname":t+"/USD","altname":t+"USD","status":"online"} for t in tokens}
+        positions=[{"indice":i,"token":t,"coppia":t+"/USD","pair_key":t+"USD","timeframe":{}} for i,t in enumerate(tokens)]
+        trades=[["2","3",now-14410,"b","m"],["2","4",now-800,"b","m"],["3","5",now-10,"s","m"]]
+        def produce(pair,key,**kw):
+            out=f.analyze(trades,now,pair)
+            out["osservato_utc"]=moment.isoformat()
+            out["richieste_trades"]=1
+            return out
+        card={"kraken_pair_key":"AAAUSD","flusso_spot_kraken":produce("AAA/USD","AAAUSD")}
+        with patch.object(f,"fetch",side_effect=produce) as mocked:
+            first=f.portfolio_context(positions,[card],asset_pairs=pairs)
+            self.assertEqual(mocked.call_count,3)
+            self.assertEqual(first["righe"][0]["stato"],"RIUSO_CANDIDATO")
+            self.assertEqual(first["righe"][-1]["stato"],"RINVIATO_BUDGET")
+            second=f.portfolio_context(positions,[card],asset_pairs=pairs,previous=first)
+            self.assertEqual(second["righe"][-1]["stato"],"CAMPIONATO")
+            self.assertEqual(second["richieste_trades"],3)
+        flow=first["righe"][1]["flusso"]
+        spot=p.spot_flow_evidence(flow,"BBB/USD",moment)
+        self.assertIsNotNone(spot["profilo_volumi_4h"])
+        self.assertEqual(spot["profilo_volumi_4h"]["n_trade"],2)
+        self.assertEqual(bridge.spot_flow_at_read(spot,moment,True)["stato"],"DISPONIBILE")
+        self.assertIsNone(bridge.spot_flow_at_read(spot,moment+dt.timedelta(hours=2),True)["profilo_volumi_4h"])
+        partial=f.analyze(trades[1:],now,"BBB/USD")
+        partial["osservato_utc"]=moment.isoformat()
+        # independent short coverage when the long window cannot be recovered.
+        partial["finestra_15m_completa"]=True
+        partial["delta_15m"]=flow["delta_15m"]
+        small=p.spot_flow_evidence(partial,"BBB/USD",moment)
+        self.assertEqual(bridge.spot_flow_at_read(small,moment,True)["stato"],"PARZIALE_15M")
+        self.assertIsNone(small["profilo_volumi_4h"])
+
+    def test_spot_flow_bounded_pages_exact_ids_and_market(self):
+        import flusso_spot as f
+        now=1800000000
+        def row(i,t):return ["2","3",t,"b","m","",i]
+        recent=[row(4,now-950),row(5,now-20)]
+        older=[row(1,now-14410),row(2,now-8000),row(3,now-6000),recent[0]]
+        calls=[]
+        def get(endpoint,**kw):
+            calls.append(kw)
+            return {"ABCUSD":older if "since" in kw else recent,"last":str(int(now*1e9))}
+        out=f.fetch("ABC/USD","ABCUSD",now,fetcher=get,max_pages=3)
+        self.assertEqual(out["acquisizione_trades"],"PAGINE_CONTIGUE")
+        self.assertEqual(out["richieste_trades"],2)
+        self.assertEqual(out["numero_trade_ottenuti"],5)
+        self.assertEqual(out["delta_4h"]["delta_quote"],24)
+        older[2]=row(30,now-6000)
+        out=f.fetch("ABC/USD","ABCUSD",now,fetcher=get,max_pages=3)
+        self.assertFalse(out["finestra_4h_completa"])
+        self.assertEqual(out["acquisizione_trades"],"PAGINAZIONE_NON_VERIFICABILE")
+        out=f.fetch("ABC/USD","ABCUSD",now,fetcher=lambda *a,**k:{"OTHERUSD":recent,"last":"1"})
+        self.assertEqual(out["stato"],"NON_DISPONIBILE")
+
     def test_spot_flow_full_4h_window_and_15m_signed_volume(self):
         import flusso_spot as f
         now=1_800_000_000

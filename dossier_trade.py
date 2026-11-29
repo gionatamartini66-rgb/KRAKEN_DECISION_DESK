@@ -156,7 +156,39 @@ def recupera_4h(source, candidates, now, *, asset_pairs=None):
     return results
 
 
-def derivatives_context(now):
+def derivatives_context(now, *, tokens=None, candidates=(), previous=None):
+    if tokens is not None:
+        import kdd_futures_flow as f
+        multi=f.collect_markets(tokens,candidates=candidates,previous=previous,
+                                request=desk.request,clock=desk.NOW)
+        out={"strumento":"PF_XBTUSD","copertura":"Solo benchmark BTC; NON aggregato cross-exchange",
+             "mercati":multi}
+        btc=next((r for r in multi["righe"] if r.get("token")=="BTC"),{})
+        deep=btc.get("approfondimento",{})
+        metrics=deep.get("metriche",{})
+        oi=metrics.get("open-interest",{})
+        cvd=metrics.get("cvd",{})
+        if oi.get("stato")=="OSSERVATO":
+            out["open-interest"]={"ultimo_close":float(oi["ultimo"]),"close_4h_fa":float(oi["quattro_ore_fa"]),
+                                  "ultimo_punto_utc":oi["fine_utc"],"ultimo_punto_provvisorio":False,
+                                  "unita":oi["unita"]}
+        if cvd.get("stato")=="OSSERVATO":
+            out["cvd"]={"ultimo_cvd":float(cvd["cvd_ultimo"]),"cvd_4h_fa":float(cvd["cvd_quattro_ore_fa"]),
+                        "ultimo_buy_volume":float(cvd["barre"][-1][1]),"ultimo_sell_volume":float(cvd["barre"][-1][2]),
+                        "ultimo_punto_utc":cvd["fine_utc"],"ultimo_punto_provvisorio":False}
+        ticker=btc.get("ticker",{})
+        legacy={"strumento":f.SYMBOL,"fonte_ticker":f.BASE+"tickers",
+                "fonte_trades":f.BASE+"history?symbol="+f.SYMBOL,"copertura":f.COVERAGE,
+                "richieste_pubbliche_massime":2,"heatmap":dict(f.HEATMAP),
+                "esecuzioni":deep.get("esecuzioni",{"stato":"NON_VERIFICATO"})}
+        if ticker.get("stato")=="OSSERVATO":
+            legacy["funding"]={"stato":"OSSERVATO","osservato_utc":ticker["osservato_utc"],
+                "ultimo_trade_utc":ticker["ultimo_trade_utc"],"funding_rate_grezzo":ticker["funding_rate_grezzo"],
+                "funding_rate_previsione_grezza":ticker["funding_previsione_grezza"],
+                "unita":f.FUNDING_UNIT,"limite":f.FUNDING_LIMIT}
+        out["flusso_futures"]=legacy
+        return out
+
     outputs={"strumento":"PF_XBTUSD", "copertura":"Solo derivato Kraken Futures BTC, NON aggregato cross-exchange",
              "fonte":"https://futures.kraken.com/api/charts/v1/analytics/"}
     for metric in ("open-interest", "cvd"):
@@ -1048,7 +1080,8 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             try:
                 row["flusso_spot_kraken"]=flusso_spot.fetch(
                     row["coppia_analisi"],match,
-                    chiusura_15m_utc=(row.get("livelli_15m") or {}).get("ultima_chiusura_utc"))
+                    aliases=tuple(x for x in [(asset_pairs.get(match) or {}).get("altname")] if isinstance(x,str)),
+                    max_pages=3,chiusura_15m_utc=(row.get("livelli_15m") or {}).get("ultima_chiusura_utc"))
                 time.sleep(.8)
             except (OSError,RuntimeError,TypeError,ValueError,KeyError) as exc:
                 row["flusso_spot_kraken"]={"stato":"NON_DISPONIBILE",
@@ -1060,7 +1093,6 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
     external={}
     try: external["coingecko_global"]=global_context()
     except Exception as exc: external["coingecko_global"]={"errore":type(exc).__name__+": "+str(exc)[:80]}
-    derivatives=derivatives_context(now.timestamp())
     # Same D1/D2 validation as dashboard, applied to this actual wallet read.
     # A market snapshot time is not proof of wallet identity or freshness.
     portafoglio = (portfolio_override if portfolio_override is not None
@@ -1086,9 +1118,18 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             previous_economic = (previous_dossier or {}).get("evidenze_economiche")
         except (OSError, ValueError, TypeError, AttributeError):
             previous_economic = None
+    # Dynamic public contracts, tied to this roster, not a fixed coin list.
+    old_deriv=(previous_dossier or {}).get("contesto_derivati_btc") or {}
+    derivatives=derivatives_context(now.timestamp(),
+        tokens=[r.get("token") for r in portafoglio.get("posizioni",[]) if isinstance(r,dict)],
+        candidates=[r.get("token") for r in candidates],
+        previous=old_deriv.get("mercati"))
     analisi_patrimonio = patrimonio_4tf.collect(
         portafoglio, source, asset_pairs=asset_pairs,
         now=now, old_4h=quattro_ore)
+    spot_portfolio=flusso_spot.portfolio_context(
+        analisi_patrimonio.get("posizioni",[]),candidates,asset_pairs=asset_pairs,
+        previous=(previous_dossier or {}).get("flussi_spot_patrimonio"),pause=time.sleep)
     funding_source = dict(source, _verified_asset_pairs=asset_pairs)
     if isinstance(source.get("mercati_analisi"),dict):
         finanziamento_book = liquidabilita_usdc_book(
@@ -1150,6 +1191,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             for r in economic.get("richiesti",[])],
         "evidenze_rete_defi": network_defi,
         "patrimonio_4tf":analisi_patrimonio,
+        "flussi_spot_patrimonio":spot_portfolio,
         "profondita_book_pubblica":finanziamento_book,
         "ricerca_setup":source.get("ricerca_setup",{}),
         "approfondimento_candidati_4tf":{

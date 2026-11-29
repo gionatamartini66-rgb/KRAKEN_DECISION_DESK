@@ -805,6 +805,95 @@ def cost_book_status(row, now):
         return "NON_VERIFICATA"
 
 
+def _spot_profile(flow, full):
+    if not full:return None
+    raw=flow.get("profilo_volumi_4h")
+    try:
+        bins=raw["fasce"]
+        if raw.get("stato")!="FINESTRA_4H_COPERTA" or not isinstance(bins,list) or not 1<=len(bins)<=12:
+            return None
+        clean=[]
+        for r in bins:
+            b={k:_analytic_value(r[k]) for k in ("prezzo_da","prezzo_a","volume_base","volume_quote")}
+            if any(v is None or Decimal(v)<=0 for v in b.values()) or Decimal(b["prezzo_a"])<Decimal(b["prezzo_da"]):
+                return None
+            if type(r["n"]) is not int or r["n"]<=0:return None
+            clean.append(dict(b,n=r["n"]))
+        if any(Decimal(b["prezzo_da"])<Decimal(a["prezzo_a"])-Decimal("0.000000000001") for a,b in zip(clean,clean[1:])):return None
+        n=sum(r["n"] for r in clean)
+        delta=flow["delta_4h"]
+        if n!=raw["n_trade"] or n!=delta["numero_trade"]:return None
+        quote=sum(Decimal(r["volume_quote"]) for r in clean)
+        total=Decimal(str(delta["acquisti_aggressivi_quote"]))+Decimal(str(delta["vendite_aggressive_quote"]))
+        if abs(quote-total)>max(Decimal("0.0002"),total*Decimal("0.000000001")):return None
+        return {"stato":"FINESTRA_4H_COPERTA","metodo":"12 fasce equiprezzo, POC per volume base",
+                "fasce":clean,"poc":max(clean,key=lambda b:Decimal(b["volume_base"])),"n_trade":n,
+                "limite":"Profilo osservato della sola coppia, non livelli futuri."}
+    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):return None
+
+
+def spot_flow_evidence(flow, pair, now):
+    flow = flow if isinstance(flow, dict) else {}
+    flow_time = _analytic_time(flow.get("osservato_utc"), now)
+    same = flow.get("coppia") == pair
+    full = (same and flow.get("stato") == "COMPLETO_4H"
+            and flow.get("finestra_4h_completa") is True
+            and flow_time["freschezza"] == "RECENTE")
+    spot = {"fonte": "Kraken public Trades", "coppia": pair, **flow_time,
+            "stato": "DISPONIBILE" if full else
+            "COPPIA_INCOERENTE" if flow and not same else
+            "SCADUTO" if flow_time["freschezza"] == "DA_AGGIORNARE" else
+            "INCOMPLETO" if same else "MANCANTE",
+            "copertura": "Una coppia, fino a 3000 trade da pagine contigue",
+            "richieste_trades": flow.get("richieste_trades"),
+            "acquisizione_trades": flow.get("acquisizione_trades"),
+            "numero_trade": flow.get("numero_trade_ottenuti") if type(flow.get("numero_trade_ottenuti")) is int else None,
+            "durata_campione_secondi": flow.get("durata_campione_secondi") if type(flow.get("durata_campione_secondi")) is int else None,
+            "delta_4h": None, "unita": "valuta di quotazione " + pair.split("/")[1],
+            "limite": "Non e CVD storico, non prova direzione futura."}
+    # Rolling 15m is independently covered: an incomplete 4h must not erase it.
+    # A closed 15m candle is a distinct interval and needs its own coverage.
+    short_ok = (same and flow_time["freschezza"] == "RECENTE"
+                and flow.get("finestra_15m_completa") is True
+                and isinstance(flow.get("delta_15m"), dict))
+    short_keys = ("numero_trade", "acquisti_aggressivi_quote",
+                  "vendite_aggressive_quote", "delta_quote",
+                  "percentuale_netto_su_volume")
+    spot["delta_15m_mobile"] = ({
+        "stato": "DISPONIBILE",
+        "finestra": "15 minuti mobili antecedenti osservato_utc",
+        "valori": {k: _analytic_value(flow["delta_15m"].get(k))
+                   for k in short_keys if k in flow["delta_15m"]}}
+        if short_ok else {
+            "stato": "COPPIA_INCOERENTE" if flow and not same else
+                     "SCADUTO" if flow_time["freschezza"] == "DA_AGGIORNARE" else
+                     "INCOMPLETO" if same else "MANCANTE",
+            "finestra": "15 minuti mobili", "valori": None})
+    closed = flow.get("candela_15m_chiusa")
+    closed = closed if isinstance(closed, dict) else {}
+    closed_ok = (same and flow_time["freschezza"] == "RECENTE"
+                 and closed.get("stato") == "COMPLETA"
+                 and isinstance(closed.get("misure"), dict)
+                 and isinstance(closed.get("inizio_utc"), str)
+                 and isinstance(closed.get("fine_utc"), str))
+    spot["delta_candela_15m_chiusa"] = {
+        "stato": "DISPONIBILE" if closed_ok else
+                 "COPPIA_INCOERENTE" if flow and not same else
+                 "SCADUTO" if flow_time["freschezza"] == "DA_AGGIORNARE" else
+                 str(closed.get("stato") or "RIFERIMENTO_MANCANTE"),
+        "inizio_utc": closed.get("inizio_utc") if closed_ok else None,
+        "fine_utc": closed.get("fine_utc") if closed_ok else None,
+        "valori": ({k: _analytic_value(closed["misure"].get(k))
+                    for k in short_keys if k in closed["misure"]}
+                   if closed_ok else None),
+        "limite": "Candela chiusa [inizio, fine), distinta dai 15 minuti mobili."}
+    if full and isinstance(flow.get("delta_4h"), dict):
+        spot["delta_4h"] = {k: _analytic_value(flow["delta_4h"].get(k))
+                            for k in ("numero_trade", "acquisti_aggressivi_quote", "vendite_aggressive_quote", "delta_quote", "percentuale_netto_su_volume") if k in flow["delta_4h"]}
+    spot["profilo_volumi_4h"]=_spot_profile(flow,full)
+    return spot
+
+
 def analytic_evidence(snapshot, dossier, positions, shortlist, now):
     """Select only already-produced evidence, with no trading inference."""
     empty = {"stato": "NON_ALLINEATO", "benchmark_binance": [],
@@ -845,62 +934,7 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
         token, pair = item.get("token"), item.get("coppia_analisi")
         if token not in selected or selected[token] != pair:
             continue
-        flow = item.get("flusso_spot_kraken")
-        flow = flow if isinstance(flow, dict) else {}
-        flow_time = _analytic_time(flow.get("osservato_utc"), now)
-        same = flow.get("coppia") == pair
-        full = (same and flow.get("stato") == "COMPLETO_4H"
-                and flow.get("finestra_4h_completa") is True
-                and flow_time["freschezza"] == "RECENTE")
-        spot = {"fonte": "Kraken public Trades", "coppia": pair, **flow_time,
-                "stato": "DISPONIBILE" if full else
-                "COPPIA_INCOERENTE" if flow and not same else
-                "SCADUTO" if flow_time["freschezza"] == "DA_AGGIORNARE" else
-                "INCOMPLETO" if same else "MANCANTE",
-                "copertura": "Una coppia, fino a 1000 trade",
-                "numero_trade": flow.get("numero_trade_ottenuti") if type(flow.get("numero_trade_ottenuti")) is int else None,
-                "durata_campione_secondi": flow.get("durata_campione_secondi") if type(flow.get("durata_campione_secondi")) is int else None,
-                "delta_4h": None, "unita": "valuta di quotazione " + pair.split("/")[1],
-                "limite": "Non e CVD storico, non prova direzione futura."}
-        # Rolling 15m is independently covered: an incomplete 4h must not erase it.
-        # A closed 15m candle is a distinct interval and needs its own coverage.
-        short_ok = (same and flow_time["freschezza"] == "RECENTE"
-                    and flow.get("finestra_15m_completa") is True
-                    and isinstance(flow.get("delta_15m"), dict))
-        short_keys = ("numero_trade", "acquisti_aggressivi_quote",
-                      "vendite_aggressive_quote", "delta_quote",
-                      "percentuale_netto_su_volume")
-        spot["delta_15m_mobile"] = ({
-            "stato": "DISPONIBILE",
-            "finestra": "15 minuti mobili antecedenti osservato_utc",
-            "valori": {k: _analytic_value(flow["delta_15m"].get(k))
-                       for k in short_keys if k in flow["delta_15m"]}}
-            if short_ok else {
-                "stato": "COPPIA_INCOERENTE" if flow and not same else
-                         "SCADUTO" if flow_time["freschezza"] == "DA_AGGIORNARE" else
-                         "INCOMPLETO" if same else "MANCANTE",
-                "finestra": "15 minuti mobili", "valori": None})
-        closed = flow.get("candela_15m_chiusa")
-        closed = closed if isinstance(closed, dict) else {}
-        closed_ok = (same and flow_time["freschezza"] == "RECENTE"
-                     and closed.get("stato") == "COMPLETA"
-                     and isinstance(closed.get("misure"), dict)
-                     and isinstance(closed.get("inizio_utc"), str)
-                     and isinstance(closed.get("fine_utc"), str))
-        spot["delta_candela_15m_chiusa"] = {
-            "stato": "DISPONIBILE" if closed_ok else
-                     "COPPIA_INCOERENTE" if flow and not same else
-                     "SCADUTO" if flow_time["freschezza"] == "DA_AGGIORNARE" else
-                     str(closed.get("stato") or "RIFERIMENTO_MANCANTE"),
-            "inizio_utc": closed.get("inizio_utc") if closed_ok else None,
-            "fine_utc": closed.get("fine_utc") if closed_ok else None,
-            "valori": ({k: _analytic_value(closed["misure"].get(k))
-                        for k in short_keys if k in closed["misure"]}
-                       if closed_ok else None),
-            "limite": "Candela chiusa [inizio, fine), distinta dai 15 minuti mobili."}
-        if full and isinstance(flow.get("delta_4h"), dict):
-            spot["delta_4h"] = {k: _analytic_value(flow["delta_4h"].get(k))
-                                for k in ("numero_trade", "acquisti_aggressivi_quote", "vendite_aggressive_quote", "delta_quote", "percentuale_netto_su_volume") if k in flow["delta_4h"]}
+        spot=spot_flow_evidence(item.get("flusso_spot_kraken"),pair,now)
         fund = item.get("fondamentali_coingecko")
         fund = fund if isinstance(fund, dict) else {}
         ft = _analytic_time(fund.get("aggiornato_utc"), now)
@@ -1009,6 +1043,8 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
     import kdd_futures_flow
     futures["flusso_futures"] = kdd_futures_flow.at_read(
         deriv.get("flusso_futures"), now)
+    futures["mercati"]=kdd_futures_flow.markets_at_read(
+        deriv.get("mercati"), list(relevant), now)
     global_row = (dossier.get("fonti_esterne") or {}).get("coingecko_global")
     global_row = global_row if isinstance(global_row, dict) else {}
     stamp = global_row.get("aggiornato_sorgente_utc")
@@ -1059,7 +1095,24 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
             economics=economic)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise PacketError("Evidenza rete/DeFi non attribuibile") from exc
+    spot_holdings=[]
+    raw_spot=dossier.get("flussi_spot_patrimonio") or {}
+    raw_rows=raw_spot.get("righe",[]) if isinstance(raw_spot,dict) else []
+    for i,pos in enumerate(positions):
+        tech=pos.get("analisi_4tf") or {}
+        pair=tech.get("coppia")
+        row={"indice":i,"token":pos.get("token"),"stato":"NON_ACQUISITO"}
+        if isinstance(raw_rows,list) and i<len(raw_rows):
+            r=raw_rows[i]
+            if (isinstance(r,dict) and r.get("indice")==i and r.get("token")==pos.get("token")
+                    and _analytic_pair(pos.get("token"),pair) and r.get("coppia")==pair
+                    and r.get("pair_key")==tech.get("pair_key") and tech.get("pair_key")
+                    and pos.get("stato_identita")=="VALIDA"):
+                row.update(coppia=pair,pair_key=tech["pair_key"],stato=r.get("stato"),
+                           flusso=spot_flow_evidence(r.get("flusso"),pair,now))
+        spot_holdings.append(row)
     return {"stato": "EVIDENZE_CON_LIMITI",
+            "flussi_spot_patrimonio":spot_holdings,
             "benchmark_copertura": {"fonte": "Binance Spot pubblico", **bn_time,
                 "stato": str(bn.get("status") or "MANCANTE")[:35],
                 "token_esaminati": len(bn_rows),
