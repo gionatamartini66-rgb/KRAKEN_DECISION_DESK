@@ -207,6 +207,18 @@ def fetch(pair, pair_key, now=None, chiusura_15m_utc=None, *, fetcher=None,
                 'errore':type(exc).__name__,'motivo':str(exc)[:130]}
 
 
+def catalog_aliases(asset_pairs, pair_key, pair):
+    """Only aliases from an unambiguous native catalog; malformed rows are absent."""
+    import serve
+    try:
+        meta=serve.spot_lookup(pair_key,serve.spot_catalog(lambda _:asset_pairs))
+        if meta["pair"]==pair and meta["altname"]:
+            return (meta["altname"],)
+    except (ValueError,TypeError,KeyError,RuntimeError):
+        pass
+    return ()
+
+
 def portfolio_context(positions, candidates, *, asset_pairs, previous=None, fetcher=None, pause=None):
     """Same native market as 4TF; reuse candidate requests, rotate three new holdings."""
     import serve

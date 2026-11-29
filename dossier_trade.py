@@ -1080,7 +1080,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             try:
                 row["flusso_spot_kraken"]=flusso_spot.fetch(
                     row["coppia_analisi"],match,
-                    aliases=tuple(x for x in [(asset_pairs.get(match) or {}).get("altname")] if isinstance(x,str)),
+                    aliases=flusso_spot.catalog_aliases(asset_pairs,match,row["coppia_analisi"]),
                     max_pages=3,chiusura_15m_utc=(row.get("livelli_15m") or {}).get("ultima_chiusura_utc"))
                 time.sleep(.8)
             except (OSError,RuntimeError,TypeError,ValueError,KeyError) as exc:
@@ -1120,8 +1120,9 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             previous_economic = None
     # Dynamic public contracts, tied to this roster, not a fixed coin list.
     old_deriv=(previous_dossier or {}).get("contesto_derivati_btc") or {}
+    raw_positions=portafoglio.get("posizioni") if isinstance(portafoglio,dict) else None
     derivatives=derivatives_context(now.timestamp(),
-        tokens=[r.get("token") for r in portafoglio.get("posizioni",[]) if isinstance(r,dict)],
+        tokens=[r.get("token") for r in raw_positions if isinstance(r,dict)] if isinstance(raw_positions,list) else [],
         candidates=[r.get("token") for r in candidates],
         previous=old_deriv.get("mercati"))
     analisi_patrimonio = patrimonio_4tf.collect(
