@@ -107,10 +107,15 @@ def documenta_4h(raw, now):
                    "Se mancano barre, non interpolarle."}
 
 
-def recupera_4h(source, candidates, now):
+def recupera_4h(source, candidates, now, *, asset_pairs=None):
     """Dati 4H sia per BTC/ETH/SUI/BNB, sia per le schede dello scanner.
     Budget massimo otto coppie e solo Kraken spot pubblico, senza ordini.
     """
+    import serve
+    try:
+        catalog=serve.spot_catalog(lambda _:asset_pairs if asset_pairs is not None else desk.kraken("AssetPairs"))
+    except (OSError,ValueError,TypeError,RuntimeError,KeyError):
+        catalog={}
     request_pairs={}
     markets=dict(source.get("markets",{}))
     markets.update(source.get("mercati_analisi") or {})
@@ -136,10 +141,12 @@ def recupera_4h(source, candidates, now):
             results[token]={"stato":"NON_DISPONIBILE","motivo":"Coppia Kraken non individuata"}
             continue
         try:
-            response=desk.kraken("OHLC",pair=pair_key,interval=240)
+            if catalog.get(pair_key,{}).get("pair") != pair:
+                raise ValueError("Coppia 4H non verificata nel catalogo")
+            response=serve.verified_ohlc_fetch(desk.kraken,catalog,"OHLC",pair=pair_key,interval=240)
             candles=next(v for k,v in response.items() if k!="last")
             observation=documenta_4h(candles,now)
-            results[token]=dict(observation,token=token,coppia=pair,
+            results[token]=dict(observation,token=token,coppia=pair,pair_key=pair_key,
                                 fonte="Kraken Spot OHLC interval=240")
         except Exception as exc:
             results[token]={"stato":"NON_DISPONIBILE","coppia":pair,
@@ -967,10 +974,10 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
                                      'perche_selezionato','preselezione','percorso_usdc')}
         base_pair=card["coppia_analisi"]
         row["simulazione_costi_eur_wallet"]=[
-            {k:x.get(k) for k in ('coppia','costo_roundtrip_eur','n_conversioni','errore')}
+            {k:x.get(k) for k in ('coppia','costo_roundtrip_eur','n_conversioni','errore','mercati_sottostanti','orari_book_utc','osservato_utc','percorso')}
             for x in card.get('costi_roundtrip',[]) if x.get('valuta_partenza')=='EUR']
         row["simulazione_costi_usdc_wallet"]=[
-            {k:x.get(k) for k in ('coppia','costo_roundtrip_eur','n_conversioni','errore','tipo')}
+            {k:x.get(k) for k in ('coppia','costo_roundtrip_eur','n_conversioni','errore','tipo','mercati_sottostanti','orari_book_utc','osservato_utc','percorso')}
             for x in card.get('costi_roundtrip',[]) if x.get('valuta_partenza')=='USDC']
         row["simulazione_sintetica_usdc"] = card.get("simulazione_sintetica_usdc")
         matching=next((x for x in card.get('alternative',[]) if x['pair']==base_pair),None)
@@ -994,7 +1001,6 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         time.sleep(.5)
     # Campione 4H anche dei quattro asset strategici (non solo gainer).
     # Kraken restituisce la candela 4H corrente: esclusa esplicitamente.
-    quattro_ore=recupera_4h(source,candidates,now.timestamp())
     import patrimonio_4tf
     # KDD-07 candidates reuse the existing verified chart/candle engines,
     # never a second indicator implementation. Same-pair cached 4H may be reused.
@@ -1003,6 +1009,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             asset_pairs=desk.kraken("AssetPairs")
         except (OSError,RuntimeError,TypeError,ValueError,KeyError):
             asset_pairs={}
+    quattro_ore=recupera_4h(source,candidates,now.timestamp(),asset_pairs=asset_pairs)
     cand_4tf=patrimonio_4tf.collect_candidates(
         candidates,asset_pairs=asset_pairs,now=now,old_4h=quattro_ore)
     for index,row in enumerate(candidates):

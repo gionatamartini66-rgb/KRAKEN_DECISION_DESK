@@ -321,8 +321,23 @@ def price_mid(book):
     return (bid + ask) / 2
 
 
+def bind_book_times(row, book_times):
+    """Attach actual clocks of every book used, not the composition time."""
+    if book_times is None:
+        return row
+    legs=list(dict.fromkeys(step.split(" (",1)[0] for step in row["percorso"]))
+    try:
+        times=[book_times[leg] for leg in legs]
+        if not all(isinstance(t,str) and t for t in times):
+            raise ValueError("Orari book mancanti")
+    except (KeyError,ValueError,TypeError):
+        return {k:row[k] for k in ("coppia","valuta_partenza")} | {"errore":"Orari book non verificabili"}
+    row.update(mercati_sottostanti=legs,orari_book_utc=times,osservato_utc=min(times))
+    return row
+
+
 def compare_for_token(alternatives, depths_by_pair, fx_books, rates, amount_eur=100,
-                      crypto_fee=0.008, fx_fee=0.002):
+                      crypto_fee=0.008, fx_fee=0.002, *, book_times=None):
     """Scenari per wallet EUR e USDC: nessuna classifica tra quote senza book."""
     results = []
     rates_eur = {key: value["eur"] for key, value in rates.items()}
@@ -337,7 +352,7 @@ def compare_for_token(alternatives, depths_by_pair, fx_books, rates, amount_eur=
             try:
                 result = simulate(pair,book,origin,amount_eur,rates_eur,fx_books,
                                   crypto_fee,fx_fee)
-                results.append(result)
+                results.append(bind_book_times(result,book_times))
             except ValueError as ex:
                 results.append({"coppia":pair,"valuta_partenza":origin,
                                 "errore":str(ex)})
@@ -345,7 +360,7 @@ def compare_for_token(alternatives, depths_by_pair, fx_books, rates, amount_eur=
 
 
 def compare_modes(token_pair, book, starting_currency, amount_eur, eur_per_quote,
-                  fx_books, crypto_fee=0.008, maker_fee=0.004, fx_fee=0.002):
+                  fx_books, crypto_fee=0.008, maker_fee=0.004, fx_fee=0.002, *, book_times=None):
     """Confronto T/T, M/M, M/T, T/M sullo stesso itinerario valutario.
 
     Solo T/T è un'ipotesi di esecuzione immediata soggetta a mutamento del book.
@@ -364,6 +379,7 @@ def compare_modes(token_pair, book, starting_currency, amount_eur, eur_per_quote
                 token_pair, book, starting_currency, amount_eur, eur_per_quote,
                 fx_books, crypto_fee=crypto_fee, fx_fee=fx_fee,
                 buy_mode=inbound, sell_mode=outbound, maker_fee=maker_fee)
+            row=bind_book_times(row,book_times)
             row["scenario"] = name
             outputs.append(row)
         except ValueError as exc:

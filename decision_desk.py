@@ -1228,6 +1228,8 @@ def refresh(*, prepare_dossier=True):
         verified_catalog = serve.spot_catalog(lambda _: pairs)
     except (ValueError,TypeError,RuntimeError,KeyError):
         verified_catalog = {}
+    def verified_public(endpoint, **params):
+        return serve.verified_ohlc_fetch(kraken, verified_catalog, endpoint, **params)
     markets = market_pairs_and_ticker(pairs, tickers)  # prezzo EUR portafoglio e radar storico
     markets_multi, rates = multi.assemble(
         pairs, tickers, min_vol=num(conf.get('scanner',{}).get('volume_24h_min_eur',500000)),
@@ -1254,7 +1256,7 @@ def refresh(*, prepare_dossier=True):
             continue
         try:
             time.sleep(1.1)
-            c = kraken('OHLC', pair=row['pair_key'], interval=1440)
+            c = verified_public('OHLC', pair=row['pair_key'], interval=1440)
             bars = [v for k,v in c.items() if k != 'last'][0]
             trends[tok] = trend_spot_quotato(bars, row)
             trends[tok].update(coppia=row['pair'], pair_key=row['pair_key'],
@@ -1269,7 +1271,7 @@ def refresh(*, prepare_dossier=True):
     prior_search=(prior_snapshot.get('ricerca_setup')
                   if isinstance(prior_snapshot,dict) else None)
     shortlist,ricerca,ore_cache=explorer.scan(
-        markets_multi,conf.get('scanner',{}),kraken,ora_candele,
+        markets_multi,conf.get('scanner',{}),verified_public,ora_candele,
         previous=prior_search)
     ricerca['catalogo_kraken']=multi.coverage(pairs,tickers,markets_multi)
     ricerca['riferimento_candele_utc']=dt.datetime.fromtimestamp(
@@ -1294,15 +1296,15 @@ def refresh(*, prepare_dossier=True):
         else:
             try:
                 if quote not in btc_hours_by_quote:
-                    btc_raw = kraken('OHLC', pair=btc_pair, interval=60)
+                    btc_raw = verified_public('OHLC', pair=btc_pair, interval=60)
                     btc_hours_by_quote[quote] = next(v for k, v in btc_raw.items() if k != 'last')
                 time.sleep(0.65)
                 hours = ore_cache.get(item['pair_key'])
                 if hours is None:
-                    hourly = kraken('OHLC', pair=item['pair_key'], interval=60)
+                    hourly = verified_public('OHLC', pair=item['pair_key'], interval=60)
                     hours = next(v for k,v in hourly.items() if k!='last')
                 time.sleep(0.65)
-                quarters = kraken('OHLC', pair=item['pair_key'], interval=15)
+                quarters = verified_public('OHLC', pair=item['pair_key'], interval=15)
                 time.sleep(0.65)
                 depth = kraken('Depth', pair=item['pair_key'], count=10)
                 mins = next(v for k, v in quarters.items() if k != 'last')
@@ -1373,7 +1375,7 @@ def refresh(*, prepare_dossier=True):
                 cost_errors.append(f"{alt['pair']}: {type(ex).__name__}")
         card['costi_roundtrip'] = costs.compare_for_token(
             card.get('alternative', []), depth_by_pair, fx_books, rates,
-            amount_eur=notional, crypto_fee=crypto_taker, fx_fee=fx_taker)
+            amount_eur=notional, crypto_fee=crypto_taker, fx_fee=fx_taker, book_times=depth_times)
         route = card.get('percorso_usdc')
         if isinstance(route, dict) and route.get('tipo') == 'PERCORSO_INCROCIATO_NON_ATTESTATO_PRO':
             try:
@@ -1405,7 +1407,7 @@ def refresh(*, prepare_dossier=True):
             card['costi_modalita'].extend(costs.compare_modes(
                 pair, depth_by_pair[pair], start_currency, notional,
                 rate_map, fx_books,
-                crypto_fee=crypto_taker, maker_fee=crypto_maker, fx_fee=fx_taker))
+                crypto_fee=crypto_taker, maker_fee=crypto_maker, fx_fee=fx_taker, book_times=depth_times))
     news = []; failures=[]
     for name,url,kind in FEEDS:
         items,error = fetch_feed(name,url,kind)

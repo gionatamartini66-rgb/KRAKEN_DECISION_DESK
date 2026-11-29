@@ -766,6 +766,43 @@ def _analytic_pair(token, pair):
             pair.count("/") == 1 and pair.split("/")[1] in ("EUR", "USD", "USDC", "USDT"))
 
 
+def cost_book_status(row, now):
+    """A cost is current only if all actual book clocks are present and recent."""
+    try:
+        legs=row.get("mercati_sottostanti")
+        times=row.get("orari_book_utc")
+        if (not isinstance(legs,list) or not isinstance(times,list)
+                or not 1<=len(legs)==len(times)<=4
+                or any(not isinstance(x,str) or x.count("/")!=1 for x in legs)
+                or len(set(legs))!=len(legs)):
+            raise PacketError("Gambe book mancanti")
+        if row.get("tipo")=="VIA_NATIVA":
+            path=row.get("percorso")
+            n=row.get("n_conversioni")
+            if (not isinstance(path,list) or type(n) is not int
+                    or not 0<=n<=4 or len(path)!=n+1
+                    or any(not isinstance(x,str) or " (" not in x for x in path)
+                    or list(dict.fromkeys(x.split(" (",1)[0] for x in path))!=legs
+                    or row.get("coppia") not in legs):
+                raise PacketError("Percorso book non verificabile")
+            quote=row["coppia"].split("/")[1]
+            origin=row.get("valuta_partenza")
+            if origin not in ("EUR","USDC") or (origin!=quote and n<2) or (origin==quote and n!=0):
+                raise PacketError("Conversioni book non verificabili")
+        elif row.get("tipo")=="SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO":
+            if len(legs)!=2:
+                raise PacketError("Gambe sintetiche mancanti")
+        else:
+            raise PacketError("Tipo costo non verificabile")
+        seen=[when(t,"book costo") for t in times]
+        oldest=min(seen)
+        if oldest!=when(row.get("osservato_utc"),"costo") or max(seen)>now:
+            raise PacketError("Orario costo incoerente")
+        return "RECENTE" if (now-oldest).total_seconds()<=300 else "DA_AGGIORNARE"
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        return "NON_VERIFICATA"
+
+
 def analytic_evidence(snapshot, dossier, positions, shortlist, now):
     """Select only already-produced evidence, with no trading inference."""
     empty = {"stato": "NON_ALLINEATO", "benchmark_binance": [],
@@ -887,7 +924,8 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
                 costs.append({"coppia": cost["coppia"], "costo_roundtrip_eur": value,
                               "valuta_partenza": origin, "tipo": "VIA_NATIVA",
                               "stato": "IPOTESI" if value is not None else "NON_VERIFICATO",
-                              "n_conversioni": cost.get("n_conversioni") if type(cost.get("n_conversioni")) is int else None})
+                              "n_conversioni": cost.get("n_conversioni") if type(cost.get("n_conversioni")) is int else None,
+                              **{k:cost.get(k) for k in ("mercati_sottostanti","orari_book_utc","osservato_utc","percorso")}})
         synthetic = item.get("simulazione_sintetica_usdc")
         route = route_from_snapshot(token,item.get("percorso_usdc"),snapshot,now)
         if (isinstance(synthetic,dict)
@@ -916,22 +954,29 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
                           "n_conversioni":0,"n_gambe_interne":4,
                           "osservato_utc":synthetic.get("osservato_utc") if value is not None else None,
                           "mercati_sottostanti":list(route["mercati_sottostanti"]),
+                          "orari_book_utc":synthetic.get("orari_book_utc") if value is not None else None,
                           "limite":"Una fee taker ipotetica per direzione; routing e fill Pro non attestati"})
-        cost_time = _analytic_time(snapshot.get("rilevazione_utc"), now)
-        cost_recent = cost_time["freschezza"] == "RECENTE"
+        market_time = _analytic_time(snapshot.get("rilevazione_utc"), now)
         for row in costs:
-            if row["costo_roundtrip_eur"] is None:
-                row["stato"] = "NON_VERIFICABILE"
-            elif cost_recent:
-                row["stato"] = "IPOTESI_RECENTE"
+            state=cost_book_status(row,now)
+            if market_time["freschezza"]=="DA_AGGIORNARE" or state=="DA_AGGIORNARE":
+                row["stato"]="COSTO_STORICO"
+            elif (state=="RECENTE" and market_time["freschezza"]=="RECENTE"
+                  and row["costo_roundtrip_eur"] is not None):
+                row["stato"]="IPOTESI_RECENTE"
             else:
-                row["stato"] = "COSTO_STORICO" if cost_time["freschezza"] == "DA_AGGIORNARE" else "NON_VERIFICABILE"
-            if not cost_recent:
-                row["costo_roundtrip_eur"] = None
+                row["stato"]="NON_VERIFICABILE"
+            if row["stato"]!="IPOTESI_RECENTE":
+                row["costo_roundtrip_eur"]=None
+        current=[row for row in costs if row["stato"]=="IPOTESI_RECENTE"]
+        historical=any(row["stato"]=="COSTO_STORICO" for row in costs)
+        cost_recent=bool(current)
+        cost_time={"freschezza":"RECENTE" if current else "DA_AGGIORNARE" if historical else "NON_VERIFICATA"}
+        cost_observed=min((r["osservato_utc"] for r in current),default=None)
         candidates.append({"token": token, "coppia": pair, "flusso_spot": spot,
                            "fondamentali": fundamentals,
                            "simulazioni_costi": {"fonte": "Kraken Depth / fee ipotetiche KDD",
-                                                 "osservato_utc": snapshot["rilevazione_utc"],
+                                                 "osservato_utc": cost_observed,
                                                  "freschezza": cost_time["freschezza"],
                                                  "stato": ("IPOTESI_RECENTE" if cost_recent else
                                                            "COSTO_STORICO" if cost_time["freschezza"] == "DA_AGGIORNARE" else

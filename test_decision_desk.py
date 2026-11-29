@@ -1252,13 +1252,65 @@ class DeskTests(unittest.TestCase):
              for k in range(40)]
         source={"markets":{x:{"pair_key":x+"EUR","pair":x+"/EUR"}
                            for x in ("BTC","ETH","SUI","BNB")}}
-        with mock.patch.object(dtc.desk,"kraken",return_value={"X":raw}) as api, \
+        pairs={x+"EUR":{"status":"online","wsname":x+"/EUR","altname":x+"ALIAS"}
+               for x in ("BTC","ETH","SUI","BNB")}
+        with mock.patch.object(dtc.desk,"kraken",side_effect=lambda endpoint,**kw:
+                              {pairs[kw["pair"]]["altname"]:raw,"last":0}) as api, \
              mock.patch.object(dtc.time,"sleep"):
-            out=dtc.recupera_4h(source,[],start+40*14400)
+            out=dtc.recupera_4h(source,[],start+40*14400,asset_pairs=pairs)
         self.assertEqual(list(out),["BTC","ETH","SUI","BNB"])
         self.assertTrue(all(out[k]["stato"]=="OK" for k in out))
         self.assertEqual(api.call_count,4)
         self.assertTrue(all(x.kwargs["interval"]==240 for x in api.call_args_list))
+
+    def test_rt86_ohlc_wrong_market_rejected_before_dossier_and_scanner(self):
+        import dossier_trade as dtc
+        import serve, ricerca_setup as scanner, patrimonio_4tf as four
+        from unittest import mock
+        start=1800000000//14400*14400
+        bars=[[start+k*14400,100,105,95,100,100,10] for k in range(160)]
+        pairs={"SUIUSD":{"status":"online","wsname":"SUI/USD","altname":"SUIXUSD"},
+               "ETHUSD":{"status":"online","wsname":"ETH/USD"}}
+        source={"mercati_analisi":{"SUI":{"pair_key":"SUIUSD","pair":"SUI/USD"}}}
+        catalog=serve.spot_catalog(lambda _:pairs)
+        bad=lambda *a,**k:{"ETHUSD":bars,"last":0}
+        with mock.patch.object(dtc.desk,"kraken",side_effect=bad),mock.patch.object(dtc.time,"sleep"):
+            out=dtc.recupera_4h(source,[],start+160*14400,asset_pairs=pairs)
+        self.assertEqual(out["SUI"]["stato"],"NON_DISPONIBILE")
+        self.assertNotIn("serie_ohlcv_chiuse",out["SUI"])
+        for payload in ({"ETHUSD":bars},{"SUIUSD":bars,"ETHUSD":bars}):
+            with self.assertRaises(serve.KrakenPairMismatch):
+                serve.verified_ohlc_fetch(lambda *a,**k:payload,catalog,"OHLC",pair="SUIUSD",interval=1440)
+        markets={"SUI":{"token":"SUI","pair":"SUI/USD","pair_key":"SUIUSD",
+                        "volume_24h_eur_stimato":1000000,"spread_pct":.1,
+                        "var_oggi_utc_pct":5,"prezzo_eur":2}}
+        with mock.patch.object(scanner.time,"sleep"):
+            _,coverage,cache=scanner.scan(markets,{},lambda endpoint,**kw:
+                serve.verified_ohlc_fetch(bad,catalog,endpoint,**kw),start+160*14400)
+        self.assertNotIn("SUIUSD",cache)
+        self.assertEqual(coverage["analizzati"],0)
+        good=lambda *a,**k:{"SUIXUSD":bars,"last":0}
+        with mock.patch.object(dtc.desk,"kraken",side_effect=good),mock.patch.object(dtc.time,"sleep"):
+            out=dtc.recupera_4h(source,[],start+160*14400,asset_pairs=pairs)
+        self.assertEqual(out["SUI"]["stato"],"OK")
+        self.assertEqual(out["SUI"]["pair_key"],"SUIUSD")
+        now=dtc.dt.datetime.fromtimestamp(start+160*14400,dtc.dt.timezone.utc)
+        self.assertIsNotNone(four.from_old_4h(out["SUI"],catalog["SUIUSD"],now))
+        self.assertIsNone(four.from_old_4h(dict(out["SUI"],pair_key="ETHUSD"),catalog["SUIUSD"],now))
+
+    def test_rt86_native_cost_producer_binds_each_actual_book(self):
+        import costi_spot as cost
+        book={"bids":[["10","10000"]],"asks":[["10.1","10000"]]}
+        fx={"EUR/USD":{"bids":[["1","10000"]],"asks":[["1.001","10000"]]}}
+        times={"SUI/USD":"2026-11-29T16:00:00+00:00","EUR/USD":"2026-11-29T15:39:00+00:00"}
+        rows=cost.compare_for_token([{"pair":"SUI/USD"}],{"SUI/USD":book},fx,
+             {"EUR":{"eur":1},"USD":{"eur":1}},book_times=times)
+        self.assertEqual(rows[0]["osservato_utc"],times["EUR/USD"])
+        self.assertEqual(rows[0]["mercati_sottostanti"],["EUR/USD","SUI/USD"])
+        self.assertEqual(rows[0]["orari_book_utc"],[times["EUR/USD"],times["SUI/USD"]])
+        incomplete=cost.compare_for_token([{"pair":"SUI/USD"}],{"SUI/USD":book},fx,
+             {"EUR":{"eur":1},"USD":{"eur":1}},book_times={"SUI/USD":times["SUI/USD"]})
+        self.assertNotIn("costo_roundtrip_eur",incomplete[0])
 
     def test_gpt_mobile_first_summary_before_details(self):
         import piano_gpt as pg

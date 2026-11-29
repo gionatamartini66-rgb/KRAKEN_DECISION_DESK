@@ -777,15 +777,13 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
             for cost in costs.get("righe",[]):
                 if not isinstance(cost,dict):
                     continue
-                if cost.get("tipo")=="SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO":
-                    try:
-                        age=(moment-instant(cost.get("osservato_utc"))).total_seconds()
-                    except (ValueError,TypeError,BridgeError):
-                        age=-1
-                    if not 0<=age<=300:
-                        cost=dict(cost,stato="COSTO_STORICO_O_NON_VERIFICABILE",
-                                  costo_roundtrip_eur=None)
+                if (wallet.cost_book_status(cost,moment)!="RECENTE"
+                        or cost.get("stato")!="IPOTESI_RECENTE"):
+                    cost=dict(cost,stato="COSTO_STORICO_O_NON_VERIFICABILE",
+                              costo_roundtrip_eur=None)
                 cost_rows.append(cost)
+        costs_current=any(row.get("stato")=="IPOTESI_RECENTE" and
+                          row.get("costo_roundtrip_eur") is not None for row in cost_rows)
         complementary_at_read={
             "costi_roundtrip":{
                 "stato":"IPOTESI_RECENTE" if costs_current else

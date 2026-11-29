@@ -124,7 +124,10 @@ class WalletPacketG0Tests(unittest.TestCase):
                 "aggiornato_utc":iso, "capitalizzazione_usd":8000,
                 "offerta_circolante":100, "offerta_totale":110},
             "simulazione_costi_eur_wallet":[{"coppia":"SOL/USD",
-                "costo_roundtrip_eur":1.25, "n_conversioni":1}]}]
+                "costo_roundtrip_eur":1.25, "n_conversioni":2,
+                "percorso":["EUR/USD (EUR→USD)","SOL/USD (compra/vendi)","EUR/USD (USD→EUR)"],
+                "mercati_sottostanti":["EUR/USD","SOL/USD"],
+                "orari_book_utc":[iso,iso],"osservato_utc":iso}]}]
         self.dossier["contesto_derivati_btc"] = {
             "strumento":"PF_XBTUSD",
             "open-interest":{"ultimo_punto_utc":iso, "ultimo_punto_provvisorio":False,
@@ -618,12 +621,40 @@ class WalletPacketG0Tests(unittest.TestCase):
                                                multifonte=current)
         costs=late[0]["evidenze_complementari"]["costi_roundtrip"]["righe"]
         self.assertIsNone(costs[-1]["costo_roundtrip_eur"])
-        self.assertEqual(costs[0]["costo_roundtrip_eur"],"1.25")
+        self.assertIsNone(costs[0]["costo_roundtrip_eur"])
+        self.assertEqual(late[0]["evidenze_complementari"]["costi_roundtrip"]["stato"],"SCADUTO_O_NON_VERIFICATO")
         invalid=p.analytic_evidence(self.snapshot,self.dossier,positions,cards,T+dt.timedelta(minutes=6))
         self.assertIsNone(invalid["candidati"][0]["simulazioni_costi"]["righe"][-1]["costo_roundtrip_eur"])
         item["simulazione_sintetica_usdc"]["pair_keys"]=["SOLUSD","WRONG"]
         wrong=p.analytic_evidence(self.snapshot,self.dossier,positions,cards,T)
         self.assertEqual(len(wrong["candidati"][0]["simulazioni_costi"]["righe"]),2)
+
+    def test_rt86_native_book_oldest_leg_missing_future_and_bridge(self):
+        import kdd_bridge_g2 as bridge
+        self._analytic_fixture()
+        cost=self.dossier["candidati"][0]["simulazione_costi_eur_wallet"][0]
+        iso=T.isoformat()
+        cards=[{"token":"SOL","coppia_analisi":"SOL/USD"}]
+        positions=[{"token":"SOL","stato_identita":"VALIDA"}]
+        def packet():
+            return p.analytic_evidence(self.snapshot,self.dossier,positions,cards,T)
+        def row(ev):
+            return ev["candidati"][0]["simulazioni_costi"]["righe"][0]
+        fresh=packet()
+        self.assertEqual(row(fresh)["costo_roundtrip_eur"],"1.25")
+        late=bridge.scanner_candidates_at_read(cards,snapshot=T,moment=T+dt.timedelta(seconds=301),multifonte=fresh)
+        self.assertIsNone(late[0]["evidenze_complementari"]["costi_roundtrip"]["righe"][0]["costo_roundtrip_eur"])
+        old=(T-dt.timedelta(minutes=21)).isoformat()
+        cost.update(orari_book_utc=[old,iso],osservato_utc=old)
+        self.assertEqual(row(packet())["stato"],"COSTO_STORICO")
+        self.assertIsNone(row(packet())["costo_roundtrip_eur"])
+        future=(T+dt.timedelta(seconds=1)).isoformat()
+        cost.update(orari_book_utc=[iso,future],osservato_utc=iso)
+        self.assertIsNone(row(packet())["costo_roundtrip_eur"])
+        cost.pop("orari_book_utc")
+        self.assertIsNone(row(packet())["costo_roundtrip_eur"])
+        cost.update(orari_book_utc=[iso],osservato_utc=iso)
+        self.assertIsNone(row(packet())["costo_roundtrip_eur"])
 
     def test_r1_stale_book_cost_is_historical_without_usable_number(self):
         self._analytic_fixture()

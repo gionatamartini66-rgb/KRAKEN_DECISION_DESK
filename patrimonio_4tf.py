@@ -49,6 +49,7 @@ def from_old_4h(observation, meta, now):
     """Only reuse validated, same-pair 4H close bars from this refresh."""
     if not isinstance(observation, dict) or (observation.get("stato") != "OK"
             or observation.get("coppia") != meta["pair"]
+            or observation.get("pair_key") != meta["pair_key"]
             or canonical_base(observation.get("token")) != canonical_base(meta["base"])):
         return None
     raw = observation.get("serie_ohlcv_chiuse")

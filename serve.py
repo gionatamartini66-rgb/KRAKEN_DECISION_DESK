@@ -1188,6 +1188,14 @@ def checked_spot_ohlc(raw, meta):
     return raw
 
 
+def verified_ohlc_fetch(fetch, catalog, endpoint, **params):
+    """Validate identity before any consumer sees an OHLC response."""
+    if endpoint != "OHLC":
+        return fetch(endpoint, **params)
+    meta = spot_lookup(params.get("pair"), catalog)
+    return checked_spot_ohlc(fetch(endpoint, **params), meta)
+
+
 def spot_request_pair(path, query):
     """Return None only for the selector route; reject missing/duplicate pairs."""
     if path == "/mercati/spot":
