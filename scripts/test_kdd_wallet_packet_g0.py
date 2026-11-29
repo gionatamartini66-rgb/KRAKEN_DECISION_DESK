@@ -629,6 +629,40 @@ class WalletPacketG0Tests(unittest.TestCase):
         wrong=p.analytic_evidence(self.snapshot,self.dossier,positions,cards,T)
         self.assertEqual(len(wrong["candidati"][0]["simulazioni_costi"]["righe"]),2)
 
+    def test_analytic_alias_native_cost_and_exact_market_identity(self):
+        import copy
+        import kdd_bridge_g2 as bridge
+        self._analytic_fixture()
+        iso=T.isoformat()
+        for token,base in (("BTC","XBT"),("DOGE","XDG")):
+            with self.subTest(token=token):
+                pair=base+"/USDC"
+                snapshot=copy.deepcopy(self.snapshot)
+                dossier=copy.deepcopy(self.dossier)
+                item=dossier["candidati"][0]
+                item.update(token=token,coppia_analisi=pair,
+                            simulazione_costi_eur_wallet=[],
+                            simulazione_costi_usdc_wallet=[{
+                                "coppia":pair,"costo_roundtrip_eur":1.25,"n_conversioni":0,
+                                "percorso":[pair+" (compra/vendi)"],
+                                "mercati_sottostanti":[pair],"orari_book_utc":[iso],
+                                "osservato_utc":iso}])
+                cards=[{"token":token,"coppia_analisi":pair}]
+                positions=[{"token":token,"stato_identita":"VALIDA"}]
+                ev=p.analytic_evidence(snapshot,dossier,positions,cards,T)
+                row=ev["candidati"][0]["simulazioni_costi"]["righe"][0]
+                self.assertEqual(row["coppia"],pair)
+                self.assertEqual(row["costo_roundtrip_eur"],"1.25")
+                read=bridge.scanner_candidates_at_read(cards,snapshot=T,moment=T,multifonte=ev)
+                self.assertEqual(read[0]["evidenze_complementari"]["costi_roundtrip"]["righe"][0]["costo_roundtrip_eur"],"1.25")
+                # Alias matches base, never a different quote or an unrelated asset.
+                for wrong in ("ETH/USDC",base+"/GBP",base+"/USDC/EXTRA"):
+                    item["simulazione_costi_usdc_wallet"][0]["coppia"]=wrong
+                    invalid=p.analytic_evidence(snapshot,dossier,positions,cards,T)
+                    self.assertEqual(invalid["candidati"][0]["simulazioni_costi"]["righe"],[])
+                item["coppia_analisi"]=base+"/USD"
+                self.assertEqual(p.analytic_evidence(snapshot,dossier,positions,cards,T)["candidati"],[])
+
     def test_rt86_native_book_oldest_leg_missing_future_and_bridge(self):
         import kdd_bridge_g2 as bridge
         self._analytic_fixture()

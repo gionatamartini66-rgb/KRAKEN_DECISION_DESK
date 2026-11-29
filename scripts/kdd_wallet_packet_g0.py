@@ -761,9 +761,11 @@ def _analytic_value(value):
 
 
 def _analytic_pair(token, pair):
-    return (isinstance(token, str) and isinstance(pair, str)
-            and pair.split("/")[:1] == [token] and
-            pair.count("/") == 1 and pair.split("/")[1] in ("EUR", "USD", "USDC", "USDT"))
+    return (isinstance(token, str) and SYMBOL.fullmatch(token)
+            and isinstance(pair, str) and pair.count("/") == 1
+            and SYMBOL.fullmatch(pair.split("/")[0])
+            and canonical_wallet_alias(pair.split("/")[0]) == canonical_wallet_alias(token)
+            and pair.split("/")[1] in ("EUR", "USD", "USDC", "USDT"))
 
 
 def cost_book_status(row, now):
