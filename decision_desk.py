@@ -1221,6 +1221,11 @@ def refresh(*, prepare_dossier=True):
     ticker_started = NOW().isoformat(timespec='seconds')
     tickers = kraken('Ticker')
     ticker_received = NOW().isoformat(timespec='seconds')
+    import serve
+    try:
+        verified_catalog = serve.spot_catalog(lambda _: pairs)
+    except (ValueError,TypeError,RuntimeError,KeyError):
+        verified_catalog = {}
     markets = market_pairs_and_ticker(pairs, tickers)  # prezzo EUR portafoglio e radar storico
     markets_multi, rates = multi.assemble(
         pairs, tickers, min_vol=num(conf.get('scanner',{}).get('volume_24h_min_eur',500000)),
@@ -1266,6 +1271,7 @@ def refresh(*, prepare_dossier=True):
         ricerca['ripiego']='NESSUNO: movimento percentuale positivo da solo non costituisce un setup verificato'
     schede = []
     depth_by_pair = {}  # sola memoria del refresh, non persistito
+    depth_times = {}  # orario effettivo del campione, non composizione report
     # Il confronto BTC va fatto con lo STESSO quote del token (USD vs USD, ecc.).
     btc_hours_by_quote = {}
     btc_pair_by_quote = {p['quote']: p['pair_key']
@@ -1293,8 +1299,9 @@ def refresh(*, prepare_dossier=True):
                 time.sleep(0.65)
                 depth = kraken('Depth', pair=item['pair_key'], count=10)
                 mins = next(v for k, v in quarters.items() if k != 'last')
-                levels = next(v for k, v in depth.items() if k != 'last')
+                levels = multi.checked_depth(depth,item['pair_key'],row['pair'],verified_catalog)
                 depth_by_pair[row['pair']] = levels
+                depth_times[row['pair']] = NOW().isoformat(timespec='seconds')
                 # Le stesse ore CHIUSE della preselezione, anche attraversando un'ora.
                 metrics = tactical.momentum(hours, mins, btc_hours_by_quote[quote],
                                             now=ora_candele)
@@ -1341,7 +1348,8 @@ def refresh(*, prepare_dossier=True):
         try:
             time.sleep(0.55)
             raw = kraken('Depth', pair=key, count=10)
-            fx_books[w] = next(v for k,v in raw.items() if k != 'last')
+            fx_books[w] = multi.checked_depth(raw,key,w,verified_catalog)
+            depth_times[w] = NOW().isoformat(timespec="seconds")
         except Exception as ex:
             cost_errors.append(f"FX book {w}: {type(ex).__name__}")
     # Deduplica gli order book, incluse le coppie già viste dal radar.
@@ -1352,7 +1360,8 @@ def refresh(*, prepare_dossier=True):
             try:
                 time.sleep(0.55)
                 data_depth = kraken('Depth', pair=alt['pair_key'], count=10)
-                depth_by_pair[alt['pair']] = next(v for k,v in data_depth.items() if k != 'last')
+                depth_by_pair[alt['pair']] = multi.checked_depth(data_depth,alt['pair_key'],alt['pair'],verified_catalog)
+                depth_times[alt['pair']] = NOW().isoformat(timespec='seconds')
             except Exception as ex:
                 cost_errors.append(f"{alt['pair']}: {type(ex).__name__}")
         card['costi_roundtrip'] = costs.compare_for_token(
@@ -1361,8 +1370,14 @@ def refresh(*, prepare_dossier=True):
         route = card.get('percorso_usdc')
         if isinstance(route, dict) and route.get('tipo') == 'PERCORSO_INCROCIATO_NON_ATTESTATO_PRO':
             try:
-                card['simulazione_sintetica_usdc'] = costs.simulate_synthetic_usdc(
+                synthetic = costs.simulate_synthetic_usdc(
                     route, depth_by_pair, fx_books, rates, notional, crypto_fee=crypto_taker)
+                times = [depth_times[p] for p in route['mercati_sottostanti']]
+                if (dt.datetime.fromisoformat(max(times))-dt.datetime.fromisoformat(min(times))).total_seconds()>300:
+                    raise ValueError("Campioni book non contemporanei")
+                synthetic.update(orari_book_utc=times,osservato_utc=min(times),
+                                 pair_keys=list(route['pair_keys']))
+                card['simulazione_sintetica_usdc'] = synthetic
             except (ValueError, KeyError, TypeError, ArithmeticError) as ex:
                 card['simulazione_sintetica_usdc'] = {
                     'tipo': 'SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO',

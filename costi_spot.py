@@ -229,6 +229,90 @@ def simulate_synthetic_usdc(route, depths_by_pair, fx_books, rates, amount_eur,
 
 
 
+def stima_liquidabilita_usdc(route, books, disponibile, *, fee_ipotesi="0.008"):
+    """Capacity of ONE holding in USDC, not an order or an additive wallet total.
+
+    For an indirect route, consume the two native ladders with a single
+    assumed taker fee on the final USDC. The FX ladder limits the base
+    quantity actually supportable, not just the final proceeds.
+    """
+    from decimal import Decimal, localcontext, ROUND_DOWN
+    from fractions import Fraction
+    def frac(v):
+        if isinstance(v,bool) or not isinstance(v,(str,int,float,Decimal)):
+            raise ValueError("Numero book non valido")
+        d=Decimal(str(v))
+        if not d.is_finite():
+            raise ValueError("Numero book non finito")
+        return Fraction(d)
+    def shown(v):
+        with localcontext() as ctx:
+            ctx.prec=50
+            ctx.rounding=ROUND_DOWN
+            return format(Decimal(v.numerator)/Decimal(v.denominator),"f")
+    held,fee=frac(disponibile),frac(fee_ipotesi)
+    if held<0 or not 0<=fee<1:
+        raise ValueError("Disponibilita o fee non valide")
+    legs=route.get("mercati_sottostanti")
+    kind=route.get("tipo")
+    if (not isinstance(legs,list) or not all(isinstance(p,str) and p.count("/")==1 for p in legs)
+            or not isinstance(books,list) or len(books)!=len(legs)):
+        raise ValueError("Percorso book non valido")
+    if kind=="NATIVA":
+        if len(legs)!=1 or legs[0]!=route.get("coppia_operativa") or not legs[0].endswith("/USDC"):
+            raise ValueError("Identita book nativo")
+        fx=[]
+    elif kind=="PERCORSO_INCROCIATO_NON_ATTESTATO_PRO":
+        if len(legs)!=2:
+            raise ValueError("Numero gambe")
+        base,quote=legs[0].split("/")
+        if (quote not in ("USD","EUR") or route.get("coppia_operativa")!=base+"/USDC"
+                or legs[1] not in ("USDC/"+quote,quote+"/USDC")):
+            raise ValueError("Identita gambe")
+        # Input common currency capacity, output USDC per input unit.
+        fx_book=_validated_cross_book(books[1])
+        if legs[1].startswith("USDC/"):
+            fx=[(frac(r[0])*frac(r[1]),1/frac(r[0])) for r in fx_book["asks"]]
+        else:
+            fx=[(frac(r[1]),frac(r[0])) for r in fx_book["bids"]]
+    else:
+        raise ValueError("Percorso non attestabile")
+    token_book=_validated_cross_book(books[0])
+    remaining=held
+    gross=Fraction(0)
+    fx_index=0
+    fx_left=fx[0][0] if fx else Fraction(0)
+    for level in token_book["bids"]:
+        price,qty=frac(level[0]),frac(level[1])
+        take=min(remaining,qty)
+        if kind=="NATIVA":
+            gross+=take*price
+            remaining-=take
+        else:
+            while take>0 and fx_index<len(fx):
+                use=min(take,fx_left/price)
+                common=use*price
+                gross+=common*fx[fx_index][1]
+                remaining-=use
+                take-=use
+                fx_left-=common
+                if not fx_left:
+                    fx_index+=1
+                    if fx_index<len(fx):
+                        fx_left=fx[fx_index][0]
+        if not remaining or (fx and fx_index==len(fx)):
+            break
+    return {"stato":"CAPACITA_TOTALE_BOOK_OSSERVATA" if not remaining else "CAPACITA_PARZIALE_BOOK_OSSERVATA",
+            "quantita_base_teorica":shown(held-remaining),
+            "quantita_senza_profondita":shown(remaining),
+            "lordo_usdc":shown(gross),"netto_fee_ipotetica_usdc":shown(gross*(1-fee)),
+            "fee_ipotetica_usdc":shown(gross*fee),
+            "fee_taker_ipotizzata_pct":shown(fee*100),
+            "nessun_fill_attestato":True,
+            "usdc_effettivamente_disponibili_da_vendita":None,
+            "limite":"Capienza alternativa per singolo asset, NON sommabile; fee, routing, minimi e fill non attestati."}
+
+
 def price_mid(book):
     bid = positive(book["bids"][0][0])
     ask = positive(book["asks"][0][0])

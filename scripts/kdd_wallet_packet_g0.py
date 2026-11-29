@@ -895,12 +895,26 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
                 and route.get("tipo") == "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"
                 and synthetic.get("coppia") == route.get("coppia_operativa")
                 and synthetic.get("percorso") == route.get("mercati_sottostanti")
+                and synthetic.get("pair_keys") == route.get("pair_keys")
                 and route.get("freschezza") == "RECENTE"):
-            value = _analytic_value(synthetic.get("costo_roundtrip_eur"))
+            try:
+                times=synthetic.get("orari_book_utc")
+                if not isinstance(times,list) or len(times)!=2:
+                    raise ValueError("Orari book mancanti")
+                seen=[when(t,"book simulazione USDC") for t in times]
+                oldest=min(seen)
+                if (oldest!=when(synthetic.get("osservato_utc"),"simulazione USDC")
+                        or max(seen)>now or (now-oldest).total_seconds()>300
+                        or oldest<when(route["osservato_utc"],"ticker USDC")-dt.timedelta(minutes=2)):
+                    raise ValueError("Campione book non recente o non allineato")
+                value = _analytic_value(synthetic.get("costo_roundtrip_eur"))
+            except (ValueError,TypeError,KeyError,ArithmeticError):
+                value=None
             costs.append({"coppia":synthetic["coppia"], "costo_roundtrip_eur":value,
                           "valuta_partenza":"USDC","tipo":"SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO",
                           "stato":"IPOTESI" if value is not None else "NON_VERIFICATO",
                           "n_conversioni":0,"n_gambe_interne":4,
+                          "osservato_utc":synthetic.get("osservato_utc") if value is not None else None,
                           "mercati_sottostanti":list(route["mercati_sottostanti"]),
                           "limite":"Una fee taker ipotetica per direzione; routing e fill Pro non attestati"})
         cost_time = _analytic_time(snapshot.get("rilevazione_utc"), now)
@@ -1128,6 +1142,60 @@ def alternative_liquidazione_150_lorda(positions: list, total, *,
 
 
 
+def usdc_book_per_gpt(raw, positions, snapshot_utc, now):
+    """Recompute the producer's capacity from retained native ladders."""
+    import costi_spot
+    fallback={"stato":"NON_ATTESTATO","righe":[],"limite":"Book USDC non riconciliato"}
+    items=raw.get("righe")
+    if not isinstance(items,list) or len(items)!=len(positions):
+        return fallback
+    try:
+        snap=when(snapshot_utc,"fotografia book USDC")
+        out=[]
+        for i,(item,pos) in enumerate(zip(items,positions)):
+            if (not isinstance(item,dict) or item.get("indice")!=i
+                    or item.get("token")!=pos.get("token")):
+                return fallback
+            row={"indice":i,"token":pos["token"],"stato":item.get("stato")}
+            if row["stato"]=="BOOK_PUBBLICO_OSSERVATO":
+                if pos.get("stato_identita")!="VALIDA":
+                    return fallback
+                route=pos.get("percorso_usdc")
+                original=item.get("percorso")
+                if not isinstance(route,dict) or not isinstance(original,dict):
+                    return fallback
+                fields=("tipo","coppia_operativa","mercati_sottostanti","pair_keys")
+                if any(route.get(k)!=original.get(k) for k in fields):
+                    return fallback
+                times=item.get("orari_book_utc")
+                if not isinstance(times,list) or len(times)!=len(route["pair_keys"]):
+                    return fallback
+                observed=[when(t,"book sottostante USDC") for t in times]
+                oldest=min(observed)
+                if (oldest<snap-dt.timedelta(minutes=2) or max(observed)>now
+                        or oldest!=when(item.get("osservato_utc"),"book USDC")
+                        or (max(observed)-oldest).total_seconds()>300):
+                    return fallback
+                free=amount(pos.get("disponibile_spot"),"saldo disponibile")
+                held=amount(pos.get("quantita_spot"),"saldo totale")
+                if free is None or held is None or Decimal(free)>Decimal(held):
+                    return fallback
+                est=costi_spot.stima_liquidabilita_usdc(original,item.get("books_osservati"),free)
+                if est!=item.get("stima"):
+                    return fallback
+                fresh=(now-oldest).total_seconds()<=300
+                row.update(percorso={k:route[k] for k in fields},
+                           osservato_utc=oldest.isoformat(timespec="seconds"),
+                           orari_book_utc=times,
+                           freschezza="RECENTE_ALLA_COMPOSIZIONE" if fresh else "SCADUTO",
+                           stima=est if fresh else None)
+            out.append(row)
+        return {"schema":"USDC_V1","stato":"STIMA_BOOK_DISPONIBILITA_CON_FEE_IPOTETICA",
+                "righe":out,"limite":"Capienze USDC alternative, non sommabili; nessun fill o fee reale attestati."}
+    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+        return fallback
+
+
 def book_150_per_gpt(dossier, positions, wallet_sha, snapshot_utc, now, *,
                      target_eur="150"):
     """Valida origine, righe, coppia e ora della stima book prima di esporla a GPT."""
@@ -1138,6 +1206,8 @@ def book_150_per_gpt(dossier, positions, wallet_sha, snapshot_utc, now, *,
     if (not isinstance(raw, dict) or dossier.get("fotografia_portafoglio_sha256") != wallet_sha
             or raw.get("rilevazione_mercato_utc") != snapshot_utc):
         return fallback
+    if target_eur is None and raw.get("schema")=="USDC_V1":
+        return usdc_book_per_gpt(raw,positions,snapshot_utc,now)
     items = raw.get("righe")
     if not isinstance(items, list) or len(items) != len(positions):
         return fallback

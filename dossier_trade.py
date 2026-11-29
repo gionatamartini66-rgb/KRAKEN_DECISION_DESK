@@ -232,6 +232,87 @@ def global_context():
             "aggiornato_sorgente_utc":d.get("updated_at"), "copertura":"Mercato crypto aggregato CoinGecko, non liquidità Kraken."}
 
 
+def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=None, max_calls=4):
+    """Same four-request budget as the legacy capacity; shared FX acquired once."""
+    from decimal import Decimal
+    import costi_spot, mercati_spot, serve
+    rows=portfolio.get("posizioni")
+    refs=source.get("mercati_analisi")
+    output={"schema":"USDC_V1","stato":"OSSERVAZIONE_PARZIALE_SENZA_FEE_REALI",
+            "rilevazione_mercato_utc":source.get("rilevazione_utc"),"righe":[],"richieste_depth":0,
+            "limite":"USDC ipotetici per asset, non sommabili; nessun saldo o ordine derivato."}
+    if not isinstance(rows,list) or not isinstance(refs,dict):
+        return dict(output,stato="NON_VERIFICABILE")
+    out=output["righe"]
+    for i,row in enumerate(rows):
+        out.append({"indice":i,"token":row.get("token") if isinstance(row,dict) else None,
+                    "stato":"NON_VERIFICABILE" if saldo_recente else "SALDO_NON_RECENTE"})
+    if not saldo_recente:
+        return output
+    try:
+        catalog=serve.spot_catalog(lambda _:source.get("_verified_asset_pairs"))
+    except (OSError,RuntimeError,TypeError,ValueError,KeyError):
+        return dict(output,stato="CATALOGO_NON_VERIFICABILE")
+    fetch=kraken_client or desk.kraken
+    candidates=[]
+    symbols=[desk.wallet_symbol(r.get("token")) if isinstance(r,dict) else (None,False) for r in rows]
+    identities=[desk.canonical(t) if ok else None for t,ok in symbols]
+    for i,row in enumerate(rows):
+        token,valid=symbols[i]
+        if not valid or identities.count(identities[i])!=1:
+            continue
+        try:
+            free=Decimal(str(row["disponibile_spot"]));held=Decimal(str(row["quantita"]))
+            if not free.is_finite() or not held.is_finite() or not 0<=free<=held:
+                continue
+            if free==0:
+                out[i]["stato"]="NESSUNA_DISPONIBILITA_SPOT";continue
+            ref=refs.get(desk.canonical(token)) or refs.get(token)
+            route=ref["percorso_usdc"]
+            keys=route["pair_keys"];legs=route["mercati_sottostanti"]
+            kind=route["tipo"]
+            if kind not in ("NATIVA","PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
+                continue
+            if len(keys)!=len(legs) or len(keys)!= (1 if kind=="NATIVA" else 2) or len(set(keys))!=len(keys):
+                continue
+            if any(catalog.get(k,{}).get("pair")!=leg for k,leg in zip(keys,legs)):
+                continue
+            if desk.canonical(legs[0].split("/")[0])!=desk.canonical(token):
+                continue
+            price=Decimal(str(ref["prezzo_eur"]))
+            if not price.is_finite() or price<=0:
+                continue
+            candidates.append((free*price,i,free,route))
+            out[i]["stato"]="IN_ATTESA_BOOK"
+        except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+            continue
+    cache={}
+    for _,i,free,route in sorted(candidates,key=lambda r:r[0],reverse=True):
+        keys=route["pair_keys"];legs=route["mercati_sottostanti"]
+        needed=[k for k in keys if k not in cache]
+        if output["richieste_depth"]+len(needed)>max_calls:
+            out[i]["stato"]="RINVIATO_LIMITE_RICHIESTE";continue
+        try:
+            for k,leg in zip(keys,legs):
+                if k in cache:
+                    continue
+                if output["richieste_depth"]:
+                    time.sleep(1)
+                output["richieste_depth"]+=1
+                raw=fetch("Depth",pair=k,count=25)
+                book=mercati_spot.checked_depth(raw,k,leg,catalog)
+                cache[k]=(book,desk.NOW().isoformat(timespec="seconds"))
+            books=[cache[k][0] for k in keys]
+            times=[cache[k][1] for k in keys]
+            estimate=costi_spot.stima_liquidabilita_usdc(route,books,str(free))
+            out[i].update(stato="BOOK_PUBBLICO_OSSERVATO",percorso=route,
+                          books_osservati=books,orari_book_utc=times,
+                          osservato_utc=min(times),stima=estimate)
+        except (OSError,RuntimeError,ValueError,TypeError,KeyError,ArithmeticError) as exc:
+            out[i].update(stato="BOOK_NON_VERIFICATO",motivo=type(exc).__name__)
+    return output
+
+
 def finanziamento_150_book(source, portfolio, *, saldo_recente, kraken_client=None,
                              max_calls=4, target_eur="150"):
     """KDD-05/12: pubblica profondita bid su asset posseduti, fee solo ipotetica.
@@ -1001,9 +1082,14 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
     analisi_patrimonio = patrimonio_4tf.collect(
         portafoglio, source, asset_pairs=asset_pairs,
         now=now, old_4h=quattro_ore)
-    finanziamento_book = finanziamento_150_book(
-        dict(source, _verified_asset_pairs=asset_pairs), portafoglio,
-        saldo_recente=qualita.get("saldo_recente_verificato", False), target_eur=None)
+    funding_source = dict(source, _verified_asset_pairs=asset_pairs)
+    if isinstance(source.get("mercati_analisi"),dict):
+        finanziamento_book = liquidabilita_usdc_book(
+            funding_source,portafoglio,saldo_recente=qualita.get("saldo_recente_verificato",False))
+    else:
+        finanziamento_book = finanziamento_150_book(
+            funding_source, portafoglio,
+            saldo_recente=qualita.get("saldo_recente_verificato", False), target_eur=None)
     config=desk.load("config.json",{})
     requested=(config.get("analisi_asset_richiesti") if isinstance(config,dict) else None)
     economic = economic_evidence(source, portafoglio, analisi_patrimonio, candidates, now,

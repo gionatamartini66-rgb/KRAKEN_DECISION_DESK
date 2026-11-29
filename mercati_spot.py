@@ -145,6 +145,22 @@ def route_catalog(pairs, tickers):
     return native, fx
 
 
+def checked_depth(raw, key, pair, catalog):
+    """Exact catalogue-bound Depth result; no first-entry fallback."""
+    meta=catalog.get(key)
+    if not isinstance(meta,dict) or meta.get("pair")!=pair or not isinstance(raw,dict):
+        raise ValueError("Identita Depth non verificata")
+    allowed={key}
+    if meta.get("altname"):
+        allowed.add(meta["altname"])
+    if len(raw)!=1 or next(iter(raw)) not in allowed:
+        raise ValueError("Risposta Depth di un altro mercato")
+    book=next(iter(raw.values()))
+    if not isinstance(book,dict):
+        raise ValueError("Depth non strutturata")
+    return book
+
+
 def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
     """Ritorna token→riga osservata e tassi. Somma solo coppie spot distinte."""
     rates = eur_per_quote(pairs, tickers)

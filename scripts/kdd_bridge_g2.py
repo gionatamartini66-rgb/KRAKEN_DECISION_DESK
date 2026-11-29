@@ -560,13 +560,26 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
     if not isinstance(rows, list):
         return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
     recent, stale = 0, 0
+    usdc_rows=[]
+    is_usdc=book.get("schema")=="USDC_V1"
+    base_fresh = mercato_stato == "RECENTE" and saldo_stato == "RECENTE"
     for row in rows:
         if not isinstance(row, dict):
             return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
         if row.get("stato") != "BOOK_PUBBLICO_OSSERVATO":
+            if is_usdc:
+                usdc_rows.append({"indice":row.get("indice"),"token":row.get("token"),"stato":row.get("stato"),"stima":None})
             continue
         try:
             seen = instant(row.get("osservato_utc"))
+            if is_usdc:
+                times=row.get("orari_book_utc")
+                path=row.get("percorso") or {}
+                if (not isinstance(times,list) or len(times)!=len(path.get("pair_keys") or [])
+                        or not times or min(instant(t) for t in times)!=seen
+                        or max(instant(t) for t in times)>now
+                        or (max(instant(t) for t in times)-seen).total_seconds()>300):
+                    raise ValueError("Orari gambe USDC incoerenti")
             delta = (now-seen).total_seconds()
         except (BridgeError, TypeError, ValueError):
             return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
@@ -578,11 +591,18 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
             recent += 1
         else:
             stale += 1
-    base_fresh = mercato_stato == "RECENTE" and saldo_stato == "RECENTE"
+        if is_usdc:
+            estimate=row.get("stima")
+            fresh=delta<=300 and base_fresh and isinstance(estimate,dict)
+            usdc_rows.append({"indice":row.get("indice"),"token":row.get("token"),
+                              "stato":"RECENTE_SOLO_FEE_IPOTETICA" if fresh else "NON_UTILIZZABILE",
+                              "percorso":row.get("percorso"),"stima":estimate if fresh else None,
+                              "osservato_utc":row.get("osservato_utc")})
     return {"stato": ("DATI_BASE_NON_RECENTI" if recent and not base_fresh else
                        "SCADUTO" if stale else
                        "RECENTE_SOLO_FEE_IPOTETICA" if recent else "NESSUN_BOOK_USABILE"),
             "book_recenti": recent, "book_scaduti": stale,
+            **({"schema":"USDC_V1","righe_usdc":usdc_rows} if is_usdc else {}),
             "limite": "Fee, negoziabilita e bid restano da confermare prima dell'ordine manuale."}
 
 
@@ -752,11 +772,25 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
             age=(moment-instant(fund_time)).total_seconds()
             fund_current=fund_current and -120<=age<=3600
         else:fund_current=False
+        cost_rows=[]
+        if costs_current:
+            for cost in costs.get("righe",[]):
+                if not isinstance(cost,dict):
+                    continue
+                if cost.get("tipo")=="SIMULAZIONE_SINTETICA_NON_ATTESTATA_PRO":
+                    try:
+                        age=(moment-instant(cost.get("osservato_utc"))).total_seconds()
+                    except (ValueError,TypeError,BridgeError):
+                        age=-1
+                    if not 0<=age<=300:
+                        cost=dict(cost,stato="COSTO_STORICO_O_NON_VERIFICABILE",
+                                  costo_roundtrip_eur=None)
+                cost_rows.append(cost)
         complementary_at_read={
             "costi_roundtrip":{
                 "stato":"IPOTESI_RECENTE" if costs_current else
                         "NON_ACQUISITO" if not costs else "SCADUTO_O_NON_VERIFICATO",
-                "righe":costs.get("righe",[]) if costs_current else [],
+                "righe":cost_rows,
                 "limite":"Fee ipotetiche e book campionato, nessuna esecuzione"},
             "flusso_spot":{
                 "stato":"DISPONIBILE" if flow_current else
