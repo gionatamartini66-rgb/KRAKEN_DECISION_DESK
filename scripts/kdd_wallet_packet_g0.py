@@ -1887,7 +1887,7 @@ def build(root: Path, now: dt.datetime | None = None) -> dict:
             "opportunita_esterne_scanner": public_shortlist(snapshot, dossier, now=now),
             "evidenze_multifonte": analytic_evidence(snapshot, dossier, positions, public_shortlist(snapshot, dossier, now=now), now),
             "nessun_ordine": True,
-            "richiesta_gpt": "Valuta prima TUTTE le posizioni possedute; per ognuna mantenere/incrementare/alleggerire/uscire/ruotare e alternative, con dati e limiti. Solo poi confronta opportunita esterne. Non inventare prezzi, notizie, commissioni, performance o esecuzioni; ricerca fonti attuali indipendenti e proponi opzioni all'autore, mai ordini automatici.",
+            "richiesta_gpt": "Valuta prima TUTTE le posizioni possedute; per ognuna mantenere/incrementare/alleggerire/uscire/ruotare e alternative, con dati e limiti. Solo poi confronta opportunita esterne. Non inventare prezzi, notizie, commissioni, performance o esecuzioni; ricerca fonti attuali indipendenti e proponi opzioni all'autore, mai ordini automatici. Solo su richiesta esplicita: usa il contratto proposta v002 nel contesto di lettura, con scenario principale e alternativa fissati prima del riesame, confronto con mantenimento e orizzonte motivato. Se il confronto quantitativo non e calcolabile, indica la lacuna; non forzare importi, conversioni EUR o USDC, o operazioni. Tutte le proposte sono solo prove fino al gate 29/29 e GO finanziario separato.",
             "limiti": ["Prototipo G0 locale: nessun trasferimento a Drive o chat senza consenso dell'autore.",
                       "Prezzi indicativi; saldi e mercato hanno orari indipendenti.",
                       "P/L nullo non significa pareggio: costo storico non attestato.",

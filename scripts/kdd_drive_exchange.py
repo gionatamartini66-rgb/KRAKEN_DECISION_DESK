@@ -734,8 +734,7 @@ def _read_proposal_history(folder, current, current_raw=None, current_bundle=Non
             raw = bridge.read_regular(path, expected_parent=directory)
             proposal = bridge.strict_json(raw)
             if (not isinstance(proposal, dict)
-                    or set(proposal) != bridge.PROPOSAL_FIELDS
-                    or proposal["schema"] != bridge.SCHEMA_PROPOSAL
+                    or not bridge.proposal_shape(proposal)
                     or bridge.digest(proposal) != path.stem):
                 raise bridge.BridgeError("Originale storico non integro")
             if (path.stem in byte_hashes
@@ -759,6 +758,8 @@ def _read_proposal_history(folder, current, current_raw=None, current_bundle=Non
                 or bridge.instant(proposal["creato_utc"])
                 < bridge.instant(proposal["snapshot_utc"])):
             raise bridge.BridgeError("Fotografia storica incoerente")
+        if proposal["schema"]==bridge.SCHEMA_PROSPECTIVE:
+            bridge.validate_proposal(proposal,origins[proposal["snapshot_id"]],now=bridge.instant(proposal["creato_utc"]))
     if bridge._check_dir(folder) != parent_identity:
         raise bridge.BridgeError("Inbox proposte sostituita")
     expected = set(indexed)
@@ -1079,6 +1080,113 @@ def proposal_history():
     return _document_state()[2]
 
 
+def _first_review_snapshot(horizon,now):
+    """First archived market snapshot at/after the declared horizon.
+    No fall-forward to a later, more favourable or better-covered observation.
+    """
+    folder=bridge.private_directory(bridge.OUTBOX)
+    chosen=None;ties=set()
+    for path in folder.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}\.json",path.name):continue
+        bundle=bridge.strict_json(bridge.read_regular(path,expected_parent=folder))
+        pkt=bundle.get("packet")
+        if (bundle.get("schema")!=bridge.SCHEMA_BUNDLE or not isinstance(pkt,dict)
+                or bridge.digest(bundle)!=path.stem or bridge.digest(pkt)!=bundle.get("packet_sha256")):
+            raise bridge.BridgeError("Archivio fotografie non verificabile")
+        observed=bridge.instant(pkt["rilevazione_kdd_utc"])
+        generated=bridge.instant(pkt["generato_utc"])
+        if not observed<=generated<=now:
+            raise bridge.BridgeError("Cronologia archivio fotografie non verificabile")
+        if observed<horizon:continue
+        if chosen is None or observed<chosen[0]:
+            chosen=(observed,bundle);ties={bundle["packet_sha256"]}
+        elif observed==chosen[0]:
+            ties.add(bundle["packet_sha256"])
+    if len(ties)>1:raise bridge.BridgeError("Prima fotografia dopo orizzonte ambigua")
+    return chosen[1] if chosen is not None else None
+
+
+def review_archived_proposal(version,later_snapshot=None,*,now=None):
+    """Reuse exact archived originals and verified author events. No writes/API.
+
+    Deliberation precedes the later price observation for a prospectively
+    registered comparison. A published but undecided proposal remains a
+    descriptive comparison: its creation string alone is not proof of timing.
+    """
+    if (not isinstance(version,str) or not bridge.HEX.fullmatch(version)
+            or later_snapshot is not None and (not isinstance(later_snapshot,str) or not bridge.HEX.fullmatch(later_snapshot))):
+        raise bridge.BridgeError("Identita riesame non valida")
+    current,_,history,_=_document_state()
+    events,approvals=_verify_continuity()
+    proposal=history.get(version)
+    if current and bridge.digest(current[0])==version:proposal=current[0]
+    if proposal is None and version in approvals:proposal=approvals[version]["proposta"]
+    if proposal is None:raise bridge.BridgeError("Versione da riesaminare assente")
+    moment=bridge.checked_now(now)
+    origin=find_origin(proposal)
+    if later_snapshot is None:
+        comp=bridge.prospective_comparison(proposal,origin)
+        if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
+            return dict(comp,versione_sha256=version)
+        horizon=bridge.instant(comp["orizzonte_utc"])
+        later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
+        if later is None:
+            return {"stato":"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE","versione_sha256":version,
+                    "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA",
+                    "limite":"Nessuna nuova acquisizione avviata."}
+        bridge.verify_local_origin(later)
+        selection="PRIMA_FOTOGRAFIA_ARCHIVIATA_DOPO_ORIZZONTE"
+    else:
+        if proposal["snapshot_id"]==later_snapshot:raise bridge.BridgeError("Riesame richiede fotografia successiva")
+        later=_find_origins({later_snapshot})[later_snapshot]
+        selection="FOTOGRAFIA_ESPLICITA_NON_ENDPOINT_PREDEFINITO"
+    result=bridge.prospective_review(proposal,origin,later,now=moment)
+    later_time=bridge.instant(later["packet"]["rilevazione_kdd_utc"])
+    result["selezione_fotografia"]=selection
+    if "orizzonte_utc" in result:
+        result["ritardo_orizzonte_secondi"]=(later_time-bridge.instant(result["orizzonte_utc"])).total_seconds()
+    created=bridge.instant(proposal["creato_utc"])
+    recorded=[]
+    if version in approvals:
+        recorded.append(("APPROVATA",bridge.instant(approvals[version]["approvato_utc"])))
+    for e in events:
+        if e["versione_sha256"]==version and e["stato"] in ("RIFIUTATA","RINVIATA"):
+            recorded.append((e["stato"],bridge.instant(e["creato_utc"])))
+    # An approval/rifiuto is human decision evidence, never actual execution.
+    eligible=[(state,t) for state,t in recorded if created<=t<later_time]
+    result["preregistrazione"]=("DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA"
+                                 if len(eligible)==1 and len(recorded)==1 else "NON_ATTESTATA")
+    result["decisione_precedente"]=(dict(stato=eligible[0][0],utc=eligible[0][1].isoformat())
+                                    if len(eligible)==1 and len(recorded)==1 else None)
+    return result
+
+
+def review_html(version):
+    result=review_archived_proposal(version)
+    esc=lambda x:html.escape(str(x),quote=True)
+    parts=["<!doctype html><html lang='it'><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+           "<title>KDD · Riesame</title><body style='max-width:780px;margin:auto;padding:16px;"
+           "background:#0b1120;color:#e5edf9;font:16px/1.5 system-ui;overflow-wrap:anywhere'>"
+           "<p><a style='color:#7dd3fc' href='/gpt'>Torna a proposta e archivio</a></p>"
+           "<h1>Riesame prospettico · solo prova</h1>",
+           "<p>"+esc(result["stato"])+" · versione "+esc(version)+"</p>"]
+    for k in ("orizzonte_utc","osservato_utc","selezione_fotografia","ritardo_orizzonte_secondi",
+              "preregistrazione","asset_non_comparabili","motivo"):
+        if k in result:parts.append("<p>"+esc(k.replace("_"," "))+": "+esc(result[k])+"</p>")
+    decision=result.get("decisione_precedente")
+    if decision:parts.append("<p>Decisione archiviata: "+esc(decision["stato"])+" · "+esc(decision["utc"])+"</p>")
+    for name,row in result.get("scenari",{}).items():
+        parts.append("<article><h2>"+esc(name.capitalize())+"</h2><p>Valore ipotetico EUR: "+
+                     esc(row["valore_eur"] if row["valore_eur"] is not None else "non calcolabile")+
+                     " · differenza dal mantenimento EUR: "+
+                     esc(row["differenza_vs_mantenimento_eur"] if row["differenza_vs_mantenimento_eur"] is not None else "non calcolabile")+
+                     "</p></article>")
+    parts.append("<p>"+esc(result.get("limite","Nessun confronto quantitativo attestato."))+
+                 " Nessuna operazione o risultato effettivo attestato.</p></body></html>")
+    return "".join(parts)
+
+
 def confirm(sha):
     with _decision_writer():
         item = pending()
@@ -1348,7 +1456,10 @@ def render_page(token):
                                        ("invalidazione", "Invalidazione"), ("costi", "Costi"),
                                        ("evidenze", "Evidenze"), ("riesame", "Riesame"))) +
             "</details></article>" for r in proposal["posizioni"])
-        preview = ("<p><b>" + ("VERSIONE APPROVATA · STORICO" if already_approved else ("RIFIUTATA / RINVIATA" if declined else "NON APPROVATA")) + "</b> · SHA256 " + esc(sha) +
+        review_link=("<p><a href='/gpt/riesame?versione="+sha+
+                     "'>Riesame prospettico su fotografia archiviata</a></p>"
+                     if proposal["schema"]==bridge.SCHEMA_PROSPECTIVE else "")
+        preview = ("<p>SOLO PROVA DI FUNZIONALITÀ · nessun GO finanziario.</p><p><b>" + ("VERSIONE APPROVATA · STORICO" if already_approved else ("RIFIUTATA / RINVIATA" if declined else "NON APPROVATA")) + "</b> · SHA256 " + esc(sha) +
                    "</p><p>Fotografia " + esc(proposal["snapshot_utc"]) +
                    " · mercato " + esc(state["mercato"]["stato"]) +
                    " · saldo " + esc(state["saldo"]["stato"]) + "</p>" +
@@ -1356,7 +1467,7 @@ def render_page(token):
                    "</p><p>Alternativa: " + esc(proposal["scenario_alternativo"]) +
                    "</p><p>Rischi comuni: " + esc(proposal["rischi_comuni"]) +
                    "</p><p>Liquidità: " + esc(proposal["liquidita"]) +
-                   "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + rows +
+                   "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + bridge.prospective_html(proposal,bundle) + review_link + rows +
                    "<p>La conferma archivia una proposta, NON esegue operazioni finanziarie.</p>" +
                    "<button onclick='kddSend(\"/gpt/conferma\",JSON.stringify({sha256:" +
                    json.dumps(sha) +
@@ -1408,7 +1519,9 @@ def render_page(token):
                 + "</summary><p>SHA256 " + esc(version)
                 + " · fotografia " + esc(original["snapshot_utc"])
                 + " · creata " + esc(original["creato_utc"])
-                + "</p><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"
+                + "</p>" + ("<p><a href='/gpt/riesame?versione="+version+"'>Riesame prospettico</a></p>"
+                            if original["schema"]==bridge.SCHEMA_PROSPECTIVE else "")
+                + "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"
                 + esc(json.dumps(original, ensure_ascii=False, indent=2))
                 + "</pre></details>")
         archive = ("<h3>Proposte superate · storico documentale</h3>"
@@ -1562,8 +1675,14 @@ def main(argv=None):
     incoming.add_argument("--file-sha256", required=True)
     incoming.add_argument("--proposta-sha256", required=True)
     incoming.add_argument("--consenso-pubblicazione", required=True)
+    review=sub.add_parser("riesame-prospettico",help="confronto in sola lettura su due fotografie archiviate")
+    review.add_argument("--versione",required=True)
+    review.add_argument("--snapshot-successivo",help="osservazione esplicita, altrimenti prima fotografia dopo orizzonte")
     args = parser.parse_args(argv)
     try:
+        if args.action=="riesame-prospettico":
+            print(json.dumps(review_archived_proposal(args.versione,args.snapshot_successivo),ensure_ascii=False,indent=2))
+            return 0
         if args.action in ("inizializza-storico", "riconcilia-storico"):
             mode = "NEW" if args.action == "inizializza-storico" else "RECONCILE"
             result = initialize_decision_continuity(
