@@ -77,8 +77,22 @@ def sign(path, params, secret):
 def query_only(name, creds):
     if name not in ALLOWED:
         raise ValueError("Endpoint NON autorizzato")
+    return _post_read(name,creds,{})
+
+
+def query_ledger_page(creds,start,end,offset):
+    """Explicit ledger read; never called by the ordinary BalanceEx refresh."""
+    if (any(type(v) is not int for v in (start,end,offset))
+            or not 0<start<end<=int(time.time())
+            or not 0<=offset<500 or offset%50):
+        raise ValueError("Finestra ledger non valida")
+    return _post_read("Ledgers",creds,{"start":start,"end":end,"ofs":offset,"type":"all","asset":"all"})
+
+
+def _post_read(name,creds,filters):
+    if name not in ("BalanceEx","Ledgers"):raise ValueError("Endpoint NON autorizzato")
     path = "/0/private/" + name
-    params = {"nonce": str(time.time_ns())}
+    params = {"nonce": str(time.time_ns()),**filters}
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(
         BASE_URL + path, data=data, method="POST",
@@ -87,7 +101,11 @@ def query_only(name, creds):
                  "Content-Type": "application/x-www-form-urlencoded",
                  "User-Agent": "KDD-readonly/1.0"})
     with urllib.request.urlopen(req, timeout=15) as response:
-        result = json.load(response)
+        if name=="Ledgers":
+            from decimal import Decimal
+            result=json.load(response,parse_float=Decimal)
+        else:
+            result = json.load(response)
     if result.get("error"):
         # Never print responses or headers containing credential material.
         raise RuntimeError("Kraken ha rifiutato la richiesta: " + "; ".join(result["error"]))

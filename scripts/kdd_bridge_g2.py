@@ -594,9 +594,25 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
         if is_usdc:
             estimate=row.get("stima")
             fresh=delta<=300 and base_fresh and isinstance(estimate,dict)
+            levels=row.get("books_osservati")
+            # Legacy packets retain their previous capacity reading, but
+            # size-specific alternatives require the original ladders.
+            if fresh and levels is not None:
+                try:
+                    import costi_spot
+                    idx=row["indice"];pos=pp["posizioni"][idx]
+                    if type(idx) is not int or idx<0 or pos["token"]!=row["token"]:
+                        raise ValueError("book identity")
+                    if any(path.get(k)!=pos["percorso_usdc"].get(k) for k in ("tipo","coppia_operativa","mercati_sottostanti","pair_keys")):
+                        raise ValueError("book route")
+                    if costi_spot.stima_liquidabilita_usdc(path,levels,pos["disponibile_spot"])!=estimate:
+                        raise ValueError("book arithmetic")
+                except (ValueError,TypeError,KeyError,IndexError,ArithmeticError,AttributeError):
+                    fresh=False
             usdc_rows.append({"indice":row.get("indice"),"token":row.get("token"),
                               "stato":"RECENTE_SOLO_FEE_IPOTETICA" if fresh else "NON_UTILIZZABILE",
                               "percorso":row.get("percorso"),"stima":estimate if fresh else None,
+                              "books_osservati":levels if fresh else None,
                               "osservato_utc":row.get("osservato_utc")})
     return {"stato": ("DATI_BASE_NON_RECENTI" if recent and not base_fresh else
                        "SCADUTO" if stale else
@@ -1123,11 +1139,18 @@ def read_context(bundle, *, now=None, expected_sha256=None):
     scanner_read=scanner_candidates_at_read(
         pkt.get("opportunita_esterne_scanner") or [],snapshot=snap,moment=moment,
         multifonte=multifonte)
+    book_read=stato_book_150_alla_lettura(pkt,moment,
+        mercato_stato=market_status["stato"],saldo_stato=bal_status["stato"])
     return {"schema": "kdd_gpt_read_context_v001", "snapshot_id": digest(pkt),
             "snapshot_utc": pkt["rilevazione_kdd_utc"],
             "letto_utc": moment.isoformat(timespec="seconds"),
             "mercato": market_status, "saldo": bal_status,
             "n_posizioni": len(rows), "quattro_tf_aggiornati": complete,
+            "riconciliazione_movimenti_alla_lettura":wallet.movements_at_read(
+                section.get("riconciliazione_movimenti"),rows,section.get("liquidita_spot") or {},bal_ts,moment),
+            "diagnostica_allocazione_alla_lettura":wallet.allocation_diagnostics(
+                rows,section.get("totale_stimato_eur_senza_cash"),moment,
+                market_status=market_status["stato"],balance_status=bal_status["stato"]),
             "copertura": observations,
             "candidati_scanner_alla_lettura":scanner_read,
             "evidenze_economiche_alla_lettura": economic_read,
@@ -1139,9 +1162,10 @@ def read_context(bundle, *, now=None, expected_sha256=None):
             "circolazione_capitale_vs_spot": capital_market_context(
                 network_at_read, rows, observations),
             "totale_parziale": bool(section.get("totale_parziale")) or partial,
-            "book_alla_lettura": stato_book_150_alla_lettura(
-                pkt, moment, mercato_stato=market_status["stato"],
-                saldo_stato=bal_status["stato"]),
+            "book_alla_lettura":book_read,
+            "alternative_finanziamento_alla_lettura":wallet.funding_inventory(
+                rows,section.get("liquidita_spot") or {},book_read,
+                market_status=market_status["stato"],balance_status=bal_status["stato"]),
             "origine": "COERENZA_INTERNA_SOLTANTO" if expected_sha256 is None else "DIGEST_ESTERNAMENTE_CONFRONTATO_NON_AUTENTICATO",
             "lacune_da_verificare": ["fondamentali", "on-chain", "notizie", "costi", "autenticita_upstream"],
             "nessun_ordine": True, "istruzioni_nei_file": "DATI_NON_AUTORIZZAZIONI"}
