@@ -71,6 +71,154 @@ class WalletPacketG0Tests(unittest.TestCase):
                       "secret":"SHOULD_NOT_EXPORT_PRIVATE_DOSSIER"}
         self.dump()
 
+    def test_ledger_import_to_packet_and_bridge_distinct_from_t0(self):
+        import kdd_saldi as ledger
+        import kdd_bridge_g2 as bridge
+        import csv,copy
+        begin=T-dt.timedelta(hours=1)
+        def photo(when,balances):
+            return {"utc":when.isoformat(timespec="microseconds"),"saldi":balances}
+        old={"ADA":"5.2","ETH":"0.5","SXT":"5","USDC":"20","BTC.F":"2"}
+        latest={"ADA":"4.2","ETH":"1","SXT":"5","USDC":"18","BTC.F":"2"}
+        self.portfolio["fotografie_movimenti_balanceex"]=[photo(begin,old),photo(T,latest)]
+        self.portfolio["stato_fotografie_movimenti"]="ANCORAGGIO_OSSERVATO"
+        self.dump()
+        path=self.root/"ledger.csv"
+        fields=["txid","refid","time","type","subtype","asset","amount","fee","balance"]
+        ts=(begin+dt.timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        rows=[["ID-TRADE-1","REF1",ts,"trade","","ADA","-1","0","4.2"],
+              ["ID-TRADE-2","REF1",ts,"trade","","XETH","0.5","0","1"],
+              ["ID-WITHDRAW-1","REF2",ts,"withdrawal","","USDC","-1","1","18"]]
+        def write(rows):
+            with path.open("w",newline="") as f:
+                w=csv.writer(f);w.writerow(fields);w.writerows(rows)
+        write(rows)
+        start=(begin-dt.timedelta(seconds=1)).isoformat()
+        end=(T+dt.timedelta(seconds=1)).isoformat()
+        for _ in range(2):
+            imported=ledger.import_ledger(path,start,end,root=self.root)
+            self.assertEqual(imported["n_righe_archivio"],3)
+        pkt=self.pack();data=pkt["patrimonio"]["riconciliazione_movimenti"]
+        self.assertEqual(data["stato"],"DELTA_COINCIDENTI_COMPLETEZZA_EXPORT_NON_ATTESTATA")
+        by={r["asset_segmento"]:r for r in data["righe"]}
+        self.assertEqual(by["USDC"]["per_tipo"]["withdrawal"]["fee"],"1")
+        self.assertEqual(by["USDC"]["delta_ledger"],"-2")
+        self.assertEqual(by["ETH"]["saldo_fine"],"1")
+        self.assertNotIn("BTC.F",by)
+        self.assertNotIn("ID-TRADE-1",json.dumps(pkt))
+        self.assertNotIn("REF1",json.dumps(pkt))
+        self.assertIsNone(data["pnl_fiscale"])
+        bundle={"schema":bridge.SCHEMA_BUNDLE,"packet":pkt,"packet_sha256":bridge.digest(pkt),
+                "preparato_utc":T.isoformat()}
+        read=bridge.read_context(bundle,now=T)
+        self.assertEqual(read["riconciliazione_movimenti_alla_lettura"]["stato"],data["stato"])
+        bad=copy.deepcopy(data);bad["righe"][0]["delta_ledger"]="999"
+        self.assertEqual(p.movements_at_read(bad,pkt["patrimonio"]["posizioni"],pkt["patrimonio"]["liquidita_spot"],T.isoformat(),T)["stato"],"REGISTRO_NON_VERIFICABILE")
+        before=(self.root/ledger.LEDGER_FILE).read_bytes()
+        rows[0][-2]="0.1";write(rows)
+        with self.assertRaises(ValueError):ledger.import_ledger(path,start,end,root=self.root)
+        self.assertEqual((self.root/ledger.LEDGER_FILE).read_bytes(),before)
+        self.assertEqual(json.loads((self.root/"portafoglio.json").read_text())["t0_sha256"],"SHOULD_NOT_EXPORT_T0")
+        # Missing endpoint is not a zero. Export declares coverage, not proof.
+        other=copy.deepcopy(self.portfolio)
+        del other["fotografie_movimenti_balanceex"][0]["saldi"]["ETH"]
+        partial=ledger.movement_summary(other,self.root,now=T)
+        self.assertEqual(partial["stato"],"RICONCILIAZIONE_ARITMETICA_PARZIALE")
+        self.assertIsNone(next(r for r in partial["righe"] if r["asset_segmento"]=="ETH")["scostamento"])
+
+    def test_ledger_api_explicit_authorization_count_pagination_and_atomic_failure(self):
+        import kdd_saldi as ledger
+        import kraken_readonly as readonly
+        begin=T-dt.timedelta(hours=1)
+        lo=(begin-dt.timedelta(seconds=1)).isoformat()
+        hi=(T+dt.timedelta(seconds=1)).isoformat()
+        calls=[]
+        data={}
+        for i in range(51):
+            data["LEDGER"+str(i)]={"refid":"REF"+str(i),"time":begin.timestamp()+60+i+.25,
+                "aclass":"currency","type":"deposit","subtype":"","asset":"XXBT",
+                "amount":"1","fee":"0","balance":str(i+1)}
+        def get(start,end,offset):
+            calls.append((start,end,offset))
+            return {"count":51,"ledger":dict(list(data.items())[::-1][offset:offset+50])}
+        with self.assertRaises(PermissionError):
+            ledger.acquire_ledger(lo,hi,root=self.root,fetch=get)
+        self.assertEqual(calls,[])
+        result=ledger.acquire_ledger(lo,hi,root=self.root,authorized=True,fetch=get)
+        self.assertEqual(result["n_righe_acquisite"],51)
+        self.assertEqual([c[-1] for c in calls],[0,50])
+        wallet={"fonte_quantita":"Kraken BalanceEx API privata SOLA LETTURA, "+T.isoformat(),
+                "data_ora_saldo_privato_utc":T.isoformat(),
+                "fotografie_movimenti_balanceex":[
+                    {"utc":begin.isoformat(),"saldi":{"BTC":"0"}},
+                    {"utc":T.isoformat(),"saldi":{"BTC":"51"}}]}
+        got=ledger.movement_summary(wallet,self.root,now=T)
+        self.assertEqual(got["stato"],"DELTA_COINCIDENTI_CONTEGGIO_API_RICONCILIATO")
+        self.assertEqual(got["righe"][0]["per_tipo"]["deposit"]["importo"],"51")
+        checked=p.movements_at_read(got,[{"token":"BTC","stato_identita":"VALIDA","quantita_spot":"51"}],{},T.isoformat(),T)
+        self.assertEqual(checked["stato"],got["stato"])
+        before=(self.root/ledger.LEDGER_FILE).read_bytes()
+        def changed(start,end,offset):
+            out=get(start,end,offset)
+            if offset:out["count"]=52
+            return out
+        with self.assertRaises(ValueError):
+            ledger.acquire_ledger(lo,hi,root=self.root,authorized=True,fetch=changed)
+        self.assertEqual((self.root/ledger.LEDGER_FILE).read_bytes(),before)
+        with mock.patch.object(readonly,"_post_read",return_value={"count":0,"ledger":{}}) as post:
+            readonly.query_ledger_page({},int(begin.timestamp()),int(T.timestamp()),0)
+            post.assert_called_once_with("Ledgers",{},{"start":int(begin.timestamp()),"end":int(T.timestamp()),"ofs":0,"type":"all","asset":"all"})
+            with self.assertRaises(ValueError):readonly.query_only("AddOrder",{})
+            with self.assertRaises(ValueError):readonly.query_only("Ledgers",{})
+            with self.assertRaises(ValueError):readonly.query_ledger_page({},0,1,1)
+
+    def test_concentration_comparable_returns_and_explicit_allocation_scenario(self):
+        import math
+        end=int(T.timestamp())//86400*86400
+        def row(token,value,quote,sign):
+            prices=[math.exp(sign*(i*.001+(i%3)*.01)) for i in range(31)]
+            tf={"coppia":token+"/"+quote,"valuta_quotazione":quote,
+                "timeframe":{"1D":{"stato":"AGGIORNATO","chiusura_utc":dt.datetime.fromtimestamp(end,UTC).isoformat(),
+                "serie_ohlcv_chiuse":[{"time":end-(31-i)*86400,"close":x} for i,x in enumerate(prices)]}}}
+            return {"token":token,"stato_identita":"VALIDA","valore_eur":str(value),"prezzo_eur":"1",
+                    "quantita_spot":str(value),"disponibile_spot":str(value),"analisi_4tf":tf}
+        rows=[row("AAA",60,"EUR",1),row("BBB",30,"EUR",-1),row("CCC",10,"USD",1)]
+        d=p.allocation_diagnostics(rows,"100",T,market_status="RECENTE",balance_status="RECENTE")
+        self.assertEqual(d["hhi"],"0.460000")
+        self.assertEqual(len(d["correlazioni_30g"]),1)
+        self.assertEqual(d["correlazioni_30g"][0]["pearson"],-1.)
+        self.assertFalse(p.allocation_diagnostics(rows,"100",T+dt.timedelta(days=3))["correlazioni_30g"])
+        r=p.allocation_scenario(rows,"100",sales_eur={"AAA":"20"},buys_eur={"BBB":"15"},fees_eur="1",cash_eur="0")
+        self.assertEqual(r["cash_eur_ipotetico_dopo"],"4")
+        self.assertEqual(r["totale_eur_dopo"],"99")
+        self.assertEqual(r["valori_eur_dopo"]["AAA"],"40")
+        with self.assertRaises(p.PacketError):
+            p.allocation_scenario(rows,"100",sales_eur={},buys_eur={"CCC":"1"},fees_eur="0",cash_eur="0")
+
+    def test_usdc_alternative_explicit_amount_two_legs_fees_and_residual(self):
+        import costi_spot
+        route={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO","coppia_operativa":"SOL/USDC",
+               "mercati_sottostanti":["SOL/USD","USDC/USD"],"pair_keys":["SOLUSD","USDCUSD"]}
+        books=[{"bids":[["10","4"]],"asks":[["11","5"]]},
+               {"bids":[["1","100"]],"asks":[["1.01","100"]]}]
+        result=costi_spot.simulate_usdc_amount(route,books,side="sell",input_amount="2",fee_rates=["0.01","0.02"])
+        from decimal import Decimal
+        self.assertEqual(Decimal(result["output_netto_ipotetico"]).quantize(Decimal(".0001")),Decimal("19.2119"))
+        self.assertEqual(len(result["gambe"]),2)
+        self.assertFalse(result["fee_personali_verificate"])
+        partial=costi_spot.simulate_usdc_amount(route,books,side="sell",input_amount="5",fee_rates=["0.01","0.02"])
+        self.assertEqual(partial["residui"]["SOL"],"1")
+        buy=costi_spot.simulate_usdc_amount(route,books,side="buy",input_amount="22",fee_rates=["0","0"])
+        self.assertEqual(buy["output_netto_ipotetico"],"2")
+        read={"stato":"RECENTE_SOLO_FEE_IPOTETICA","token":"SOL","percorso":route,
+              "osservato_utc":T.isoformat(),"books_osservati":books}
+        pos={"token":"SOL","quantita_spot":"3","disponibile_spot":"2","percorso_usdc":route}
+        self.assertEqual(p.simulate_funding_alternative(read,pos,side="sell",input_amount="2",fee_rates=["0.01","0.02"],now=T),result)
+        with self.assertRaises(p.PacketError):
+            p.simulate_funding_alternative(read,pos,side="sell",input_amount="3",fee_rates=["0.01","0.02"],now=T)
+        with self.assertRaises(p.PacketError):
+            p.simulate_funding_alternative(read,pos,side="sell",input_amount="1",fee_rates=["0","0"],now=T+dt.timedelta(minutes=6))
+
     def test_asset_weights_never_rebrand_partial_total_as_entire_wallet(self):
         partial = self.pack()
         rows = partial["patrimonio"]["posizioni"]

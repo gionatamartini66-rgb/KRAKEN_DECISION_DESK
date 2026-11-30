@@ -51,10 +51,22 @@ class FundingBookTests(unittest.TestCase):
         dossier={"fotografia_portafoglio_sha256":"hash","profondita_book_pubblica":raw}
         packet=p.book_150_per_gpt(dossier,positions,"hash",T.isoformat(),T,target_eur=None)
         self.assertEqual(packet["schema"],"USDC_V1")
-        b={"patrimonio":{"profondita_book_pubblica":packet}}
+        b={"patrimonio":{"profondita_book_pubblica":packet,"posizioni":positions}}
         read=bridge.stato_book_150_alla_lettura(b,T,mercato_stato="RECENTE",saldo_stato="RECENTE")
         self.assertEqual(read["book_recenti"],3)
         self.assertEqual(read["righe_usdc"][0]["stima"]["netto_fee_ipotetica_usdc"],"29.76")
+        self.assertIsNotNone(read["righe_usdc"][0]["books_osservati"])
+        tampered=copy.deepcopy(b)
+        tampered["patrimonio"]["profondita_book_pubblica"]["righe"][0]["books_osservati"][0]["bids"][0][0]="8"
+        invalid=bridge.stato_book_150_alla_lettura(tampered,T,mercato_stato="RECENTE",saldo_stato="RECENTE")
+        self.assertIsNone(invalid["righe_usdc"][0]["stima"])
+        self.assertIsNone(invalid["righe_usdc"][0]["books_osservati"])
+        inv=p.funding_inventory(positions,{"USDC":{"saldo":"30","disponibile":"20"}},read,
+                                market_status="RECENTE",balance_status="RECENTE")
+        self.assertEqual(inv["liquidita_per_valuta"]["USDC"]["disponibile"],"20")
+        self.assertEqual(inv["fonti_alternative"][0]["massimo_usdc_ipotetico"],"29.76")
+        self.assertIsNone(inv["obiettivo_monetario"])
+
         for moment,balance in ((T+dt.timedelta(minutes=6),"RECENTE"),(T,"DA_AGGIORNARE")):
             stale=bridge.stato_book_150_alla_lettura(b,moment,mercato_stato="RECENTE",saldo_stato=balance)
             self.assertTrue(all(x["stima"] is None for x in stale["righe_usdc"]))

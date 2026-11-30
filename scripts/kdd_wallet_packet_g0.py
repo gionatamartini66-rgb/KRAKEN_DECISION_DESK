@@ -1288,7 +1288,12 @@ def usdc_book_per_gpt(raw, positions, snapshot_utc, now):
                            osservato_utc=oldest.isoformat(timespec="seconds"),
                            orari_book_utc=times,
                            freschezza="RECENTE_ALLA_COMPOSIZIONE" if fresh else "SCADUTO",
-                           stima=est if fresh else None)
+                           stima=est if fresh else None,
+                           # Minimal original levels for user-sized alternative
+                           # simulations, no account-specific data.
+                           books_osservati=[{side:[[str(v[0]),str(v[1])] for v in b[side]]
+                                              for side in ("bids","asks")}
+                                             for b in item["books_osservati"]] if fresh else None)
             out.append(row)
         return {"schema":"USDC_V1","stato":"STIMA_BOOK_DISPONIBILITA_CON_FEE_IPOTETICA",
                 "righe":out,"limite":"Capienze USDC alternative, non sommabili; nessun fill o fee reale attestati."}
@@ -1465,6 +1470,230 @@ def disponibilita_lorda_per_gpt(positions, *, mercato_stato=None, saldo_stato=No
                      "nessuna proposta di vendita."}
 
 
+def movements_at_read(raw,positions,cash,balance_utc,now):
+    """Validate the arithmetic of the local summary, never assert CSV completeness."""
+    blank={"stato":"NON_ACQUISITO","intervallo":None,"righe":[],
+           "pnl_fiscale":None,"costo_storico":None}
+    if raw is None:return blank
+    try:
+        if not isinstance(raw,dict) or raw.get("pnl_fiscale") is not None or raw.get("costo_storico") is not None:
+            raise ValueError("historic cost not established")
+        rows=raw["righe"]; interval=raw["intervallo"]
+        if not isinstance(rows,list) or len(rows)>1000:raise ValueError("ledger rows")
+        if interval is None:
+            if rows or raw.get("stato") not in ("NON_ACQUISITO","FOTOGRAFIE_INSUFFICIENTI","NESSUNA_FINESTRA_LEDGER_COMPATIBILE","REGISTRO_NON_VERIFICABILE"):
+                raise ValueError("ledger without period")
+            return dict(blank,stato=raw["stato"])
+        begin=when(interval["inizio_utc"],"ledger start");end=when(interval["fine_utc"],"ledger end")
+        if not begin<end<=now or end!=when(balance_utc,"saldo ledger") or interval["copertura"] not in ("FINESTRA_CSV_DICHIARATA_NON_ATTESTAZIONE_API","FINESTRA_API_CONTEGGIO_PAGINATO"):
+            raise ValueError("ledger period")
+        balances={canonical_wallet_alias(p["token"]):amount(p.get("quantita_spot"),"ledger saldo") for p in positions
+                  if p.get("stato_identita")=="VALIDA"}
+        balances.update({t:amount(v.get("saldo"),"cash ledger") for t,v in cash.items()
+                         if t in ("EUR","USD","USDC","EURC") and isinstance(v,dict)})
+        seen=set();result=[]
+        for r in rows:
+            token=safe_symbol(r["asset_segmento"])
+            if token in seen or token.endswith((".F",".S",".M",".B",".T")):raise ValueError("ledger identity")
+            seen.add(token)
+            before=amount(r["saldo_inizio"],"ledger before")
+            after=amount(r["saldo_fine"],"ledger after")
+            if after is not None:
+                observed=balances.get(token)
+                if observed is not None and Decimal(after)!=Decimal(observed):raise ValueError("ledger balance")
+                if token not in balances and Decimal(after)!=0:raise ValueError("ledger asset absent")
+            parts=r["per_tipo"]
+            if not isinstance(parts,dict) or len(parts)>64:raise ValueError("ledger types")
+            delta=Decimal(0);clean={}
+            for kind,item in parts.items():
+                if not re.fullmatch(r"[a-z0-9_-]{1,64}",kind) or type(item["n"]) is not int or not 1<=item["n"]<=30000:
+                    raise ValueError("ledger type")
+                a=Decimal(amount(item["importo"],"ledger amount",nonnegative=False));f=Decimal(amount(item["fee"],"ledger fee"))
+                delta+=a-f;clean[kind]={"importo":str(a),"fee":str(f),"n":item["n"]}
+            error=Decimal(after)-Decimal(before)-delta if before is not None and after is not None else None
+            claimed=amount(r["scostamento"],"ledger discrepancy",nonnegative=False)
+            if Decimal(amount(r["delta_ledger"],"ledger delta",nonnegative=False))!=delta or (claimed is None)!=(error is None) or (error is not None and Decimal(claimed)!=error):
+                raise ValueError("ledger arithmetic")
+            chain=r["catena_saldi_ledger"]
+            if chain not in ("CONTINUA","DISCONTINUA","NON_VERIFICABILE"):raise ValueError("ledger chain")
+            state=r["stato"]
+            expected="SALDO_ESTREMO_NON_OSSERVATO" if error is None else "SCOSTAMENTO" if error else "SALDI_LEDGER_DISCONTINUI" if chain=="DISCONTINUA" else "DELTA_COINCIDENTE"
+            if state not in (expected,"CONFINE_TEMPORALE_AMBIGUO"):raise ValueError("ledger state")
+            result.append({"asset_segmento":token,"saldo_inizio":before,"saldo_fine":after,"per_tipo":clean,
+                           "delta_ledger":str(delta),"scostamento":str(error) if error is not None else None,
+                           "catena_saldi_ledger":chain,"stato":state})
+        state="RICONCILIAZIONE_ARITMETICA_PARZIALE" if not result or any(r["stato"]!="DELTA_COINCIDENTE" for r in result) else "DELTA_COINCIDENTI_CONTEGGIO_API_RICONCILIATO" if interval["copertura"]=="FINESTRA_API_CONTEGGIO_PAGINATO" else "DELTA_COINCIDENTI_COMPLETEZZA_EXPORT_NON_ATTESTATA"
+        if raw["stato"]!=state:raise ValueError("ledger summary")
+        return dict(blank,stato=state,intervallo=interval,righe=result,
+                    limite="Storico Spot dichiarato; nessun flusso netto esterno, costo storico o P/L fiscale dedotto.")
+    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+        return dict(blank,stato="REGISTRO_NON_VERIFICABILE")
+
+
+def allocation_diagnostics(positions,total,now,*,market_status=None,balance_status=None):
+    """Concentration + comparable 30 daily returns, no fabricated FX history."""
+    out={"stato":"NON_CALCOLABILE","hhi":None,"numero_equivalente_posizioni":None,
+         "correlazioni_30g":[],"serie_non_comparabili":[],
+         "base":"Solo posizioni crypto valorizzate, liquidita e Futures esclusi",
+         "limite":"Correlazione storica su coppie con identica valuta di quotazione, non previsione o misura del rischio totale EUR."}
+    if not isinstance(positions,list) or not positions:return out
+    try:
+        values={canonical_wallet_alias(p["token"]):Decimal(amount(p["valore_eur"],"allocation value")) for p in positions if p.get("stato_identita")=="VALIDA"}
+        denom=Decimal(amount(total,"allocation total"))
+        if len(values)==len(positions) and denom>0 and abs(sum(values.values())-denom)<=Decimal("0.01"):
+            hhi=sum((v/denom)**2 for v in values.values())
+            if hhi>0:out.update(stato="FOTOGRAFIA_RECENTE" if market_status==balance_status=="RECENTE" else "FOTOGRAFIA_STORICA_O_NON_ATTESTATA",
+                                hhi=str(hhi.quantize(Decimal(".000001"))),numero_equivalente_posizioni=str((1/hhi).quantize(Decimal(".001"))))
+    except (ValueError,TypeError,KeyError,ArithmeticError):pass
+    series={}
+    for p in positions:
+        token=p.get("token")
+        try:
+            tf=p["analisi_4tf"];f=tf["timeframe"]["1D"]
+            pair=tf["coppia"]
+            base,quote=pair.split("/")
+            if p.get("stato_identita")!="VALIDA" or canonical_wallet_alias(base)!=canonical_wallet_alias(token) or quote not in ("EUR","USD","USDC"):raise ValueError("pair")
+            if f["stato"]!="AGGIORNATO" or tf.get("valuta_quotazione",quote)!=quote:raise ValueError("daily source")
+            candles=f["serie_ohlcv_chiuse"][-31:]
+            times=[c["time"] for c in candles]
+            end=when(f["chiusura_utc"],"daily close")
+            if (len(times)!=31 or any(type(t) is not int or t%86400 for t in times)
+                    or any(b-a!=86400 for a,b in zip(times,times[1:])) or end.timestamp()!=times[-1]+86400
+                    or end>now or now-end>dt.timedelta(days=1,minutes=2)):
+                raise ValueError("daily coverage")
+            prices=[float(Decimal(amount(c["close"],"daily close"))) for c in candles]
+            if any(not math.isfinite(x) or x<=0 for x in prices):raise ValueError("price")
+            returns=[math.log(b/a) for a,b in zip(prices,prices[1:])]
+            if not all(math.isfinite(r) for r in returns):raise ValueError("returns")
+            series[token]=(quote,times,returns)
+        except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+            out["serie_non_comparabili"].append(token)
+    import statistics
+    for i,(a,(quote,dates,x)) in enumerate(series.items()):
+        for b,(q,other,y) in list(series.items())[i+1:]:
+            if q!=quote or other!=dates:continue
+            try:r=statistics.correlation(x,y)
+            except (statistics.StatisticsError,ValueError):continue
+            if math.isfinite(r):
+                out["correlazioni_30g"].append({"asset_a":a,"asset_b":b,"valuta":quote,
+                      "inizio_utc":dt.datetime.fromtimestamp(dates[0]+86400,UTC).isoformat(),
+                      "fine_utc":dt.datetime.fromtimestamp(dates[-1]+86400,UTC).isoformat(),
+                      "n_rendimenti":30,"pearson":round(max(-1.,min(1.,r)),6)})
+    return out
+
+
+def simulate_funding_alternative(read_book, position, *, side, input_amount, fee_rates, now):
+    """Size an alternative on the actual retained ladder, with explicit fee assumptions."""
+    import costi_spot
+    if not isinstance(read_book,dict) or read_book.get("stato")!="RECENTE_SOLO_FEE_IPOTETICA" or read_book.get("token")!=position.get("token"):
+        raise PacketError("Book non utilizzabile")
+    route=read_book.get("percorso")
+    if not isinstance(route,dict) or not isinstance(position.get("percorso_usdc"),dict):
+        raise PacketError("Percorso non attribuibile")
+    if any(route.get(k)!=position["percorso_usdc"].get(k) for k in ("tipo","coppia_operativa","mercati_sottostanti","pair_keys")):
+        raise PacketError("Percorso non coincidente")
+    seen=when(read_book.get("osservato_utc"),"book")
+    if not dt.timedelta(0)<=now-seen<=dt.timedelta(minutes=5):
+        raise PacketError("Book scaduto")
+    if side=="sell":
+        free=amount(position.get("disponibile_spot"),"disponibile")
+        held=amount(position.get("quantita_spot"),"posseduto")
+        if free is None or held is None or Decimal(free)>Decimal(held) or Decimal(amount(input_amount,"input"))>Decimal(free):
+            raise PacketError("Quantita oltre disponibilita osservata")
+    return costi_spot.simulate_usdc_amount(route,read_book.get("books_osservati"),
+        side=side,input_amount=input_amount,fee_rates=fee_rates)
+
+
+def allocation_scenario(positions,total,*,sales_eur,buys_eur,fees_eur,cash_eur):
+    """Explicit hypothetical EUR-equivalent allocation, never book execution.
+    No default amounts. Fees and available cash are caller assumptions; not
+    converted USD/USDC balances. A negative funding balance is rejected.
+    """
+    if not all(isinstance(x,dict) for x in (sales_eur,buys_eur)) or not positions:
+        raise PacketError("Input scenario non valido")
+    before={};available={};seen=set()
+    for p in positions:
+        token=safe_symbol(p["token"])
+        canon=canonical_wallet_alias(token)
+        if p.get("stato_identita")!="VALIDA" or canon in seen:raise PacketError("Identita scenario")
+        seen.add(canon)
+        value=Decimal(amount(p.get("valore_eur"),"scenario value"))
+        price=Decimal(amount(p.get("prezzo_eur"),"scenario price"))
+        free=Decimal(amount(p.get("disponibile_spot"),"scenario free"))
+        held=Decimal(amount(p.get("quantita_spot"),"scenario held"))
+        if free>held or price<=0:raise PacketError("Disponibilita scenario")
+        before[token]=value;available[token]=free*price
+    if abs(sum(before.values())-Decimal(amount(total,"scenario total")))>Decimal(".01"):
+        raise PacketError("Totale scenario incompleto")
+    after=dict(before);cash=Decimal(amount(cash_eur,"cash scenario"));fees=Decimal(amount(fees_eur,"fees scenario"))
+    remaining=cash-fees
+    for token,value in sales_eur.items():
+        v=Decimal(amount(value,"sale scenario"))
+        if token not in before or v>min(before[token],available[token]):raise PacketError("Vendita oltre disponibilita teorica")
+        after[token]-=v;remaining+=v
+    for token,value in buys_eur.items():
+        safe_symbol(token)
+        canon=canonical_wallet_alias(token)
+        if any(t!=token and canonical_wallet_alias(t)==canon for t in after):
+            raise PacketError("Alias scenario non univoco")
+        v=Decimal(amount(value,"buy scenario"))
+        after[token]=after.get(token,Decimal(0))+v;remaining-=v
+    if remaining<0:raise PacketError("Finanziamento ipotetico insufficiente")
+    def weights(values):
+        denom=sum(values.values(),Decimal(0))
+        return {t:str((v/denom*100).quantize(Decimal(".01"))) if denom else None for t,v in values.items()}
+    return {"stato":"SIMULAZIONE_NON_APPROVATA","cash_eur_ipotetico_prima":str(cash),
+            "cash_eur_ipotetico_dopo":str(remaining),"fee_eur_ipotetiche":str(fees),
+            "valori_eur_prima":{t:str(v) for t,v in before.items()},
+            "valori_eur_dopo":{t:str(v) for t,v in after.items()},
+            "pesi_investito_prima_pct":weights(before),"pesi_investito_dopo_pct":weights(after),
+            "totale_eur_prima":str(sum(before.values())+cash),"totale_eur_dopo":str(sum(after.values())+remaining),
+            "limite":"EUR equivalenti ipotetici, non saldo spendibile, prezzo eseguibile, conversione o ordine."}
+
+
+def funding_inventory(positions,cash,book_read,*,market_status,balance_status):
+    """A source inventory, never an automatic decision or an additive book total."""
+    currencies={}
+    for token in ("EUR","USD","EURC","USDC"):
+        row=cash.get(token,{}) if isinstance(cash,dict) else {}
+        try:
+            held=amount(row.get("saldo"),"cash held")
+            free=amount(row.get("disponibile"),"cash free")
+            valid=held is not None and free is not None and Decimal(free)<=Decimal(held)
+        except (ValueError,TypeError,ArithmeticError,AttributeError):
+            valid=False
+        usable=valid and balance_status=="RECENTE"
+        currencies[token]={"stato":"OSSERVATO" if usable else "NON_ATTUALE_O_NON_VERIFICATO",
+                           "saldo":held if usable else None,"disponibile":free if usable else None}
+    books=book_read.get("righe_usdc",[]) if isinstance(book_read,dict) else []
+    by={r.get("indice"):r for r in books if isinstance(r,dict)}
+    rows=[]
+    current=market_status==balance_status=="RECENTE"
+    for i,pos in enumerate(positions):
+        row={"indice":i,"token":pos.get("token"),"alternative_da_valutare":
+             ["MANTENERE","INCREMENTARE","ALLEGGERIRE","USCIRE","RUOTARE","ATTENDERE"],
+             "scelta":"NON_GENERATA","quantita_disponibile":None,"massimo_usdc_ipotetico":None,
+             "stato":"NON_ATTUALE_O_NON_VERIFICATO"}
+        try:
+            free=amount(pos.get("disponibile_spot"),"free");held=amount(pos.get("quantita_spot"),"held")
+            if current and pos.get("stato_identita")=="VALIDA" and None not in (free,held) and Decimal(free)<=Decimal(held):
+                row.update(stato="DISPONIBILITA_SPOT_OSSERVATA",quantita_disponibile=free)
+                br=by.get(i,{})
+                if (br.get("token")==pos.get("token") and br.get("stato")=="RECENTE_SOLO_FEE_IPOTETICA"
+                        and br.get("books_osservati") is not None and isinstance(br.get("stima"),dict)):
+                    row.update(massimo_usdc_ipotetico=br["stima"].get("netto_fee_ipotetica_usdc"),
+                               metodo_capienza="FEE_UNICA_IPOTETICA_DELLA_STIMA_PREESISTENTE",
+                               simulazione_importo_esplicito_disponibile=True)
+        except (ValueError,TypeError,ArithmeticError,AttributeError):pass
+        rows.append(row)
+    return {"stato":"FOTOGRAFIA_RECENTE" if current else "FOTOGRAFIA_NON_ATTUALE",
+            "liquidita_per_valuta":currencies,"fonti_alternative":rows,
+            "obiettivo_monetario":None,"fee_personali":"NON_VERIFICATE",
+            "limite":"Capienze alternative non sommabili. Nessuna parita USD/USDC assunta; "
+                     "nessun ricavo effettivo, conversione o decisione approvata. "
+                     "Per importi scelti usare simulate_funding_alternative e allocation_scenario."}
+
+
 def quadro_economico_per_gpt(positions: list, cash: dict, total, *, mercato_stato=None, saldo_stato=None) -> dict:
     """Pure, non-prescriptive arithmetic for KDD-02/04/05/23.
 
@@ -1625,6 +1854,10 @@ def build(root: Path, now: dt.datetime | None = None) -> dict:
     book_for_gpt = book_150_per_gpt(
         dossier, positions, wallet_sha, snapshot["rilevazione_utc"], now,
         target_eur=None)
+    # Local-only raw ledger stays on the Samsung. Only reconciliation by
+    # asset/type is exported in the already authorized private packet.
+    from kdd_saldi import movement_summary
+    movements=movements_at_read(movement_summary(portfolio,root,now=now),positions,cash,balance_date,now)
     return {"schema": SCHEMA, "tipo": "PACCHETTO_PATRIMONIALE_PRIVATO",
             "generato_utc": now.isoformat(timespec="seconds"),
             "rilevazione_kdd_utc": s_time.isoformat(timespec="seconds"),
@@ -1638,6 +1871,9 @@ def build(root: Path, now: dt.datetime | None = None) -> dict:
                         "stato": "UTILIZZABILE_CON_LIMITI" if dossier_fresh else "RILEVAZIONE_DIFFERENTE_NON_ATTRIBUIRE_LIVELLI"},
             "patrimonio": {"posizioni": positions, "liquidita_spot": cash,
                            "profondita_book_pubblica": book_for_gpt,
+                           "riconciliazione_movimenti":movements,
+                           "diagnostica_allocazione":allocation_diagnostics(positions,total,now,
+                               market_status=status_market["stato"],balance_status=status_saldo["stato"]),
                            "quadro_economico_per_gpt": quadro_economico_per_gpt(
                                positions, cash, total,
                                mercato_stato=status_market["stato"],

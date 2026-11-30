@@ -518,3 +518,71 @@ def stima_vendita_book_disponibile(bids, disponibile_base, *, fee_ipotesi="0.008
         "limite":"Analisi di capienza senza importo-obiettivo: profondita e bid mobili, "
                  "fee solo ipotetica, minimi, precisione e disponibilita a negoziare "
                  "non verificati; nessun importo netto effettivamente ottenuto."}
+
+
+def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates):
+    """One hypothetical native/cross route at explicitly chosen size.
+
+    Fee on OUTPUT of each leg is a declared model, not Kraken account fee
+    evidence. Unfilled input/intermediate cash is retained, never discarded.
+    No combining capacities of routes that compete for the same book.
+    """
+    from decimal import Decimal, localcontext, ROUND_DOWN
+    from fractions import Fraction
+    def q(v):
+        if isinstance(v,bool):raise ValueError("numero booleano")
+        d=Decimal(str(v))
+        if not d.is_finite() or abs(d)>Decimal("1e30") or d.as_tuple().exponent < -30:
+            raise ValueError("numero fuori scala")
+        return Fraction(d)
+    def fmt(v):
+        with localcontext() as ctx:
+            ctx.prec=45;ctx.rounding=ROUND_DOWN
+            return format(Decimal(v.numerator)/Decimal(v.denominator),"f")
+    legs=route.get("mercati_sottostanti")
+    if (side not in ("buy","sell") or not isinstance(legs,list)
+            or not isinstance(books,list) or not isinstance(fee_rates,(list,tuple))
+            or len(legs)!=len(books) or len(legs)!=len(fee_rates)):
+        raise ValueError("percorso/fee")
+    # Reuse the identity and depth contract already used in the producer.
+    stima_liquidabilita_usdc(route,books,"0")
+    fees=[q(x) for x in fee_rates]
+    requested=q(input_amount)
+    if requested<=0 or any(not 0<=f<1 for f in fees):raise ValueError("importo/fee")
+    order=list(range(len(legs))) if side=="sell" else list(reversed(range(len(legs))))
+    token=route["coppia_operativa"].split("/")[0]
+    currency=token if side=="sell" else "USDC"
+    current=requested;executions=[];residuals={}
+    for idx in order:
+        base,quote=legs[idx].split("/")
+        if currency==base:
+            action="sell";dest=quote;levels=books[idx]["bids"]
+        elif currency==quote:
+            action="buy";dest=base;levels=books[idx]["asks"]
+        else:raise ValueError("gambe non collegate")
+        initial=current;gross=Fraction(0)
+        for level in levels:
+            price,quantity=q(level[0]),q(level[1])
+            if action=="sell":
+                spent=min(current,quantity);received=spent*price
+            else:
+                spent=min(current,quantity*price);received=spent/price
+            current-=spent;gross+=received
+            if current==0:break
+        residuals[currency]=residuals.get(currency,Fraction(0))+current
+        charge=gross*fees[idx]
+        executions.append({"coppia":legs[idx],"lato":action,"valuta_input":currency,
+                           "valuta_output":dest,"input_usato":fmt(initial-current),
+                           "input_residuo":fmt(current),"output_lordo":fmt(gross),
+                           "fee_output_ipotetica":fmt(charge),"fee_rate_ipotetica":fmt(fees[idx]),
+                           "output_netto":fmt(gross-charge)})
+        current=gross-charge;currency=dest
+    expected="USDC" if side=="sell" else token
+    if currency!=expected:raise ValueError("valuta finale")
+    return {"stato":"SIMULAZIONE_COMPLETA_NON_APPROVATA" if not any(residuals.values())
+            else "SIMULAZIONE_PARZIALE_NON_APPROVATA","lato":side,
+            "valuta_input":token if side=="sell" else "USDC","input_richiesto":fmt(requested),
+            "valuta_output":currency,"output_netto_ipotetico":fmt(current),
+            "residui":{k:fmt(v) for k,v in residuals.items()},
+            "gambe":executions,"fee_personali_verificate":False,"nessun_fill_attestato":True,
+            "limite":"Fee ipotetiche dedotte dall'output di ciascuna gamba; liquidita, minimi e negoziabilita conto da verificare. Nessun ordine."}
