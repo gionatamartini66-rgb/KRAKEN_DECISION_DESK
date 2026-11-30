@@ -1,11 +1,12 @@
 {
   "schema": "kdd-project-catalog-v001",
-  "provenienza": "Corrispondenze curate già verificate in PR #45 (2026-11-08); non attestano chain/contract",
+  "provenienza": "Corrispondenze curate già verificate in PR #45 (2026-11-08); non attestano chain/contract; estensione KDD-20 29/11/2026: repository pubblici dei client BSC, NEAR, Sui, XRPL, non prova di release adottata",
   "projects": {
     "BNB": {
       "id": "binancecoin",
       "name": "BNB",
-      "emission_primary": "BNB_AUTO_BURN_DOCUMENT"
+      "emission_primary": "BNB_AUTO_BURN_DOCUMENT",
+      "release_repository": "bnb-chain/bsc"
     },
     "FET": {
       "id": "fetch-ai",
@@ -67,7 +68,8 @@
     },
     "NEAR": {
       "id": "near",
-      "name": "NEAR Protocol"
+      "name": "NEAR Protocol",
+      "release_repository": "near/nearcore"
     },
     "STRK": {
       "id": "starknet",
@@ -88,12 +90,14 @@
         "url": "https://sui-circulation.suiexplorer.com/api/sui_circulation",
         "homepage": "https://www.sui.io/token-schedule",
         "max_supply_token": 10000000000
-      }
+      },
+      "release_repository": "MystenLabs/sui"
     },
     "XRP": {
       "id": "ripple",
       "name": "XRP",
-      "emission_primary": "XRP_ESCROW_HISTORY_DOCUMENT"
+      "emission_primary": "XRP_ESCROW_HISTORY_DOCUMENT",
+      "release_repository": "XRPLF/rippled"
     },
     "ONDO": {
       "id": "ondo-finance",

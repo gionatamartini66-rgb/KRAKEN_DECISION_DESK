@@ -791,9 +791,14 @@ def economic_evidence(source, wallet, four, candidates, now, *,
                        for group in items.values() for row in group
                        if row["identita"].get("stato")=="IDENTITA_VERIFICATA_DA_CATALOGO"
                        and row["identita"].get("repository_primario")})
+    # Existing core release sources retain their order, new sources join
+    # the same bounded round-robin. A repository for releases does not
+    # imply an official governance/security channel.
+    extended_repos={v["release_repository"] for v in econ._CURATED.values()
+                    if v.get("release_repository")}
+    projects.sort(key=lambda repo:(repo in extended_repos,repo))
     release_cursor=prior.get("prossimo_repository_release") if allowed_history else None
-    release_start=next((i for i,repo in enumerate(projects)
-                        if isinstance(release_cursor,str) and repo>=release_cursor),0)
+    release_start=projects.index(release_cursor) if release_cursor in projects else 0
     release_capacity=min(3,max(0,9-discovery_calls-batch_calls-cg_calls))
     release_selected=[projects[(release_start+i)%len(projects)]
                       for i in range(min(release_capacity,len(projects)))]
@@ -1175,7 +1180,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             for row in candidates if isinstance(row, dict)]
         network_defi = kdd_network_defi.collect(
             now, holdings_for_sources, candidates_for_sources,
-            economics=economic,
+            economics=economic,defi_extended=True,
             previous=(previous_dossier or {}).get("evidenze_rete_defi")
             if isinstance(previous_dossier, dict) else None)
     dossier={
