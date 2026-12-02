@@ -271,6 +271,129 @@ def global_context():
             "aggiornato_sorgente_utc":d.get("updated_at"), "copertura":"Mercato crypto aggregato CoinGecko, non liquidità Kraken."}
 
 
+def _observe_usdc_route(route, catalog, fetch, cache, output, clock, pause):
+    """Reuse exact Depth identities and one sample per native leg per acquisition."""
+    import mercati_spot
+    keys, legs = route["pair_keys"], route["mercati_sottostanti"]
+    if not keys or len(keys) != len(legs) or len(set(keys)) != len(keys):
+        raise ValueError("Identita gambe non verificabile")
+    if any(catalog.get(k, {}).get("pair") != leg for k, leg in zip(keys, legs)):
+        raise ValueError("Identita book non verificabile")
+    for k, leg in zip(keys, legs):
+        if k not in cache:
+            if output["richieste_depth"]:
+                pause(1)
+            output["richieste_depth"] += 1
+            raw = fetch("Depth", pair=k, count=25)
+            book = mercati_spot.checked_depth(raw, k, leg, catalog)
+            cache[k] = (book, clock().isoformat(timespec="seconds"))
+    books = [cache[k][0] for k in keys]
+    times = [cache[k][1] for k in keys]
+    return books, times
+
+
+def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=None,
+                                 clock=None, pause=None):
+    """Explicit public acquisition, independent of dossier, shortlist and amounts.
+
+    Partial #92 producer: caller must persist evidence and bind current private
+    balances before a comparison. No account data, trade, or background task.
+    """
+    import costi_spot
+    import mercati_spot
+    import serve
+    fetch = kraken_client or desk.kraken
+    clock = clock or desk.NOW
+    pause = pause or time.sleep
+
+    def identities(values):
+        if isinstance(values, (str, bytes)):
+            raise ValueError("Lista di asset richiesta")
+        result = []
+        for value in values:
+            token, ok = desk.wallet_symbol(value)
+            if not ok:
+                raise ValueError("Identita asset non valida")
+            token = desk.canonical(token)
+            if token not in result:
+                result.append(token)
+        return result
+
+    requested = identities(tokens)
+    valuation = identities(valuation_tokens)
+    output = {"schema": "KDD_REQUESTED_USDC_BOOKS_V1",
+              "stato": "NON_VERIFICABILE", "richiesti": requested,
+              "valutazione_richiesta": valuation, "righe": [],
+              "richieste_depth": 0, "marks": None,
+              "iniziato_utc": clock().isoformat(timespec="seconds"),
+              "limite": "Solo fonti pubbliche; saldi, fee, minimi e negoziabilita non attestati."}
+    try:
+        pairs = fetch("AssetPairs")
+        catalog = serve.spot_catalog(lambda _: pairs)
+        tickers = fetch("Ticker")
+        ticker_at = clock().isoformat(timespec="seconds")
+        if not isinstance(tickers, dict):
+            raise ValueError("Ticker non verificabile")
+        markets, rates = mercati_spot.assemble(pairs, tickers)
+        selected = set(requested + valuation)
+        output["marks"] = mercati_spot.review_market_observation(
+            {k: v for k, v in markets.items() if k in selected},
+            rates, ticker_at, ticker_at)
+        output["ticker_utc"] = ticker_at
+    except (OSError, RuntimeError, TypeError, ValueError, KeyError, ArithmeticError, AttributeError) as exc:
+        output["motivo"] = type(exc).__name__
+        output["righe"] = [{"token": t, "stato": "NON_VERIFICABILE"} for t in requested]
+        output["terminato_utc"] = clock().isoformat(timespec="seconds")
+        return output
+
+    cache = {}
+    for token in requested:
+        row = {"token": token, "stato": "NON_VERIFICABILE"}
+        output["righe"].append(row)
+        if token == "USDC":
+            row["stato"] = "VALUTA_OPERATIVA_NESSUN_BOOK"
+            continue
+        try:
+            if token in ("EUR", "USD", "EURC"):
+                matches = [(k, v["pair"]) for k, v in catalog.items()
+                           if v["pair"] in (token + "/USDC", "USDC/" + token)]
+                if len(matches) != 1 or matches[0][0] not in tickers:
+                    continue
+                key, leg = matches[0]
+                route = {"tipo": "CAMBIO_NATIVO", "coppia_operativa": token + "/USDC",
+                         "mercati_sottostanti": [leg], "pair_keys": [key]}
+            else:
+                route = markets[token]["percorso_usdc"]
+                if route["tipo"] not in ("NATIVA", "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
+                    continue
+            books, times = _observe_usdc_route(route, catalog, fetch, cache,
+                                               output, clock, pause)
+            if route["tipo"] == "CAMBIO_NATIVO":
+                for book in books:
+                    costi_spot._validated_cross_book(book)
+            else:
+                costi_spot.stima_liquidabilita_usdc(route, books, "0")
+            now = clock()
+            observed = [dt.datetime.fromisoformat(t) for t in times]
+            if min(observed) > now or max(observed) > now or now - min(observed) > dt.timedelta(minutes=5):
+                row["stato"] = "SCADUTO"
+                continue
+            row.update(stato="BOOK_PUBBLICO_OSSERVATO", percorso=route,
+                       books_osservati=books, orari_book_utc=times, osservato_utc=min(times))
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, ArithmeticError, AttributeError) as exc:
+            row.update(stato="BOOK_NON_VERIFICATO", motivo=type(exc).__name__)
+    finished = clock()
+    for row in output["righe"]:
+        if row["stato"] == "BOOK_PUBBLICO_OSSERVATO":
+            oldest = dt.datetime.fromisoformat(row["osservato_utc"])
+            if not dt.timedelta(0) <= finished - oldest <= dt.timedelta(minutes=5):
+                row["stato"] = "SCADUTO"
+                row.pop("books_osservati", None)
+    output["terminato_utc"] = finished.isoformat(timespec="seconds")
+    output["stato"] = "OSSERVAZIONE_PUBBLICA_PARZIALE"
+    return output
+
+
 def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=None, max_calls=4):
     """Same four-request budget as the legacy capacity; shared FX acquired once."""
     from decimal import Decimal
@@ -353,17 +476,8 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
         if output["richieste_depth"]+len(needed)>max_calls:
             out[i]["stato"]="RINVIATO_LIMITE_RICHIESTE";continue
         try:
-            for k,leg in zip(keys,legs):
-                if k in cache:
-                    continue
-                if output["richieste_depth"]:
-                    time.sleep(1)
-                output["richieste_depth"]+=1
-                raw=fetch("Depth",pair=k,count=25)
-                book=mercati_spot.checked_depth(raw,k,leg,catalog)
-                cache[k]=(book,desk.NOW().isoformat(timespec="seconds"))
-            books=[cache[k][0] for k in keys]
-            times=[cache[k][1] for k in keys]
+            books,times=_observe_usdc_route(route,catalog,fetch,cache,output,
+                                            desk.NOW,time.sleep)
             estimate=costi_spot.stima_liquidabilita_usdc(route,books,str(free))
             out[i].update(stato="BOOK_PUBBLICO_OSSERVATO",percorso=route,
                           books_osservati=books,orari_book_utc=times,

@@ -11,6 +11,56 @@ T = dt.datetime(2026, 10, 25, 18, 0, tzinfo=UTC)
 
 
 class FundingBookTests(unittest.TestCase):
+    def test_kdd92_requested_books_public_producer_and_freshness(self):
+        import dossier_trade
+        pairs = {key: {"wsname": name, "altname": key, "status": "online"}
+                 for key, name in {"AAAUSD":"AAA/USD", "BBBUSD":"BBB/USD",
+                                   "USDCUSD":"USDC/USD", "USDEUR":"USD/EUR",
+                                   "ZZZEUR":"ZZZ/EUR", "USDCEUR":"USDC/EUR"}.items()}
+        calls = []
+        now = [T]
+        prices = {"AAAUSD":"10", "BBBUSD":"20", "USDCUSD":"1", "USDEUR":"0.9",
+                  "ZZZEUR":"5", "USDCEUR":"0.9"}
+
+        def fetch(ep, **kw):
+            calls.append((ep, kw.get("pair")))
+            now[0] += dt.timedelta(seconds=1)
+            if ep == "AssetPairs":
+                return pairs
+            if ep == "Ticker":
+                return {k: {"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]}
+                        for k,v in prices.items()}
+            key = kw["pair"]
+            if key == "BBBUSD" and prices["BBBUSD"] == "21":
+                return {"AAAUSD":{"bids":[["10","100"]],"asks":[["10","100"]]}}
+            return {key: {"bids":[[prices[key],"100"]],"asks":[[prices[key],"100"]]}}
+
+        def acquire():
+            return dossier_trade.acquire_requested_usdc_books(
+                ["AAA","BBB","AAA","EUR","USDC","UNKNOWN"], valuation_tokens=["ZZZ"],
+                kraken_client=fetch, clock=lambda:now[0], pause=lambda _:None)
+
+        first = acquire()
+        rows = {r["token"]:r for r in first["righe"]}
+        self.assertEqual(first["richieste_depth"],4)
+        self.assertEqual(calls.count(("Depth","USDCUSD")),1)
+        self.assertNotIn(("Depth","ZZZEUR"),calls)
+        self.assertEqual(rows["AAA"]["stato"],"BOOK_PUBBLICO_OSSERVATO")
+        self.assertEqual(rows["BBB"]["stato"],"BOOK_PUBBLICO_OSSERVATO")
+        self.assertEqual(rows["EUR"]["percorso"]["tipo"],"CAMBIO_NATIVO")
+        self.assertEqual(rows["USDC"]["stato"],"VALUTA_OPERATIVA_NESSUN_BOOK")
+        self.assertNotEqual(rows["UNKNOWN"]["stato"],"BOOK_PUBBLICO_OSSERVATO")
+        self.assertEqual(rows["AAA"]["orari_book_utc"][1],rows["BBB"]["orari_book_utc"][1])
+        self.assertIn("ZZZ",[r["token"] for r in first["marks"]["righe"]])
+        old = json.dumps(first,sort_keys=True)
+        now[0] += dt.timedelta(hours=2)
+        prices["BBBUSD"] = "21"
+        second = acquire()
+        self.assertEqual(json.dumps(first,sort_keys=True),old)
+        self.assertEqual(second["righe"][1]["stato"],"BOOK_NON_VERIFICATO")
+        self.assertGreater(second["righe"][0]["osservato_utc"],rows["AAA"]["osservato_utc"])
+        self.assertEqual(calls.count(("Depth","USDCUSD")),2)
+
     def test_usdc_capacity_two_ladders_shared_fx_and_consumer(self):
         import costi_spot, dossier_trade, mercati_spot
         import copy
