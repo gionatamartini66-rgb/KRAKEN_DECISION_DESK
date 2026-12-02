@@ -303,10 +303,10 @@ print(bridge.exclusive_json(folder,name,obj),flush=True)
 
     def test_g2_mutant_origin_bypass_detected_on_temporary_copy(self):
         original=Path(bridge.__file__).read_text()
-        needle="    verify_local_origin(bundle)\n    validate_proposal(proposal, bundle, now=now)"
+        needle="    verify_local_origin(bundle)\n    validate_proposal(proposal, bundle, now=now, economic_evidence=economic_evidence)"
         self.assertIn(needle,original)
         mutant=original.replace(needle,
-                                "    # MUTANT: origin check suppressed\n    validate_proposal(proposal, bundle, now=now)",1)
+                                "    # MUTANT: origin check suppressed\n    validate_proposal(proposal, bundle, now=now, economic_evidence=economic_evidence)",1)
         path=self.home/"mutated_bridge_g2.py"
         path.write_text(mutant)
         spec=importlib.util.spec_from_file_location("mutated_bridge_g2",path)
