@@ -382,7 +382,7 @@ def decision_home():
 
     archive_html=exchange.bridge.approved_html(verified_records=approved) if approved is not None else (
         "<section id='kdd-gpt-patrimonio'><h2>Proposte patrimoniali GPT</h2>"
-        "<p>Archivio non verificabile: STOP.</p></section>")
+        " <p>Archivio GPT temporaneamente non verificabile: STOP. Archivio non verificabile. Nessuna proposta è stata certificata.</p></section>")
     if report is None:
         blocks.append("<p>Proposta GPT: " + esc(proposal_state) +
                       ". <a href='/gpt'>Apri il ponte e l'archivio</a>.</p>")
@@ -937,7 +937,7 @@ def with_controls(page: str, result: str = "") -> str:
         # Never let this optional overlay prevent the intact original home from loading.
         decision_panel = ("<section id='kdd-decisioni' role='status'><h2>Quadro decisionale</h2>"
                           "<p>Riepilogo aggiunto non disponibile. "
-                          "Patrimonio originale, Spot, grafici e aggiornamento restano accessibili. <a href='/gpt'>Archivio GPT</a>.</p></section>")
+                          "Patrimonio originale, Spot, grafici e aggiornamento restano accessibili. Archivio GPT temporaneamente non verificabile: STOP. <a href='/gpt'>Archivio GPT</a>.</p></section>")
     if target not in page:
         # Unexpected legacy markup: do not discard the original HTML/navigation.
         return page.replace("</body>", toolbar + js + decision_panel + "</body>", 1)

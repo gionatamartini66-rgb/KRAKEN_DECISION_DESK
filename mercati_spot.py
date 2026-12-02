@@ -84,6 +84,10 @@ def eur_per_quote(pairs, tickers):
             rates["USDC"] = {"eur": mid, "source": w}
         elif w == "EUR/USDC":
             rates["USDC"] = {"eur": 1.0 / mid, "source": w}
+        elif w == "EURC/EUR":
+            rates["EURC"] = {"eur": mid, "source": w}
+        elif w == "EUR/EURC":
+            rates["EURC"] = {"eur": 1.0 / mid, "source": w}
     return rates
 
 
@@ -254,6 +258,22 @@ def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
         ]
         result[token] = x
     return result, rates
+
+
+
+def review_market_observation(markets, rates, observed_utc, snapshot_utc):
+    """Public mark catalogue from the existing AssetPairs/Ticker acquisition."""
+    rows=[]
+    for token, market in sorted(markets.items()):
+        for opt in market.get("alternative", []):
+            quote=opt["quote"]
+            rows.append({"token":token, "pair":opt["pair"], "pair_key":opt["pair_key"],
+                         "quote":quote, "prezzo_quote":str(opt["prezzo_quote"]),
+                         "eur_per_quote":str(rates[quote]["eur"]),
+                         "conversione_fonte":rates[quote]["source"]})
+    return {"schema":"KDD_MARKET_REVIEW_V1","osservato_utc":observed_utc,
+            "rilevazione_utc":snapshot_utc,"righe":rows,
+            "fx":{k:{"eur":str(v["eur"]),"source":v["source"]} for k,v in rates.items()}}
 
 
 def coverage(pairs, tickers, markets):

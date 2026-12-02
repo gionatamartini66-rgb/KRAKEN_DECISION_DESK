@@ -326,6 +326,27 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
         except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
             continue
     cache={}
+    for card in source.get("schede_v02",[]):
+        sample=card.get("book_usdc_candidato") or {}
+        if sample.get("stato")!="BOOK_PUBBLICO_OSSERVATO":
+            continue
+        try:
+            route=sample["percorso"]
+            keys,legs=route["pair_keys"],route["mercati_sottostanti"]
+            books,times=sample["books_osservati"],sample["orari_book_utc"]
+            if not (len(keys)==len(legs)==len(books)==len(times)):
+                continue
+            if any(catalog.get(k,{}).get("pair")!=leg for k,leg in zip(keys,legs)):
+                continue
+            costi_spot.stima_liquidabilita_usdc(route,books,"0")
+            for key,book,stamp in zip(keys,books,times):
+                observed=dt.datetime.fromisoformat(stamp)
+                snap=dt.datetime.fromisoformat(source["rilevazione_utc"])
+                if (observed>=snap-dt.timedelta(minutes=2)
+                        and dt.timedelta(0)<=desk.NOW()-observed<=dt.timedelta(minutes=5)):
+                    cache.setdefault(key,(book,stamp))
+        except (ValueError,TypeError,KeyError,ArithmeticError):
+            continue
     for _,i,free,route in sorted(candidates,key=lambda r:r[0],reverse=True):
         keys=route["pair_keys"];legs=route["mercati_sottostanti"]
         needed=[k for k in keys if k not in cache]

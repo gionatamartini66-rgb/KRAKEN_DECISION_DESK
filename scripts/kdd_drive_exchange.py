@@ -1106,6 +1106,45 @@ def _first_review_snapshot(horizon,now):
     return chosen[1] if chosen is not None else None
 
 
+
+def _first_economic_observation(horizon, now):
+    """Use existing outbox AND SQLite archives; no new refresh or storage."""
+    from scripts import kdd27_runtime as runtime
+    try:
+        candidates=runtime.review_observations(horizon,now)
+    except (OSError,ValueError,TypeError,KeyError,runtime.sqlite3.Error,runtime.zlib.error) as exc:
+        raise bridge.BridgeError("Archivio osservazioni KDD-27 non verificabile") from exc
+    folder=bridge.private_directory(bridge.OUTBOX)
+    for path in folder.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}\.json",path.name):continue
+        raw=bridge.read_regular(path,expected_parent=folder)
+        bundle=bridge.strict_json(raw)
+        if raw!=bridge.canonical(bundle)+b"\n":
+            raise bridge.BridgeError("Originale fotografia non canonico")
+        pkt=bundle.get("packet")
+        if (bundle.get("schema")!=bridge.SCHEMA_BUNDLE or not isinstance(pkt,dict)
+                or bridge.digest(bundle)!=path.stem or bridge.digest(pkt)!=bundle.get("packet_sha256")):
+            raise bridge.BridgeError("Archivio fotografie non verificabile")
+        composed=bridge.instant(pkt["rilevazione_kdd_utc"])
+        generated=bridge.instant(pkt["generato_utc"])
+        if not composed<=generated<=now:
+            raise bridge.BridgeError("Cronologia archivio fotografie non verificabile")
+        mark=pkt.get("quotazioni_riesame")
+        observed=bridge.instant(mark["osservato_utc"]) if isinstance(mark,dict) and mark.get("osservato_utc") else composed
+        if observed>composed:raise bridge.BridgeError("Ticker archivio futuro")
+        if observed<horizon:continue
+        candidates.append({"observation_id":bundle["packet_sha256"],"family":"OUTBOX",
+                           "sha256":path.stem,"osservato_utc":observed.isoformat(),
+                           "quotazioni":mark})
+    if not candidates:return None
+    earliest=min(bridge.instant(r["osservato_utc"]) for r in candidates)
+    tied=[r for r in candidates if bridge.instant(r["osservato_utc"])==earliest]
+    if len({bridge.digest(r["quotazioni"]) for r in tied})>1:
+        raise bridge.BridgeError("Prima osservazione dopo orizzonte ambigua")
+    return sorted(tied,key=lambda r:(r["family"],r["observation_id"]))[0]
+
+
+
 def review_archived_proposal(version,later_snapshot=None,*,now=None):
     """Reuse exact archived originals and verified author events. No writes/API.
 
@@ -1124,24 +1163,35 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
     if proposal is None:raise bridge.BridgeError("Versione da riesaminare assente")
     moment=bridge.checked_now(now)
     origin=find_origin(proposal)
-    if later_snapshot is None:
-        comp=bridge.prospective_comparison(proposal,origin)
-        if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
-            return dict(comp,versione_sha256=version)
-        horizon=bridge.instant(comp["orizzonte_utc"])
-        later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
-        if later is None:
+    comp=bridge.prospective_comparison(proposal,origin)
+    if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
+        return dict(comp,versione_sha256=version)
+    horizon=bridge.instant(comp["orizzonte_utc"])
+    if later_snapshot is None and comp.get("modello")=="BOOK_USDC":
+        observed=_first_economic_observation(horizon,moment) if moment>=horizon else None
+        if observed is None:
             return {"stato":"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE","versione_sha256":version,
                     "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA",
                     "limite":"Nessuna nuova acquisizione avviata."}
-        bridge.verify_local_origin(later)
-        selection="PRIMA_FOTOGRAFIA_ARCHIVIATA_DOPO_ORIZZONTE"
+        result=bridge.review_economic_observation(proposal,comp,observed["quotazioni"],
+            observed_utc=observed["osservato_utc"],observation_id=observed["observation_id"],now=moment)
+        result["fonte_osservazione"]={"famiglia":observed["family"],"sha256":observed["sha256"]}
+        selection="PRIMA_OSSERVAZIONE_MERCATO_ARCHIVIATA_DOPO_ORIZZONTE"
     else:
-        if proposal["snapshot_id"]==later_snapshot:raise bridge.BridgeError("Riesame richiede fotografia successiva")
-        later=_find_origins({later_snapshot})[later_snapshot]
-        selection="FOTOGRAFIA_ESPLICITA_NON_ENDPOINT_PREDEFINITO"
-    result=bridge.prospective_review(proposal,origin,later,now=moment)
-    later_time=bridge.instant(later["packet"]["rilevazione_kdd_utc"])
+        if later_snapshot is None:
+            later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
+            if later is None:
+                return {"stato":"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE","versione_sha256":version,
+                        "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA",
+                        "limite":"Nessuna nuova acquisizione avviata."}
+            bridge.verify_local_origin(later)
+            selection="PRIMA_FOTOGRAFIA_ARCHIVIATA_DOPO_ORIZZONTE"
+        else:
+            if proposal["snapshot_id"]==later_snapshot:raise bridge.BridgeError("Riesame richiede fotografia successiva")
+            later=_find_origins({later_snapshot})[later_snapshot]
+            selection="FOTOGRAFIA_ESPLICITA_NON_ENDPOINT_PREDEFINITO"
+        result=bridge.prospective_review(proposal,origin,later,now=moment)
+    later_time=bridge.instant(result["osservato_utc"])
     result["selezione_fotografia"]=selection
     if "orizzonte_utc" in result:
         result["ritardo_orizzonte_secondi"]=(later_time-bridge.instant(result["orizzonte_utc"])).total_seconds()
@@ -1174,6 +1224,8 @@ def review_html(version):
     for k in ("orizzonte_utc","osservato_utc","selezione_fotografia","ritardo_orizzonte_secondi",
               "preregistrazione","asset_non_comparabili","motivo"):
         if k in result:parts.append("<p>"+esc(k.replace("_"," "))+": "+esc(result[k])+"</p>")
+    source=result.get("fonte_osservazione")
+    if source:parts.append("<p>Fonte osservazione: "+esc(source["famiglia"])+" · SHA256 "+esc(source["sha256"])+"</p>")
     decision=result.get("decisione_precedente")
     if decision:parts.append("<p>Decisione archiviata: "+esc(decision["stato"])+" · "+esc(decision["utc"])+"</p>")
     for name,row in result.get("scenari",{}).items():

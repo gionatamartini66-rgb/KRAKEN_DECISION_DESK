@@ -1350,6 +1350,9 @@ def refresh(*, prepare_dossier=True):
     cost_errors = []
     fx_books = {}
     fx_names = {'EUR/USD', 'USDC/EUR', 'USDC/USD', 'USD/EUR', 'EUR/USDC', 'USD/USDC'}
+    cash=portfolio.get("liquidita_spot_api") or {}
+    if num((cash.get("EURC") or {}).get("disponibile"))>0:
+        fx_names.update(("EURC/USDC","USDC/EURC"))
     for key, meta in pairs.items():
         w = meta.get('wsname', '')
         if w not in fx_names or meta.get('status') != 'online':
@@ -1394,6 +1397,17 @@ def refresh(*, prepare_dossier=True):
         # Scenari maker SOLO per la coppia col minore costo taker per saldo:
         # evita tabelle di 16 righe e promesse di fill non verificabili.
         card['costi_modalita'] = []
+        # Preserve the same public ladders used for cost estimates; no extra HTTP.
+        if isinstance(route,dict) and route.get("tipo") in ("NATIVA","PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
+            legs=route["mercati_sottostanti"]
+            try:
+                books=[(depth_by_pair if leg in depth_by_pair else fx_books)[leg] for leg in legs]
+                times=[depth_times[leg] for leg in legs]
+                card["book_usdc_candidato"]={"token":card["token"],"percorso":route,
+                    "stato":"BOOK_PUBBLICO_OSSERVATO","books_osservati":books,
+                    "orari_book_utc":times,"osservato_utc":min(times)}
+            except (KeyError,TypeError):
+                card["book_usdc_candidato"]={"token":card["token"],"stato":"BOOK_NON_VERIFICATO"}
         available = card['costi_roundtrip']
         rate_map = {k: v['eur'] for k, v in rates.items()}
         for start_currency in ('EUR', 'USDC'):
@@ -1427,6 +1441,18 @@ def refresh(*, prepare_dossier=True):
                        'reason':type(exc).__name__, 'tokens':[]}
     print('Binance spot pubblico:', binance_ref['status'], '|',
           len(binance_ref.get('tokens',[])), 'token')
+    # Direct cash conversions reuse these exact same observed FX ladders.
+    cash_books=[]
+    for currency in ("EUR","USD","EURC"):
+        matches=[(key,meta["pair"]) for key,meta in verified_catalog.items()
+                 if meta["pair"] in (currency+"/USDC","USDC/"+currency)]
+        if len(matches)!=1:continue
+        key,pair=matches[0]
+        if pair not in fx_books or pair not in depth_times:continue
+        cash_books.append({"token":currency,"percorso":{"tipo":"CAMBIO_NATIVO",
+            "coppia_operativa":currency+"/USDC","mercati_sottostanti":[pair],"pair_keys":[key]},
+            "stato":"BOOK_PUBBLICO_OSSERVATO","books_osservati":[fx_books[pair]],
+            "orari_book_utc":[depth_times[pair]],"osservato_utc":depth_times[pair]})
     # Questi sono orari misurati dal telefono, NON timestamp nativi dell'exchange.
     composed_utc = NOW().isoformat(timespec='seconds')
     data = {'saldo_refresh': saldo_refresh,
@@ -1441,6 +1467,8 @@ def refresh(*, prepare_dossier=True):
             'binance_reference':binance_ref,
             'rilevazione_utc': composed_utc, 'markets': markets,
             'mercati_analisi': {t: markets_multi[t] for t in tokens if t in markets_multi},
+            'quotazioni_riesame': multi.review_market_observation(markets_multi,rates,ticker_received,composed_utc),
+            'book_conversioni_usdc':cash_books,
             'n_coppie_multi': sum(x['n_coppie'] for x in markets_multi.values()),
             'n_token_multi': len(markets_multi), 'fx_rilevati': rates,
             'trends': trends, 'schede_v02': schede, 'ricerca_setup': ricerca,

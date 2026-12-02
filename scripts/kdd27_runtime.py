@@ -64,6 +64,76 @@ def private_root():
     return Path(__file__).resolve().parents[1] / ".kdd27_private"
 
 
+
+def review_observations(horizon, now, *, root=None):
+    """Read the existing SQLite archive, without enrolling jobs or writing.
+    Selection uses the recorded actual ticker clock, not the current wallet.
+    Return only the earliest observation(s), including missing mark coverage.
+    """
+    horizon=instant(horizon);now=instant(now)
+    path=(Path(root) if root is not None else private_root())/"monitor.sqlite3"
+    if not path.exists():return []
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Archivio monitor non verificabile")
+    best_time=None;best=[]
+    def parse(stamp):
+        return instant(dt.datetime.fromisoformat(stamp))
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        sql=("SELECT observation_id, run_id, family, observed_at, received_at, sha256, payload_z "
+             "FROM observations WHERE state='OSSERVATO' AND family IN (?,?,?) "
+             "AND observed_at>=? AND observed_at<? ORDER BY observed_at,observation_id")
+        for uid,run_id,family,observed_at,received_at,digest,compressed in c.execute(
+                sql,(MONITOR_JOB,"DOSSIER_FRESHNESS","market_catalog",
+                     horizon.isoformat(timespec="seconds"),(now+dt.timedelta(seconds=1)).isoformat(timespec="seconds"))):
+            recorded=parse(observed_at)
+            if recorded<horizon or recorded>now:continue
+            raw=zlib.decompress(compressed)
+            expected=(sha(encode(["DOSSIER_FRESHNESS",observed_at,digest])) if family=="DOSSIER_FRESHNESS"
+                      else sha(encode([run_id,family,observed_at,digest])))
+            if sha(raw)!=digest or uid!=expected:
+                raise ValueError("CORRUZIONE_OSSERVAZIONE")
+            obj=json.loads(raw)
+            if family==MONITOR_JOB:
+                if obj.get("schema")!="kdd27_monitor_observation_v001":
+                    raise ValueError("Schema osservazione monitor")
+                snapshot=obj["snapshot"]
+            elif family=="DOSSIER_FRESHNESS":
+                snapshot=obj
+            else:
+                # The independent catalog already archives AssetPairs/Ticker.
+                # New observations carry the producer's actual completion time.
+                snapshot=obj
+            if family=="market_catalog":
+                mark=snapshot.get("quotazioni_riesame")
+                clock=snapshot.get("ticker_osservato_utc")
+                # An old family observation without actual ticker time is a
+                # documented lacuna, not a fresh mark derived with a new clock.
+            else:
+                if parse(snapshot["rilevazione_utc"])!=recorded:
+                    raise ValueError("Orario snapshot SQLite discordante")
+                mark=snapshot.get("quotazioni_riesame")
+                clock=(snapshot.get("orari_fonti") or {}).get("kraken_ticker_risposta_utc")
+            if isinstance(mark,dict) and mark.get("osservato_utc"):
+                actual=parse(mark["osservato_utc"])
+                if clock and actual!=parse(clock):
+                    raise ValueError("Orologio ticker SQLite discordante")
+                if parse(mark["rilevazione_utc"])!=recorded:
+                    raise ValueError("Fotografia ticker SQLite discordante")
+            else:
+                actual=parse(clock) if clock else recorded
+                mark=None
+            if actual>recorded or actual>now:
+                raise ValueError("Ticker SQLite futuro")
+            if actual<horizon:continue
+            row={"observation_id":uid,"sha256":digest,"family":family,
+                 "osservato_utc":actual.isoformat(),"quotazioni":mark}
+            if best_time is None or actual<best_time:
+                best_time=actual;best=[row]
+            elif actual==best_time:best.append(row)
+    return best
+
+
+
 class Store:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else private_root()

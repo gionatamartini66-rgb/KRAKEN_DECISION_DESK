@@ -137,7 +137,13 @@ def collect(store, family, now=None, *, overrides=None):
         tickers=count("Ticker")
         if not isinstance(pairs,dict) or not isinstance(tickers,dict):
             raise ValueError("Invalid Kraken catalog/ticker")
-        result={"pairs":pairs,"tickers":tickers}
+        ticker_clock=desk.NOW() if "kraken" not in overrides else now
+        markets,rates=multi.assemble(pairs,tickers)
+        result={"pairs":pairs,"tickers":tickers,
+                "ticker_osservato_utc":ticker_clock.isoformat(),
+                "quotazioni_riesame":multi.review_market_observation(markets,rates,
+                     ticker_clock.isoformat(),ticker_clock.isoformat())}
+        now=ticker_clock
     elif family=="scanner":
         import ricerca_setup
         catalog=deps["market_catalog"]

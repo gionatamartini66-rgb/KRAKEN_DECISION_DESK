@@ -89,6 +89,42 @@ class FundingBookTests(unittest.TestCase):
         self.assertEqual(costi_spot.stima_liquidabilita_usdc(reverse,[book,inverse],"10"),
                          raw["righe"][0]["stima"])
 
+
+    def test_kdd91_native_fx_and_shared_ladder_not_double_counted(self):
+        import costi_spot
+        from fractions import Fraction
+        route={"tipo":"NATIVA","coppia_operativa":"AAA/USDC",
+               "mercati_sottostanti":["AAA/USDC"],"pair_keys":["AAAUSDC"]}
+        original=[{"bids":[["4","25"]],"asks":[["4","25"]]}]
+        first=costi_spot.simulate_usdc_amount(route,original,side="buy",input_amount="100",
+                                            fee_rates=["0.01"],consume=True)
+        self.assertEqual(first["output_esatto"],Fraction(99,4))
+        self.assertEqual(first["books_residui"][0]["asks"],[])
+        second=costi_spot.simulate_usdc_amount(route,first["books_residui"],side="buy",
+                                             input_amount="100",fee_rates=["0.01"],consume=True)
+        self.assertEqual(second["stato"],"SIMULAZIONE_PARZIALE_NON_APPROVATA")
+        self.assertEqual(second["output_esatto"],0)
+        self.assertEqual(second["residui"]["USDC"],"100")
+        self.assertEqual(original[0]["asks"],[["4","25"]])
+        # Opposite side remains available; empty ask is not a new order book.
+        reverse=costi_spot.simulate_usdc_amount(route,first["books_residui"],side="sell",
+                                             input_amount="10",fee_rates=["0.01"],consume=True)
+        self.assertEqual(reverse["output_esatto"],Fraction(198,5))
+        fx={"tipo":"CAMBIO_NATIVO","coppia_operativa":"EUR/USDC",
+            "mercati_sottostanti":["USDC/EUR"],"pair_keys":["USDCZEUR"]}
+        book=[{"bids":[["0.9","100"]],"asks":[["0.9","100"]]}]
+        converted=costi_spot.simulate_usdc_amount(fx,book,side="sell",input_amount="90",
+                                             fee_rates=["0"],consume=True)
+        self.assertEqual(converted["output_esatto"],100)
+        self.assertEqual(converted["books_residui"][0]["asks"],[])
+        cross={"tipo":"PERCORSO_INCROCIATO_NON_ATTESTATO_PRO","coppia_operativa":"BBB/USDC",
+               "mercati_sottostanti":["BBB/EUR","USDC/EUR"],"pair_keys":["BBBEUR","USDCZEUR"]}
+        failed=costi_spot.simulate_usdc_amount(cross,[{"bids":[["9","100"]],"asks":[["9","100"]]},
+                   converted["books_residui"][0]],side="sell",input_amount="10",fee_rates=["0","0"],consume=True)
+        self.assertEqual(failed["stato"],"SIMULAZIONE_PARZIALE_NON_APPROVATA")
+        self.assertEqual(failed["residui"]["EUR"],"90")
+        self.assertEqual(failed["output_esatto"],0)
+
     def test_recent_book_does_not_override_stale_market_or_balance(self):
         from scripts import kdd_bridge_g2 as bridge
         packet = {"patrimonio": {"book_pubblico_150": {
