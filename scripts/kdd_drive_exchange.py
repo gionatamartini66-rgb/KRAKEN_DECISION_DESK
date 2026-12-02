@@ -372,6 +372,43 @@ def _publish_export_file(root, name, raw, *, before_commit=None):
             stage.unlink(missing_ok=True)
 
 
+def export_economic_evidence(evidence, *, clock=None):
+    """Same private FolderSync destination and immutable atomic publisher."""
+    clock=clock or (lambda:bridge.checked_now(None))
+    root=EXCHANGE_ROOT
+    if root.is_symlink() or not root.is_dir():
+        raise bridge.BridgeError("Cartella Kraken condivisa non disponibile")
+    raw=bridge.canonical(evidence)+b"\n"
+    if len(raw)>bridge.MAX_BYTES:
+        raise bridge.BridgeError("Evidenza fuori misura")
+    def gate():
+        view=bridge.wallet.economic_evidence_at_read(evidence,clock(),
+                    origin_snapshot_id=evidence["snapshot_origine"])
+        if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE") or any(
+                row["stato"]=="BOOK_PUBBLICO_OSSERVATO" and
+                row["token"] not in view["books"] for row in evidence["pubblico"]["righe"]):
+            raise bridge.BridgeError("Evidenze scadute prima della pubblicazione")
+    name=index.economic_name(evidence["request_id"],bridge.digest(evidence))
+    _publish_export_file(root,name,raw,before_commit=gate)
+    fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+    return name
+
+
+def proposal_evidence(proposal):
+    if proposal.get("schema")!=bridge.SCHEMA_ECONOMIC:
+        return None
+    from scripts import kdd27_runtime as runtime
+    try:
+        stored=runtime.read_economic_evidence(digest=proposal["evidenze_sha256"])
+        if stored is None:
+            raise ValueError("Evidenza assente")
+        return stored["payload"]
+    except (ValueError,OSError,KeyError,TypeError,runtime.sqlite3.Error,runtime.zlib.error) as exc:
+        raise bridge.BridgeError("Evidenza economica originale non verificabile") from exc
+
+
 def _export_bundle(bundle, *, precommit=None):
     root = EXCHANGE_ROOT
     if root.is_symlink() or not root.is_dir():
@@ -594,14 +631,17 @@ def find_origin(proposal):
     return _find_origins({snapshot})[snapshot]
 
 
-def validate_raw(raw):
+def validate_raw(raw, *, require_current=False):
     try:
         proposal = bridge.strict_json(raw)
     except bridge.BridgeError as exc:
         raise ProposalValidationError("STOP VALIDAZIONE: documento non valido") from exc
     bundle = find_origin(proposal)
     try:
-        bridge.validate_proposal(proposal, bundle)
+        evidence=proposal_evidence(proposal)
+        bridge.validate_proposal(proposal,bundle,economic_evidence=evidence)
+        if require_current:
+            bridge.require_current_evidence(proposal,bundle,evidence)
     except bridge.BridgeError as exc:
         raise ProposalValidationError("STOP VALIDAZIONE: proposta incompatibile") from exc
     return proposal, bundle
@@ -758,8 +798,9 @@ def _read_proposal_history(folder, current, current_raw=None, current_bundle=Non
                 or bridge.instant(proposal["creato_utc"])
                 < bridge.instant(proposal["snapshot_utc"])):
             raise bridge.BridgeError("Fotografia storica incoerente")
-        if proposal["schema"]==bridge.SCHEMA_PROSPECTIVE:
-            bridge.validate_proposal(proposal,origins[proposal["snapshot_id"]],now=bridge.instant(proposal["creato_utc"]))
+        if proposal["schema"] in bridge.PROSPECTIVE_SCHEMAS:
+            bridge.validate_proposal(proposal,origins[proposal["snapshot_id"]],
+                now=bridge.instant(proposal["creato_utc"]),economic_evidence=proposal_evidence(proposal))
     if bridge._check_dir(folder) != parent_identity:
         raise bridge.BridgeError("Inbox proposte sostituita")
     expected = set(indexed)
@@ -900,7 +941,7 @@ def _receive_locked(raw, *, synced=False):
                 "PUBBLICAZIONE_INCERTA: inbox da riconciliare") from exc
         return sha
 
-    proposal, _ = validate_raw(raw)
+    proposal, candidate_bundle = validate_raw(raw,require_current=True)
     # Only approvals can be named as an approved predecessor.
     if proposal["sostituisce_sha256"] != _approved_head(approved):
         raise bridge.BridgeError("Revisione non collegata all'ultima versione approvata")
@@ -934,6 +975,10 @@ def _receive_locked(raw, *, synced=False):
         os.chmod(stage, 0o600)
         if _private_file_identity(final) != before:
             raise bridge.BridgeError("Inbox privata mutata durante ricezione: STOP")
+        try:
+            bridge.require_current_evidence(proposal,candidate_bundle,proposal_evidence(proposal))
+        except bridge.BridgeError as exc:
+            raise ProposalValidationError("Evidenze scadute prima della ricezione: nuova quantificazione") from exc
         try:
             os.replace(stage, final)
         except OSError as exc:
@@ -1107,11 +1152,12 @@ def _first_review_snapshot(horizon,now):
 
 
 
-def _first_economic_observation(horizon, now):
+def _first_economic_observation(horizon, now, *, required_tokens=None):
     """Use existing outbox AND SQLite archives; no new refresh or storage."""
     from scripts import kdd27_runtime as runtime
     try:
-        candidates=runtime.review_observations(horizon,now)
+        candidates=(runtime.review_observations(horizon,now) if required_tokens is None else
+                    runtime.review_observations(horizon,now,required_tokens=required_tokens))
     except (OSError,ValueError,TypeError,KeyError,runtime.sqlite3.Error,runtime.zlib.error) as exc:
         raise bridge.BridgeError("Archivio osservazioni KDD-27 non verificabile") from exc
     folder=bridge.private_directory(bridge.OUTBOX)
@@ -1163,12 +1209,15 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
     if proposal is None:raise bridge.BridgeError("Versione da riesaminare assente")
     moment=bridge.checked_now(now)
     origin=find_origin(proposal)
-    comp=bridge.prospective_comparison(proposal,origin)
+    evidence=proposal_evidence(proposal)
+    comp=bridge.prospective_comparison(proposal,origin,economic_evidence=evidence)
     if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
         return dict(comp,versione_sha256=version)
     horizon=bridge.instant(comp["orizzonte_utc"])
     if later_snapshot is None and comp.get("modello")=="BOOK_USDC":
-        observed=_first_economic_observation(horizon,moment) if moment>=horizon else None
+        required=set(comp["riferimenti_mercato"]) if proposal["schema"]==bridge.SCHEMA_ECONOMIC else None
+        observed=(_first_economic_observation(horizon,moment,required_tokens=required)
+                  if moment>=horizon else None)
         if observed is None:
             return {"stato":"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE","versione_sha256":version,
                     "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA",
@@ -1190,7 +1239,7 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
             if proposal["snapshot_id"]==later_snapshot:raise bridge.BridgeError("Riesame richiede fotografia successiva")
             later=_find_origins({later_snapshot})[later_snapshot]
             selection="FOTOGRAFIA_ESPLICITA_NON_ENDPOINT_PREDEFINITO"
-        result=bridge.prospective_review(proposal,origin,later,now=moment)
+        result=bridge.prospective_review(proposal,origin,later,now=moment,economic_evidence=evidence)
     later_time=bridge.instant(result["osservato_utc"])
     result["selezione_fotografia"]=selection
     if "orizzonte_utc" in result:
@@ -1258,6 +1307,7 @@ def confirm(sha):
         record = bridge.make_approval_record(proposal)
         result = bridge.approved_import(
             proposal, bundle, sha, "APPROVO_VERSIONE", prepared_record=record,
+            economic_evidence=proposal_evidence(proposal),
             before_commit=lambda exact: _write_witness("a", sha, exact))
         # No publication is declared successful without verifying the exact
         # durable record against BOTH enrollment and independent witness.
@@ -1495,8 +1545,13 @@ def render_page(token):
             preview = "<p>Nessuna proposta ricevuta dalla chat o da Drive.</p>"
     else:
         proposal, bundle = item
-        state = bridge.read_context(bundle)
+        evidence=proposal_evidence(proposal)
+        state = bridge.read_context(bundle,economic_evidence=evidence)
         sha = bridge.digest(proposal)
+        economic_current=True
+        if evidence is not None:
+            try:bridge.require_current_evidence(proposal,bundle,evidence)
+            except bridge.BridgeError:economic_current=False
         already_approved = sha in approvals
         decisions = [x for x in events if x["versione_sha256"] == sha]
         declined = any(x["stato"] in ("RIFIUTATA", "RINVIATA") for x in decisions)
@@ -1510,16 +1565,22 @@ def render_page(token):
             "</details></article>" for r in proposal["posizioni"])
         review_link=("<p><a href='/gpt/riesame?versione="+sha+
                      "'>Riesame prospettico su fotografia archiviata</a></p>"
-                     if proposal["schema"]==bridge.SCHEMA_PROSPECTIVE else "")
+                     if proposal["schema"] in bridge.PROSPECTIVE_SCHEMAS else "")
+        economic_notice=""
+        if evidence is not None:
+            v=state["evidenze_mirate_alla_lettura"]
+            economic_notice=("<p>Evidenze economiche · saldo "+esc(v["saldo_utc"])+" · ticker "+
+                             esc(v["ticker_utc"])+" · "+esc("ATTUALI" if economic_current else "DA AGGIORNARE")+
+                             ". Dossier conoscitivo conservato con data propria.</p>")
         preview = ("<p>SOLO PROVA DI FUNZIONALITÀ · nessun GO finanziario.</p><p><b>" + ("VERSIONE APPROVATA · STORICO" if already_approved else ("RIFIUTATA / RINVIATA" if declined else "NON APPROVATA")) + "</b> · SHA256 " + esc(sha) +
                    "</p><p>Fotografia " + esc(proposal["snapshot_utc"]) +
                    " · mercato " + esc(state["mercato"]["stato"]) +
-                   " · saldo " + esc(state["saldo"]["stato"]) + "</p>" +
+                   " · saldo " + esc(state["saldo"]["stato"]) + "</p>" + economic_notice +
                    "<p>Scenario: " + esc(proposal["scenario"]) +
                    "</p><p>Alternativa: " + esc(proposal["scenario_alternativo"]) +
                    "</p><p>Rischi comuni: " + esc(proposal["rischi_comuni"]) +
                    "</p><p>Liquidità: " + esc(proposal["liquidita"]) +
-                   "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + bridge.prospective_html(proposal,bundle) + review_link + rows +
+                   "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + bridge.prospective_html(proposal,bundle,economic_evidence=evidence) + review_link + rows +
                    "<p>La conferma archivia una proposta, NON esegue operazioni finanziarie.</p>" +
                    "<button onclick='kddSend(\"/gpt/conferma\",JSON.stringify({sha256:" +
                    json.dumps(sha) +
@@ -1536,7 +1597,7 @@ def render_page(token):
     if deliberation_error:
         preview = "<p class='warn'>" + esc(deliberation_error) + "</p>" + preview
     if item is not None and not error and (already_approved or declined
-                                           or deliberation_error or private_sync_error):
+                                           or deliberation_error or private_sync_error or not economic_current):
         preview = preview.split("<button onclick=", 1)[0]
     try:
         events = decision_history()
@@ -1572,7 +1633,7 @@ def render_page(token):
                 + " · fotografia " + esc(original["snapshot_utc"])
                 + " · creata " + esc(original["creato_utc"])
                 + "</p>" + ("<p><a href='/gpt/riesame?versione="+version+"'>Riesame prospettico</a></p>"
-                            if original["schema"]==bridge.SCHEMA_PROSPECTIVE else "")
+                            if original["schema"] in bridge.PROSPECTIVE_SCHEMAS else "")
                 + "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"
                 + esc(json.dumps(original, ensure_ascii=False, indent=2))
                 + "</pre></details>")
@@ -1593,8 +1654,14 @@ async function kddSend(path,body,kind){
   const r=await fetch(path,{method:'POST',headers:{'X-KDD-Token':KDD_TOKEN,
    'Content-Type':kind},body:body});
   status.textContent=await r.text();
-  if(r.ok && path!=="/gpt/prepara-chat") setTimeout(()=>location.reload(),1200);
+  if(r.ok && path!=="/gpt/prepara-chat" && path!=="/gpt/evidenze") setTimeout(()=>location.reload(),1200);
  } catch(e) { status.textContent='KDD locale non raggiungibile.'; }
+}
+function kddEvidence(){
+ const origin=document.getElementById("kdd-evidence-origin").value.trim();
+ const tokens=document.getElementById("kdd-evidence-tokens").value.trim().toUpperCase().split(/[ ,]+/).filter(Boolean);
+ if(!origin||!tokens.length)return;
+ kddSend("/gpt/evidenze",JSON.stringify({snapshot_origine:origin,tokens:tokens}),"application/json");
 }
 function kddDecision(sha){
  const stato=document.getElementById("kdd-decision-state").value;
@@ -1645,6 +1712,14 @@ La preparazione privata senza Drive è destinata a sviluppo e controprove.
 Desktop Commander non è un requisito di esercizio del KDD.</p>
 <button onclick='kddSend("/gpt/prepara-chat","","text/plain")'>
 Prepara fotografia privata di prova</button></details></section>
+<section><h2>Evidenze economiche per una discussione in corso</h2>
+<p>Usa l'identità della fotografia discussa in chat e indica gli asset da confrontare,
+inclusi quelli da usare per finanziamento. Il saldo e le quotazioni del patrimonio
+sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier.</p>
+<input id="kdd-evidence-origin" maxlength="64" placeholder="Snapshot ID dalla chat">
+<input id="kdd-evidence-tokens" maxlength="840" placeholder="Asset, separati da spazi">
+<button onclick="kddEvidence()">Acquisisci evidenze mirate</button>
+<p><a href="/dossier/stato">Stato richieste</a></p></section>
 <section><h2>2 · Ricezione della proposta da Drive</h2><p>FolderSync
 deposita proposta_portafoglio.json nella cartella KDD_TEST_SAMSUNG;
 il KDD controlla origine, integrità e versione prima di presentarla.
@@ -1673,6 +1748,18 @@ def handle(action, raw):
         return ("Fotografia KDD privata per chat; nessun invio automatico. "
                 "Percorso: " + str(path) + " | origine: " + origin_sha
                 + " | snapshot: " + snapshot_sha)
+    if action == "evidenze":
+        from scripts import kdd27_runtime as runtime
+        if len(raw)>4096:raise bridge.BridgeError("Richiesta troppo lunga")
+        obj=bridge.strict_json(raw)
+        if not isinstance(obj,dict) or set(obj)!={"snapshot_origine","tokens"}:
+            raise bridge.BridgeError("Richiesta economica non valida")
+        origin=obj["snapshot_origine"]
+        if not isinstance(origin,str) or not bridge.HEX.fullmatch(origin):
+            raise bridge.BridgeError("Identità origine non valida")
+        _find_origins({origin})
+        req=runtime.Store().enqueue_economic(origin,obj["tokens"])
+        return "Richiesta economica accodata: "+req["request_id"]
     if action == "ricevi":
         return "Ricezione NON approvata; versione ricevuta o già nota: " + receive(raw)
     if action == "decisione":

@@ -203,10 +203,25 @@ class ConnectorCaptureReader:
         return resolved, evidence
 
 
-def plan_downloads(reader: ConnectorCaptureReader, *, needs_evidence: bool = False) -> dict:
+def plan_downloads(reader: ConnectorCaptureReader, *, needs_evidence: bool = False,
+                   economic_request_id=None) -> dict:
     deadline = time.monotonic() + retriever.MAX_SECONDS
     inventory, _ = retriever._inventory(
-        reader, reader.folder_id, deadline, attest_current=True)
+        reader, reader.folder_id, deadline, attest_current=True,
+        economic_request_id=economic_request_id)
+    if economic_request_id is not None:
+        files=retriever.economic_candidates(inventory)
+        if needs_evidence:
+            return {"stato":"PIANO_PROVE","file":[
+                {"id":f["id"],"nome":f["name"],"fields":POINT_FIELDS,
+                 "query":_candidate_query(reader.folder_id,f["name"])} for f in files]}
+        files=[reader.attest_candidate(f,timeout=retriever._remaining(deadline))[0] for f in files]
+        sizes=[retriever._candidate_size(f,retriever.MAX_BYTES) for f in files]
+        if sum(sizes)>retriever.MAX_TOTAL_BYTES:raise retriever.EvidenceFailure("LIMITE_BYTE_RECUPERO")
+        return {"stato":"PIANO_DOWNLOAD","file":[
+            {"id":f["id"],"nome":f["name"],"dimensione_byte":size,
+             "controllo_versione":f["version"] is not None or f["headRevisionId"] is not None}
+            for f,size in zip(files,sizes)]}
     selected = retriever._select_candidates(inventory)
     if needs_evidence:
         return {"stato": "PIANO_PROVE", "file": [
@@ -229,17 +244,29 @@ def main() -> int:
     parser.add_argument("action", choices=("select", "plan", "validate"))
     parser.add_argument("folder_id")
     parser.add_argument("capture", type=Path)
+    parser.add_argument("--economic-request")
+    parser.add_argument("--origin",type=Path)
+    parser.add_argument("--origin-sha256")
     args = parser.parse_args()
     try:
         reader = ConnectorCaptureReader(args.folder_id, args.capture)
-        result = (plan_downloads(reader, needs_evidence=args.action == "select") if args.action != "validate" else
-                  retriever.kdd_get_latest_verified_dossier(reader, reader.folder_id))
+        if args.action!="validate":
+            result=plan_downloads(reader,needs_evidence=args.action=="select",
+                                  economic_request_id=args.economic_request)
+        elif args.economic_request:
+            if args.origin is None or not args.origin_sha256:
+                raise retriever.EvidenceFailure("ORIGINE_CONOSCITIVA_ASSENTE")
+            origin=retriever._canonical_object(_read_local(args.origin,retriever.MAX_BYTES,"ORIGINE_ASSENTE"))
+            result=retriever.kdd_get_economic_evidence(reader,reader.folder_id,origin,args.economic_request,
+                                                       expected_origin_sha=args.origin_sha256)
+        else:
+            result=retriever.kdd_get_latest_verified_dossier(reader,reader.folder_id)
     except retriever.EvidenceFailure as exc:
         result = retriever._presentation(retriever.UNVERIFIABLE, str(exc))
     except (OSError, ValueError, RecursionError):
         result = retriever._presentation(retriever.ACCESS, "CATTURA_CONNETTORE_NON_LEGGIBILE")
     print(retriever.canonical(result).decode("utf-8"))
-    return 0 if result["stato"] in ("PIANO_PROVE", "PIANO_DOWNLOAD", retriever.RECOVERED, retriever.STALE) else 2
+    return 0 if result["stato"] in ("PIANO_PROVE", "PIANO_DOWNLOAD", retriever.RECOVERED, retriever.STALE, "EVIDENZA_RECUPERATA","EVIDENZA_DA_AGGIORNARE","EVIDENZA_PARZIALE") else 2
 
 
 if __name__ == "__main__":

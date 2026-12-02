@@ -130,7 +130,7 @@ def _remaining(deadline: float) -> float:
 
 
 def _inventory(reader: DriveReader, folder_id: str, deadline: float, *,
-               attest_current: bool = False) -> tuple[list[dict], dict]:
+               attest_current: bool = False, economic_request_id=None) -> tuple[list[dict], dict]:
     cursor: str | None = None
     used_tokens: set[str] = set()
     seen_ids: set[str] = set()
@@ -155,6 +155,14 @@ def _inventory(reader: DriveReader, folder_id: str, deadline: float, *,
             name = file.get("name")
             if not isinstance(name, str) or not name:
                 raise EvidenceFailure("NOME_FILE_MANCANTE")
+            if economic_request_id is not None:
+                match=index.ECONOMIC.fullmatch(name)
+                if match is None or match[1]!=economic_request_id:
+                    continue
+                if not attest_current and (file.get("trashed") is not False or file.get("parents") != [folder_id]):
+                    raise EvidenceFailure("PROVENIENZA_EVIDENZA_NON_ATTESTATA")
+                items.append(_file_metadata(file))
+                continue
             if index.LEGACY.fullmatch(name) is not None:
                 audit["dossier_storici_senza_indice"] += 1
                 audit["numero_dossier"] += 1
@@ -639,6 +647,84 @@ def kdd_get_latest_verified_dossier(reader: DriveReader, folder_id: str, *,
         return _presentation(ACCESS, "ACCESSO_FONTE_NON_DISPONIBILE", **audit)
     except Exception:
         return _presentation(UNVERIFIABLE, "ERRORE_NON_CLASSIFICATO", **audit)
+
+
+def economic_candidates(files):
+    if not files:
+        raise EvidenceFailure("EVIDENZA_NON_ANCORA_RICEVUTA")
+    if len(files)>MAX_DOWNLOADS or len({f["name"] for f in files})!=1:
+        raise EvidenceFailure("RICHIESTA_ECONOMICA_AMBIGUA")
+    return sorted(files,key=lambda f:f["id"])
+
+
+def kdd_get_economic_evidence(reader, folder_id, origin, request_id, *,
+                              expected_origin_sha=None, now=None, clock=None):
+    """Same Drive reader, exact request, no new dossier retrieval or refresh."""
+    started=time.monotonic()
+    try:
+        deadline=started+MAX_SECONDS
+        if now is not None and clock is not None:
+            raise EvidenceFailure("OROLOGIO_LETTURA_AMBIGUO")
+        if (not isinstance(folder_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,128}",folder_id)
+                or not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",request_id)):
+            raise EvidenceFailure("RICHIESTA_NON_VALIDA")
+        from scripts import kdd_bridge_g2 as bridge
+        attest=getattr(reader,"attest_candidate",None)
+        first,_=_inventory(reader,folder_id,deadline,attest_current=attest is not None,
+                           economic_request_id=request_id)
+        files=economic_candidates(first)
+        initial=files
+        if attest is not None:
+            files=[attest(f,timeout=_remaining(deadline))[0] for f in files]
+        sizes=[_candidate_size(f,MAX_BYTES) for f in files]
+        if sum(sizes)>MAX_TOTAL_BYTES:
+            raise EvidenceFailure("LIMITE_BYTE_RECUPERO")
+        raw,raw_sha=_read_identical(reader,files,sizes,deadline)
+        evidence=_canonical_object(raw)
+        digest=hashlib.sha256(raw[:-1]).hexdigest()
+        if (files[0]["name"]!=index.economic_name(request_id,digest)
+                or evidence.get("request_id")!=request_id):
+            raise EvidenceFailure("IDENTITA_EVIDENZA_DISCORDE")
+        second,_=_inventory(reader,folder_id,deadline,attest_current=attest is not None,
+                            economic_request_id=request_id)
+        observed=economic_candidates(second)
+        if observed!=initial:
+            raise EvidenceFailure("INVENTARIO_EVIDENZA_CAMBIATO")
+        if attest is not None:
+            if [attest(f,timeout=_remaining(deadline))[0] for f in observed]!=files:
+                raise EvidenceFailure("METADATI_EVIDENZA_CAMBIATI")
+        else:
+            _check_current_versions(reader,files,deadline)
+        read_clock=clock or (lambda:now)
+        # Re-evaluate at actual consumption, not the producer or request clock.
+        for _ in range(2):
+            moment=_now(read_clock())
+            context=bridge.read_context(origin,now=moment,expected_sha256=expected_origin_sha,
+                                        economic_evidence=evidence)
+            view=context["evidenze_mirate_alla_lettura"]
+            finished=_now(read_clock())
+            _remaining(deadline)
+            if finished<moment:raise EvidenceFailure("OROLOGIO_LETTURA_ARRETRATO")
+            probe=bridge._economic_view(origin,evidence,finished)
+            if (view["stato"]==probe["stato"] and view["stati_book"]==probe["stati_book"]):
+                states=view["stati_book"].values()
+                status=("EVIDENZA_DA_AGGIORNARE" if view["stato"]=="DA_AGGIORNARE" or "SCADUTO" in states
+                        else "EVIDENZA_RECUPERATA" if view["stato"]=="RECENTE" and
+                            all(x in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK") for x in states)
+                        else "EVIDENZA_PARZIALE")
+                return {"stato":status,
+                        "request_id":request_id,"evidenze_sha256":digest,"sha256_byte":raw_sha,
+                        "snapshot_origine":origin["packet_sha256"],"evidenza":evidence,
+                        "contesto_kdd":context,"validita_controllata_utc":finished.isoformat(),
+                        "latenza_saldo_consumo_s":(finished-index.utc(view["saldo_utc"])).total_seconds(),
+                        "latenza_lettura_s":time.monotonic()-started,"nessun_ordine":True}
+        raise EvidenceFailure("FRESCHEZZA_FINALE_NON_GARANTITA")
+    except (AccessUnavailable,PermissionError,OSError):
+        return {"stato":ACCESS,"nessun_ordine":True}
+    except EvidenceFailure as exc:
+        return {"stato":"EVIDENZA_NON_VERIFICABILE","codice":str(exc),"nessun_ordine":True}
+    except Exception:
+        return {"stato":"EVIDENZA_NON_VERIFICABILE","codice":"VALIDATORE_KDD_NON_SUPERATO","nessun_ordine":True}
 
 
 class DriveV3ReadOnlyAdapter:

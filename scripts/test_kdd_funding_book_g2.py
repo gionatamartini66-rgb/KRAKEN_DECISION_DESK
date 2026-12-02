@@ -11,6 +11,143 @@ T = dt.datetime(2026, 10, 25, 18, 0, tzinfo=UTC)
 
 
 class FundingBookTests(unittest.TestCase):
+    def test_kdd92_requested_books_public_producer_and_freshness(self):
+        import dossier_trade
+        pairs = {key: {"wsname": name, "altname": key, "status": "online"}
+                 for key, name in {"AAAUSD":"AAA/USD", "BBBUSD":"BBB/USD",
+                                   "USDCUSD":"USDC/USD", "USDEUR":"USD/EUR",
+                                   "ZZZEUR":"ZZZ/EUR", "USDCEUR":"USDC/EUR"}.items()}
+        calls = []
+        now = [T]
+        prices = {"AAAUSD":"10", "BBBUSD":"20", "USDCUSD":"1", "USDEUR":"0.9",
+                  "ZZZEUR":"5", "USDCEUR":"0.9"}
+
+        def fetch(ep, **kw):
+            calls.append((ep, kw.get("pair")))
+            now[0] += dt.timedelta(seconds=1)
+            if ep == "AssetPairs":
+                return pairs
+            if ep == "Ticker":
+                return {k: {"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]}
+                        for k,v in prices.items()}
+            key = kw["pair"]
+            if key == "BBBUSD" and prices["BBBUSD"] == "21":
+                return {"AAAUSD":{"bids":[["10","100"]],"asks":[["10","100"]]}}
+            return {key: {"bids":[[prices[key],"100"]],"asks":[[prices[key],"100"]]}}
+
+        def acquire():
+            return dossier_trade.acquire_requested_usdc_books(
+                ["AAA","BBB","AAA","EUR","USDC","UNKNOWN"], valuation_tokens=["ZZZ"],
+                kraken_client=fetch, clock=lambda:now[0], pause=lambda _:None)
+
+        first = acquire()
+        rows = {r["token"]:r for r in first["righe"]}
+        self.assertEqual(first["richieste_depth"],4)
+        self.assertEqual(calls.count(("Depth","USDCUSD")),1)
+        self.assertNotIn(("Depth","ZZZEUR"),calls)
+        self.assertEqual(rows["AAA"]["stato"],"BOOK_PUBBLICO_OSSERVATO")
+        self.assertEqual(rows["BBB"]["stato"],"BOOK_PUBBLICO_OSSERVATO")
+        self.assertEqual(rows["EUR"]["percorso"]["tipo"],"CAMBIO_NATIVO")
+        self.assertEqual(rows["USDC"]["stato"],"VALUTA_OPERATIVA_NESSUN_BOOK")
+        self.assertNotEqual(rows["UNKNOWN"]["stato"],"BOOK_PUBBLICO_OSSERVATO")
+        self.assertEqual(rows["AAA"]["orari_book_utc"][1],rows["BBB"]["orari_book_utc"][1])
+        self.assertIn("ZZZ",[r["token"] for r in first["marks"]["righe"]])
+        old = json.dumps(first,sort_keys=True)
+        now[0] += dt.timedelta(hours=2)
+        prices["BBBUSD"] = "21"
+        second = acquire()
+        self.assertEqual(json.dumps(first,sort_keys=True),old)
+        self.assertEqual(second["righe"][1]["stato"],"BOOK_NON_VERIFICATO")
+        self.assertGreater(second["righe"][0]["osservato_utc"],rows["AAA"]["osservato_utc"])
+        self.assertEqual(calls.count(("Depth","USDCUSD")),2)
+
+    def test_kdd92_independent_evidence_and_current_capital(self):
+        import dossier_trade
+        from fractions import Fraction
+        now = [T]
+        prices = {"ADAUSDC":"10", "ETHUSD":"20", "SOLUSDC":"4",
+                  "USDCUSD":"1", "USDEUR":"0.9", "USDCEUR":"0.9"}
+        pairs = {k: {"wsname":v,"altname":k,"status":"online"} for k,v in
+                 {"ADAUSDC":"ADA/USDC","ETHUSD":"ETH/USD","SOLUSDC":"SOL/USDC",
+                  "USDCUSD":"USDC/USD","USDEUR":"USD/EUR","USDCEUR":"USDC/EUR"}.items()}
+        balances = {"ADA":{"balance":"100","hold_trade":"5"},
+                    "XETH":{"balance":"50"}, "USDC":{"balance":"200"},
+                    "SOL.S":{"balance":"5"}, "ZEUR":{"balance":"0"}}
+        calls=[]
+        def fetch(ep, **kw):
+            calls.append(ep)
+            now[0] += dt.timedelta(seconds=1)
+            if ep=="AssetPairs": return pairs
+            if ep=="Ticker":
+                return {k:{"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]}
+                        for k,v in prices.items()}
+            k=kw["pair"]
+            return {k:{"bids":[[prices[k],"10000"]],"asks":[[prices[k],"10000"]]}}
+        def balance(ep):
+            self.assertEqual(ep,"BalanceEx")
+            now[0] += dt.timedelta(seconds=1)
+            return balances
+        def acquire(request_id,tokens):
+            return dossier_trade.acquire_economic_evidence(
+                "a"*64,request_id,tokens,balance_fetch=balance,kraken_client=fetch,
+                clock=lambda:now[0],pause=lambda _:None)
+        first=acquire("one",["ADA","ETH","SOL"])
+        view=p.economic_evidence_at_read(first,now[0],origin_snapshot_id="a"*64)
+        self.assertEqual(view["base"]["ADA"]["free"],95)
+        self.assertEqual(view["base"]["ETH"]["p"],18)
+        self.assertEqual(set(view["base"]),{"ADA","ETH"})
+        self.assertEqual(view["cash"]["USDC"]["disponibile"],"200")
+        self.assertEqual(view["stati_saldo"]["EUR"],"ZERO_ESPLICITO")
+        self.assertEqual(view["stati_saldo"]["USD"],"ASSENTE_DALLA_FOTOGRAFIA_COMPLETA")
+        self.assertEqual(set(view["books"]),{"ADA","ETH","SOL"})
+        original=json.dumps(first,sort_keys=True)
+        now[0]+=dt.timedelta(hours=2)
+        stale=p.economic_evidence_at_read(first,now[0],origin_snapshot_id="a"*64)
+        self.assertEqual(stale["stato"],"DA_AGGIORNARE")
+        self.assertEqual(stale["books"],{})
+        balances["ADA"]["balance"]="80"
+        balances["USDC"]["balance"]="0"
+        prices["USDCEUR"]="0.8";prices["USDEUR"]="0.8"
+        second=acquire("two",["ADA","SOL"])
+        view=p.economic_evidence_at_read(second,now[0],origin_snapshot_id="a"*64)
+        self.assertEqual(view["base"]["ADA"]["q"],80)
+        self.assertEqual(view["base"]["ADA"]["p"],8)
+        self.assertEqual(view["base"]["ETH"]["p"],16)
+        self.assertEqual(view["cash"]["USDC"]["saldo"],"0")
+        self.assertEqual(set(view["books"]),{"ADA","SOL"})
+        self.assertEqual(json.dumps(first,sort_keys=True),original)
+        balances["BAD"]={}
+        with self.assertRaises(ValueError): acquire("bad",["ADA"])
+        balances.pop("BAD")
+        balances["ETH"]={"balance":"1"}
+        with self.assertRaises(ValueError): acquire("alias",["ADA"])
+
+        balances.pop("ETH")
+        balances["MISSING"]={"balance":"3"}
+        incomplete=acquire("missing-price",["ADA","SOL"])
+        view=p.economic_evidence_at_read(incomplete,now[0],origin_snapshot_id="a"*64)
+        self.assertEqual(view["stato"],"RECENTE_NON_CALCOLABILE")
+        self.assertEqual(view["lacune_valutazione"],["MISSING"])
+        self.assertIsNone(view["base"]["MISSING"]["p"])
+        self.assertEqual(view["base"]["MISSING"]["q"],3)
+        import copy
+        inconsistent=copy.deepcopy(incomplete)
+        inconsistent["pubblico"]["marks"]["righe"][0]["eur_per_quote"]="999"
+        with self.assertRaises(p.PacketError):
+            p.economic_evidence_at_read(inconsistent,now[0],origin_snapshot_id="a"*64)
+        n=len(calls)
+        def unavailable(_):
+            raise OSError("synthetic disconnected")
+        with self.assertRaises(OSError):
+            dossier_trade.acquire_economic_evidence("a"*64,"disconnected",["ADA"],
+                balance_fetch=unavailable,kraken_client=fetch,clock=lambda:now[0])
+        self.assertEqual(len(calls),n)
+        balances.pop("MISSING")
+        pairs["DUPADA"]={"wsname":"ADA/USDC","altname":"DUPADA","status":"online"}
+        from serve import KrakenMarketDataUnavailable
+        with self.assertRaises(KrakenMarketDataUnavailable):
+            acquire("ambiguous-market",["ADA","SOL"])
+
     def test_usdc_capacity_two_ladders_shared_fx_and_consumer(self):
         import costi_spot, dossier_trade, mercati_spot
         import copy

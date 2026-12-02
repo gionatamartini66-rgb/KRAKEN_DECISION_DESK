@@ -119,16 +119,27 @@ def normalize(asset):
             return NAMES.get(asset[:-2], asset[:-2]), suffix
     return NAMES.get(asset, asset), ""
 
-def refresh():
-    if not AUTH.is_file():
-        raise SystemExit("Chiavi non configurate: esegui python kraken_readonly.py setup su Termux")
-    if AUTH.stat().st_mode & 0o077:
-        raise SystemExit("Permessi file credenziali non sicuri: interrompo.")
-    creds = json.loads(AUTH.read_text(encoding="utf-8"))
-    result = query_only("BalanceEx", creds)
+def observe_balance(*, fetch=None, clock=None):
+    """One BalanceEx observation; no writes, no output, no portfolio mutation.
+
+    Inject only the upstream response/clock in isolated tests.
+    """
+    clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
+    if fetch is None:
+        if not AUTH.is_file():
+            raise SystemExit("Chiavi non configurate: esegui python kraken_readonly.py setup su Termux")
+        if AUTH.stat().st_mode & 0o077:
+            raise SystemExit("Permessi file credenziali non sicuri: interrompo.")
+        creds = json.loads(AUTH.read_text(encoding="utf-8"))
+        result = query_only("BalanceEx", creds)
+    else:
+        result = fetch("BalanceEx")
+    acquired = clock()
+    if not isinstance(result, dict) or acquired.tzinfo is None or acquired.utcoffset() is None:
+        raise ValueError("Risposta saldo o orologio non verificabile")
     rows = []
     for raw, entry in sorted(result.items()):
-        if not isinstance(entry, dict):
+        if not isinstance(raw, str) or not isinstance(entry, dict) or "balance" not in entry:
             raise ValueError("Risposta saldo con formato inatteso: nessun aggiornamento.")
         token, group = normalize(raw)
         from decimal import Decimal
@@ -137,17 +148,24 @@ def refresh():
         credit_used = Decimal(str(entry.get("credit_used", "0")))
         reserved = Decimal(str(entry.get("hold_trade", "0")))
         available = balance + credit - credit_used - reserved
-        if min(balance, available, reserved) < 0:
+        if (not all(x.is_finite() for x in (balance, credit, credit_used, reserved, available))
+                or min(balance, credit, credit_used, reserved, available) < 0):
             raise ValueError("Saldo incoerente: nessun aggiornamento.")
         rows.append({"raw_asset": raw, "token": token, "account_segment": group or "spot",
                      "balance": str(balance), "hold_trade": str(reserved),
                      "available_balance": str(available),
                      "tradable_spot": not bool(group)})
     snapshot = {"source": "Kraken Spot REST /0/private/BalanceEx (read-only)",
-                "acquired_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "acquired_utc": acquired.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
                 "account_segments": rows,
                 "trading_allowed": False,
                 "notes": "Spot available = balance + credit - credit_used - hold_trade. Asset suffixes are not automatically considered tradable. Values are not cost basis."}
+    return snapshot
+
+
+def refresh():
+    snapshot = observe_balance()
+    rows = snapshot["account_segments"]
     save_private(STATE, snapshot)
     import kdd_saldi
     result_sync = kdd_saldi.apply(snapshot)
