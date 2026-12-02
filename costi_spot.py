@@ -520,7 +520,7 @@ def stima_vendita_book_disponibile(bids, disponibile_base, *, fee_ipotesi="0.008
                  "non verificati; nessun importo netto effettivamente ottenuto."}
 
 
-def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates):
+def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates, consume=False):
     """One hypothetical native/cross route at explicitly chosen size.
 
     Fee on OUTPUT of each leg is a declared model, not Kraken account fee
@@ -531,6 +531,9 @@ def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates):
     from fractions import Fraction
     def q(v):
         if isinstance(v,bool):raise ValueError("numero booleano")
+        if consume and isinstance(v,Fraction):
+            if abs(v)>10**30:raise ValueError("numero fuori scala")
+            return v
         d=Decimal(str(v))
         if not d.is_finite() or abs(d)>Decimal("1e30") or d.as_tuple().exponent < -30:
             raise ValueError("numero fuori scala")
@@ -544,15 +547,53 @@ def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates):
             or not isinstance(books,list) or not isinstance(fee_rates,(list,tuple))
             or len(legs)!=len(books) or len(legs)!=len(fee_rates)):
         raise ValueError("percorso/fee")
-    # Reuse the identity and depth contract already used in the producer.
-    stima_liquidabilita_usdc(route,books,"0")
+    # The original producer already validated nonempty native books.
+    # A scenario may consume a side completely; never restore its capacity.
+    kind=route.get("tipo");oper=route.get("coppia_operativa")
+    if not isinstance(oper,str) or oper.count("/")!=1 or not oper.endswith("/USDC"):
+        raise ValueError("Identita operativa")
+    token=oper.split("/")[0]
+    if kind=="CAMBIO_NATIVO":
+        if token not in ("EUR","USD","EURC") or legs not in ([oper],["USDC/"+token]):
+            raise ValueError("Identita cambio nativo")
+    elif kind=="NATIVA":
+        if legs!=[oper]:raise ValueError("Identita book nativo")
+    elif kind=="PERCORSO_INCROCIATO_NON_ATTESTATO_PRO":
+        if len(legs)!=2 or legs[0].count("/")!=1:raise ValueError("Gambe incrociate")
+        base,quote=legs[0].split("/")
+        if base!=token or quote not in ("USD","EUR") or legs[1] not in ("USDC/"+quote,quote+"/USDC"):
+            raise ValueError("Identita gambe")
+    else:raise ValueError("Percorso non attestabile")
+    if not consume and kind!="CAMBIO_NATIVO":
+        stima_liquidabilita_usdc(route,books,"0")
+    else:
+        for book in books:
+            if not isinstance(book,dict):raise ValueError("Book assente")
+            for book_side in ("bids","asks"):
+                levels=book.get(book_side)
+                if not isinstance(levels,list) or len(levels)>500 or (not consume and not levels):
+                    raise ValueError("Profondita non valida")
+                prev=None
+                for level in levels:
+                    if not isinstance(level,(list,tuple)) or len(level)<2:
+                        raise ValueError("Livello book")
+                    price,qty=q(level[0]),q(level[1])
+                    if price<=0 or qty<=0 or (prev is not None and
+                            (price>=prev if book_side=="bids" else price<=prev)):
+                        raise ValueError("Livello book non valido")
+                    prev=price
+            if book["bids"] and book["asks"] and q(book["bids"][0][0])>q(book["asks"][0][0]):
+                raise ValueError("Book incrociato")
     fees=[q(x) for x in fee_rates]
     requested=q(input_amount)
     if requested<=0 or any(not 0<=f<1 for f in fees):raise ValueError("importo/fee")
     order=list(range(len(legs))) if side=="sell" else list(reversed(range(len(legs))))
     token=route["coppia_operativa"].split("/")[0]
     currency=token if side=="sell" else "USDC"
-    current=requested;executions=[];residuals={}
+    current=requested;executions=[];residuals={};exact_fees=[]
+    if consume:
+        import copy
+        books=copy.deepcopy(books)
     for idx in order:
         base,quote=legs[idx].split("/")
         if currency==base:
@@ -560,17 +601,22 @@ def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates):
         elif currency==quote:
             action="buy";dest=base;levels=books[idx]["asks"]
         else:raise ValueError("gambe non collegate")
-        initial=current;gross=Fraction(0)
+        initial=current;gross=Fraction(0);remaining_levels=[]
         for level in levels:
             price,quantity=q(level[0]),q(level[1])
             if action=="sell":
-                spent=min(current,quantity);received=spent*price
+                spent=min(current,quantity);received=spent*price;used=spent
             else:
-                spent=min(current,quantity*price);received=spent/price
+                spent=min(current,quantity*price);received=spent/price;used=received
             current-=spent;gross+=received
-            if current==0:break
+            if consume and quantity>used:
+                remaining_levels.append([price,quantity-used])
+            if not consume and current==0:break
+        if consume:
+            books[idx]["bids" if action=="sell" else "asks"]=remaining_levels
         residuals[currency]=residuals.get(currency,Fraction(0))+current
         charge=gross*fees[idx]
+        exact_fees.append(charge)
         executions.append({"coppia":legs[idx],"lato":action,"valuta_input":currency,
                            "valuta_output":dest,"input_usato":fmt(initial-current),
                            "input_residuo":fmt(current),"output_lordo":fmt(gross),
@@ -579,10 +625,15 @@ def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates):
         current=gross-charge;currency=dest
     expected="USDC" if side=="sell" else token
     if currency!=expected:raise ValueError("valuta finale")
-    return {"stato":"SIMULAZIONE_COMPLETA_NON_APPROVATA" if not any(residuals.values())
+    result={"stato":"SIMULAZIONE_COMPLETA_NON_APPROVATA" if not any(residuals.values())
             else "SIMULAZIONE_PARZIALE_NON_APPROVATA","lato":side,
             "valuta_input":token if side=="sell" else "USDC","input_richiesto":fmt(requested),
             "valuta_output":currency,"output_netto_ipotetico":fmt(current),
             "residui":{k:fmt(v) for k,v in residuals.items()},
             "gambe":executions,"fee_personali_verificate":False,"nessun_fill_attestato":True,
             "limite":"Fee ipotetiche dedotte dall'output di ciascuna gamba; liquidita, minimi e negoziabilita conto da verificare. Nessun ordine."}
+    if consume:
+        result["books_residui"]=books
+        result["output_esatto"]=current
+        result["fee_esatte"]=exact_fees
+    return result

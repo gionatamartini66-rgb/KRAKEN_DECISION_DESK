@@ -27,6 +27,7 @@ import piano_gpt
 UTC = dt.timezone.utc
 SCHEMA_BUNDLE = "kdd_private_handoff_v001"
 SCHEMA_PROPOSAL = "kdd_portfolio_proposal_v001"
+SCHEMA_PROSPECTIVE = "kdd_portfolio_proposal_v002"
 PRIVATE_ROOT = Path.home() / ".local" / "state" / "kraken-decision-desk" / "bridge"
 OUTBOX = "outgoing"
 INBOX = "incoming"
@@ -613,6 +614,7 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
                               "stato":"RECENTE_SOLO_FEE_IPOTETICA" if fresh else "NON_UTILIZZABILE",
                               "percorso":row.get("percorso"),"stima":estimate if fresh else None,
                               "books_osservati":levels if fresh else None,
+                              "orari_book_utc":row.get("orari_book_utc"),
                               "osservato_utc":row.get("osservato_utc")})
     return {"stato": ("DATI_BASE_NON_RECENTI" if recent and not base_fresh else
                        "SCADUTO" if stale else
@@ -864,6 +866,29 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                            if market_recent else None)},
             "nessun_ordine":True})
     return out
+
+
+
+def economic_sources_at_read(packet,moment):
+    raw=packet.get("quotazioni_riesame")
+    try:
+        marks=wallet.review_marks(raw,now=moment,snapshot_utc=packet["rilevazione_kdd_utc"])
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        return {"stato":"NON_VERIFICABILE_O_SCADUTO","fx":{},"candidati":[]}
+    candidates=[]
+    for row in packet.get("opportunita_esterne_scanner",[]):
+        token=row.get("token")
+        route0=row.get("percorso_usdc") or {}
+        route=wallet.usdc_route_at_read(token,route0,route0.get("osservato_utc"),moment)
+        book=wallet.candidate_book_at_read(row.get("book_usdc_candidato"),token,route,moment,
+            snapshot_utc=packet["rilevazione_kdd_utc"])
+        sources=[r for r in marks["righe"].values()
+                 if wallet.canonical_wallet_alias(r["token"])==wallet.canonical_wallet_alias(token)]
+        candidates.append({"token":token,"quotazioni":sources,"book":book,"percorso_usdc":route})
+    return {"stato":"OSSERVATO","osservato_utc":marks["osservato_utc"],
+            "fx":marks["fx"],"candidati":candidates,
+            "conversioni":wallet.cash_books_at_read(packet.get("book_conversioni_usdc"),moment,
+                                                  packet["rilevazione_kdd_utc"])}
 
 
 def read_context(bundle, *, now=None, expected_sha256=None):
@@ -1163,11 +1188,35 @@ def read_context(bundle, *, now=None, expected_sha256=None):
                 network_at_read, rows, observations),
             "totale_parziale": bool(section.get("totale_parziale")) or partial,
             "book_alla_lettura":book_read,
+            "opportunita_economiche_alla_lettura":economic_sources_at_read(pkt,moment),
             "alternative_finanziamento_alla_lettura":wallet.funding_inventory(
                 rows,section.get("liquidita_spot") or {},book_read,
                 market_status=market_status["stato"],balance_status=bal_status["stato"]),
             "origine": "COERENZA_INTERNA_SOLTANTO" if expected_sha256 is None else "DIGEST_ESTERNAMENTE_CONFRONTATO_NON_AUTENTICATO",
             "lacune_da_verificare": ["fondamentali", "on-chain", "notizie", "costi", "autenticita_upstream"],
+            "contratto_proposta": {
+                "schema_raccomandato":SCHEMA_PROSPECTIVE,
+                "schema_storico_leggibile":SCHEMA_PROPOSAL,
+                "modalita":"SOLO_PROVA_SU_RICHIESTA_ESPLICITA_DELL_AUTORE",
+                "campi":sorted(PROPOSAL_FIELDS|{"confronto_prospettico"}),
+                "campi_posizione":sorted(POSITION_FIELDS),
+                "azioni":sorted(ALLOWED),
+                "confronto_prospettico":{
+                    "calcolabile":{"stato":"SIMULAZIONE_USDC",
+                        "orizzonte_utc":"ISO 8601 UTC scelto prima del riesame",
+                        "scenari":{"principale":{"operazioni":[{"token":"asset da evidenze osservate",
+                            "lato":"buy oppure sell","input":"quantità token/valuta per sell; USDC per buy",
+                            "fee_rates":["fee ipotetica per gamba, ordine delle gambe del percorso"]}]},
+                            "alternativa":{"operazioni":"stesso contratto; lista vuota per attesa"}},
+                        "altre_alternative":"ulteriori scenari nominati con lo stesso contratto"},
+                    "non_calcolabile":{"stato":"NON_CALCOLABILE","motivo":"lacuna specifica da spiegare"},
+                    "mantenimento":"calcolato dal patrimonio Spot originario e liquidita per valuta",
+                    "limite":"Riutilizzare i book e le fee ipotetiche per gamba della #90. USDC operativa, EUR rendicontazione; "
+                             "conversioni di altre valute solo su book nativi osservati; "
+                             "asset esterni con identita e prezzi verificati, nessun importo obbligatorio. Futures distinti."},
+                "verifica":"Usare prospective_comparison e validate_proposal con bundle originale; "
+                           "riesame su fotografia successiva con prospective_review. "
+                           "La scelta dell'autore e il GO di pubblicazione sono separati."},
             "nessun_ordine": True, "istruzioni_nei_file": "DATI_NON_AUTORIZZAZIONI"}
 
 
@@ -1191,12 +1240,469 @@ def text(value):
     return value
 
 
+def proposal_shape(proposal):
+    """Preserve v001 byte identities; v002 adds one prospective comparison."""
+    if not isinstance(proposal,dict):return False
+    schema=proposal.get("schema")
+    return ((schema==SCHEMA_PROPOSAL and set(proposal)==PROPOSAL_FIELDS)
+            or (schema==SCHEMA_PROSPECTIVE and set(proposal)==PROPOSAL_FIELDS|{"confronto_prospettico"}))
+
+
+def _scenario_number(v, *, signed=False):
+    from fractions import Fraction
+    if not isinstance(v,str) or not re.fullmatch(r"-?[0-9]{1,24}(?:\.[0-9]{1,18})?",v):
+        raise BridgeError("Numero scenario non canonico")
+    n=Decimal(v)
+    if not signed and n<0:raise BridgeError("Numero scenario negativo")
+    return Fraction(n)
+
+
+def _shown(value):
+    from decimal import localcontext
+    with localcontext() as ctx:
+        ctx.prec=max(50,len(str(abs(value.numerator)))+len(str(value.denominator))+2)
+        return format(Decimal(value.numerator)/Decimal(value.denominator),"f")
+
+
+def _prospective_baseline(bundle):
+    """Exact EUR indicative marks from the already validated packet."""
+    from fractions import Fraction
+    section=bundle["packet"]["patrimonio"]
+    if section.get("totale_parziale") or not section["posizioni"]:
+        raise BridgeError("Paniere iniziale non integralmente valorizzato")
+    result={}
+    for r in section["posizioni"]:
+        token=r["token"];src=r.get("fonte_prezzo_eur")
+        if (r.get("stato_identita")!="VALIDA" or token in result
+                or not isinstance(src,dict) or src.get("token")!=token
+                or not src.get("pair_key") or not src.get("pair")):
+            raise BridgeError("Identita/prezzo iniziale non verificato")
+        q=numeric(r.get("quantita_spot"));free=numeric(r.get("disponibile_spot"));price=numeric(r.get("prezzo_eur"))
+        if None in (q,free,price) or not 0<=free<=q or price<=0:
+            raise BridgeError("Quantita/prezzo iniziale assente")
+        result[token]={"q":Fraction(q),"free":Fraction(free),"p":Fraction(price),"source":src}
+    return result
+
+
+
+def _fx_fraction(marks, currency):
+    from fractions import Fraction
+    rate=marks["fx"].get(currency)
+    if rate is None:
+        raise BridgeError("Cambio EUR non osservato: "+currency)
+    return Fraction(Decimal(rate["eur"]))
+
+
+def _reference_mark(marks, source, token):
+    from fractions import Fraction
+    row=marks["righe"].get(source["pair_key"])
+    if (row is None or row["pair"]!=source["pair"]
+            or wallet.canonical_wallet_alias(row["token"])!=wallet.canonical_wallet_alias(token)):
+        raise BridgeError("Quotazione nativa non comparabile: "+token)
+    return Fraction(Decimal(row["prezzo_quote"]))*_fx_fraction(marks,row["quote"])
+
+
+def _economic_comparison(proposal,bundle,context,spec,created):
+    """Reuse PR90 native/cross simulator; one shared book pool per scenario.
+    Preserve original Spot capital and cash; only free balances fund operations.
+    """
+    from fractions import Fraction
+    import costi_spot
+    if set(spec)!={"stato","orizzonte_utc","scenari"}:
+        raise BridgeError("Contratto scenari USDC non valido")
+    horizon=instant(spec["orizzonte_utc"])
+    if horizon<=created:raise BridgeError("Orizzonte prospettico non valido")
+    if context["mercato"]["stato"]!="RECENTE" or context["saldo"]["stato"]!="RECENTE":
+        raise BridgeError("Fotografia iniziale non recente")
+    pkt=bundle["packet"]
+    try:
+        marks=wallet.review_marks(pkt.get("quotazioni_riesame"),now=created,
+                                  snapshot_utc=pkt["rilevazione_kdd_utc"])
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise BridgeError("Quotazioni iniziali non verificabili") from exc
+    base=_prospective_baseline(bundle)
+    aliases={wallet.canonical_wallet_alias(t):t for t in base}
+    cash_rows=pkt["patrimonio"].get("liquidita_spot",{})
+    cash={};cash_free={}
+    for currency in ("EUR","USD","USDC","EURC"):
+        row=cash_rows.get(currency,{})
+        q=numeric(row.get("saldo"));free=numeric(row.get("disponibile"))
+        if q is None or free is None or not 0<=free<=q:
+            raise BridgeError("Liquidita non integralmente osservata: "+currency)
+        cash[currency]=Fraction(q);cash_free[currency]=Fraction(free)
+        if q:_fx_fraction(marks,currency)
+    reference={}
+    for token,row in base.items():
+        ref=row["source"]
+        mark=_reference_mark(marks,ref,token)
+        native=marks["righe"][ref["pair_key"]]
+        if float(native["prezzo_quote"])*float(native["eur_per_quote"])!=float(row["p"]):
+            raise BridgeError("Prezzo patrimonio e catalogo discordanti: "+token)
+        reference[token]={"pair":ref["pair"],"pair_key":ref["pair_key"],"p":mark}
+    candidates=context.get("opportunita_economiche_alla_lettura",{}).get("candidati",[])
+    books={}
+    def add_book(token,book):
+        if not isinstance(book,dict) or not book.get("books_osservati"):return
+        route=book["percorso"]
+        levels=book["books_osservati"];keys=route["pair_keys"];times=book.get("orari_book_utc")
+        if not isinstance(times,list) or len(keys)!=len(levels) or len(keys)!=len(times):
+            raise BridgeError("Book e percorso discordanti")
+        if route["tipo"]!="CAMBIO_NATIVO":
+            native=marks["righe"].get(keys[0])
+            if (native is None or native["pair"]!=route["mercati_sottostanti"][0]
+                    or wallet.canonical_wallet_alias(native["token"])!=wallet.canonical_wallet_alias(token)):
+                raise BridgeError("Book e identità mercato discordanti: "+token)
+        books[token]=book
+    for row in context.get("book_alla_lettura",{}).get("righe_usdc",[]):
+        if row.get("stato")=="RECENTE_SOLO_FEE_IPOTETICA" and row.get("token") in base:
+            add_book(row["token"],row)
+    for row in candidates:
+        token=row.get("token")
+        if not isinstance(token,str) or not wallet.SYMBOL.fullmatch(token):continue
+        identity=wallet.canonical_wallet_alias(token)
+        if identity in aliases:continue
+        route=row.get("percorso_usdc",{});keys=route.get("pair_keys") or []
+        if not keys:continue
+        native=marks["righe"].get(keys[0])
+        if native is None or wallet.canonical_wallet_alias(native["token"])!=identity:continue
+        ref={"pair":native["pair"],"pair_key":native["pair_key"]}
+        reference[token]=dict(ref,p=_reference_mark(marks,ref,token));aliases[identity]=token
+        book=row.get("book",{})
+        if book.get("stato")=="BOOK_PUBBLICO_OSSERVATO":add_book(token,book)
+    cash_assets=set(cash)-{"USDC"}
+    for row in context.get("opportunita_economiche_alla_lettura",{}).get("conversioni",[]):
+        token=row.get("token")
+        if token in cash_assets:
+            add_book(token,row)
+    scenarios=spec["scenari"]
+    if (not isinstance(scenarios,dict) or not {"principale","alternativa"}<=set(scenarios)
+            or "mantenimento" in scenarios
+            or any(not isinstance(k,str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,49}",k) for k in scenarios)):
+        raise BridgeError("Alternative prospettiche non valide")
+    chosen=set(base)
+    for row in scenarios.values():
+        if not isinstance(row,dict) or set(row)!={"operazioni"} or not isinstance(row["operazioni"],list):
+            raise BridgeError("Scenario incompleto")
+        for op in row["operazioni"]:
+            if (not isinstance(op,dict) or set(op)!={"token","lato","input","fee_rates"}
+                    or not isinstance(op["token"],str) or op["token"] not in (set(reference)|cash_assets)
+                    or op["lato"] not in ("buy","sell")):
+                raise BridgeError("Operazione senza identita e quotazione verificabili")
+            if op["token"] in cash_assets:
+                _fx_fraction(marks,op["token"]);_fx_fraction(marks,"USDC")
+            else:chosen.add(op["token"])
+    reference={t:v for t,v in reference.items() if t in chosen}
+    initial_q={t:base[t]["q"] if t in base else Fraction(0) for t in reference}
+    initial_free={t:base[t]["free"] if t in base else Fraction(0) for t in reference}
+    def total(q,c):
+        return sum((n*reference[t]["p"] for t,n in q.items()),Fraction(0))+sum(
+            (n*_fx_fraction(marks,t) for t,n in c.items() if n),Fraction(0))
+    initial=total(initial_q,cash)
+    if initial<=0:raise BridgeError("Capitale iniziale nullo")
+    actions={r["token"]:r["azione"] for r in proposal["posizioni"]}
+    results={}
+    for name,row in {**scenarios,"mantenimento":{"operazioni":[]}}.items():
+        q=dict(initial_q);available=dict(initial_free);c=dict(cash);free=dict(cash_free)
+        pool={};proof=[];fee_eur=Fraction(0)
+        for op in row["operazioni"]:
+            b=books.get(op["token"])
+            if b is None:raise BridgeError("Book non disponibile o scaduto: "+op["token"])
+            for key,leg,levels,stamp in zip(b["percorso"]["pair_keys"],b["percorso"]["mercati_sottostanti"],
+                                             b["books_osservati"],b["orari_book_utc"]):
+                normalized={side:[[format(Decimal(str(v[0])).normalize(),"f"),format(Decimal(str(v[1])).normalize(),"f")]
+                                  for v in levels[side]] for side in ("bids","asks")}
+                item=(leg,normalized,instant(stamp))
+                if key in pool and pool[key]!=item:
+                    raise BridgeError("Campioni book condiviso discordanti")
+                pool[key]=item
+        for op in row["operazioni"]:
+            token=op["token"];b=books[token];side=op["lato"];route=b["percorso"];keys=route["pair_keys"]
+            n=_scenario_number(op["input"])
+            if not n:raise BridgeError("Importo nullo")
+            if side=="sell":
+                if n>(free[token] if token in cash_assets else available[token]):
+                    raise BridgeError("Vendita oltre disponibilita")
+            elif n>free["USDC"]:raise BridgeError("Finanziamento USDC insufficiente")
+            rates=op["fee_rates"]
+            if not isinstance(rates,list) or len(rates)!=len(keys):raise BridgeError("Fee per gamba non specificate")
+            for rate in rates:_scenario_number(rate)
+            try:
+                sim=costi_spot.simulate_usdc_amount(route,[pool[k][1] for k in keys],
+                    side=side,input_amount=op["input"],fee_rates=rates,consume=True)
+            except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+                raise BridgeError("Simulazione book non verificabile: "+token) from exc
+            if sim["stato"]!="SIMULAZIONE_COMPLETA_NON_APPROVATA":
+                raise BridgeError("Profondita insufficiente per importo richiesto: "+token)
+            out=sim.pop("output_esatto")
+            if not out:raise BridgeError("Output netto nullo")
+            for k,levels in zip(keys,sim.pop("books_residui")):pool[k]=(pool[k][0],levels,pool[k][2])
+            if side=="sell":
+                if token in cash_assets:c[token]-=n;free[token]-=n
+                else:q[token]-=n;available[token]-=n
+                c["USDC"]+=out;free["USDC"]+=out
+            else:
+                c["USDC"]-=n;free["USDC"]-=n
+                if token in cash_assets:c[token]+=out;free[token]+=out
+                else:q[token]+=out;available[token]+=out
+            for leg,exact_fee in zip(sim["gambe"],sim.pop("fee_esatte")):
+                unit=leg["valuta_output"]
+                rate=(reference[token]["p"] if token not in cash_assets and
+                    wallet.canonical_wallet_alias(unit)==wallet.canonical_wallet_alias(token)
+                    else _fx_fraction(marks,unit))
+                fee_eur+=exact_fee*rate
+            proof.append({"token":token,"percorso":route,"osservato_utc":b["osservato_utc"],
+                          "orari_book_utc":b["orari_book_utc"],"simulazione":sim})
+        if name=="principale":
+            for t in base:
+                delta=q[t]-initial_q[t];a=actions.get(t)
+                valid=(a in ("MANTENERE","RINVIARE") and delta==0
+                       or a=="INCREMENTARE" and delta>0
+                       or a=="ALLEGGERIRE" and -initial_q[t]<delta<0
+                       or a=="USCIRE" and delta==-initial_q[t] and delta<0
+                       or a=="RUOTARE" and delta!=0)
+                if not valid:raise BridgeError("Azione principale e quantita incoerenti: "+t)
+        after=total(q,c)
+        asset_values={t:Decimal(_shown(n*reference[t]["p"])) for t,n in q.items()}
+        cash_values={t:Decimal(_shown(n*_fx_fraction(marks,t))) if n else Decimal(0) for t,n in c.items()}
+        results[name]={"allocazione_eur":{t:str(v) for t,v in asset_values.items()},
+                       "liquidita_eur":{t:str(v) for t,v in cash_values.items()},
+                       "pesi_investito_pct":wallet.allocation_weights(asset_values),
+                       "pesi_spot_cash_incluso_pct":wallet.allocation_weights({**asset_values,**cash_values}),
+                       "quantita":{t:_shown(v) for t,v in q.items()},
+                       "liquidita_per_valuta":{t:_shown(v) for t,v in c.items()},
+                       "quantita_esatte":{t:[v.numerator,v.denominator] for t,v in q.items()},
+                       "liquidita_esatta":{t:[v.numerator,v.denominator] for t,v in c.items()},
+                       "disponibile_per_valuta":{t:_shown(v) for t,v in free.items()},
+                       "cash_eur_ipotetico":_shown(c["EUR"]),
+                       "fee_ipotetiche_eur":_shown(fee_eur),
+                       "costo_eur_ipotetico":_shown(initial-after),
+                       "valore_iniziale_post_costi_eur":_shown(after),"operazioni_simulate":proof}
+    return {"stato":"SIMULAZIONE_NON_APPROVATA","modello":"BOOK_USDC",
+            "orizzonte_utc":horizon.isoformat(timespec="seconds"),
+            "snapshot_id":context["snapshot_id"],"capitale_iniziale_eur":_shown(initial),
+            "riferimenti_mercato":{t:{"pair":v["pair"],"pair_key":v["pair_key"],"prezzo_eur":_shown(v["p"])}
+                                  for t,v in reference.items()},"scenari":results,
+            "limite":"Capitale Spot originario, liquidita per valuta, fee e book ipotetici su percorsi osservati. "
+                     "Costo totale a mark EUR comprende spread/slippage e fee; non ricavo effettivo, non fill, "
+                     "non accesso conto. Futures separati."}
+
+
+def review_economic_observation(proposal,comp,raw,*,observed_utc,observation_id,now=None):
+    """Compare frozen scenarios with one public market observation, no wallet."""
+    from fractions import Fraction
+    moment=checked_now(now);observed=instant(observed_utc)
+    created=instant(proposal["creato_utc"])
+    if not created<observed<=moment:raise BridgeError("Osservazione successiva non verificabile")
+    marks=None
+    try:
+        snap=raw["rilevazione_utc"]
+        if instant(snap)>moment:raise BridgeError("Fotografia futura")
+        marks=wallet.review_marks(raw,now=instant(snap),snapshot_utc=snap)
+        if instant(marks["osservato_utc"])!=observed:
+            raise BridgeError("Orario nativo del riesame incoerente")
+    except (ValueError,TypeError,KeyError,ArithmeticError):marks=None
+    prices={};fx={};missing=[]
+    needed={t for row in comp["scenari"].values() for t,v in row["quantita_esatte"].items() if v[0]}
+    for token,source in comp["riferimenti_mercato"].items():
+        if token not in needed:continue
+        try:
+            if marks is None:raise BridgeError("Catalogo assente")
+            prices[token]=_reference_mark(marks,source,token)
+        except BridgeError:missing.append(token)
+    currencies={t for s in comp["scenari"].values() for t,v in s["liquidita_per_valuta"].items() if Decimal(v)!=0}
+    for currency in sorted(currencies):
+        try:
+            if marks is None:raise BridgeError("Catalogo assente")
+            fx[currency]=_fx_fraction(marks,currency)
+        except BridgeError:missing.append(currency)
+    results={};initial=Fraction(Decimal(comp["capitale_iniziale_eur"]))
+    for name,row in comp["scenari"].items():
+        q={t:Fraction(*v) for t,v in row["quantita_esatte"].items()}
+        cash={t:Fraction(*v) for t,v in row["liquidita_esatta"].items()}
+        absent=[t for t,n in q.items() if n and t not in prices]+[t for t,n in cash.items() if n and t not in fx]
+        value=None if absent else sum((n*prices[t] for t,n in q.items() if n),Fraction(0))+sum(
+            (n*fx[t] for t,n in cash.items() if n),Fraction(0))
+        results[name]={"valore_eur":None if value is None else _shown(value),
+                       "delta_vs_iniziale_eur":None if value is None else _shown(value-initial),
+                       "asset_non_comparabili":absent}
+    hold=results["mantenimento"]["valore_eur"]
+    for row in results.values():
+        v=row["valore_eur"]
+        row["differenza_vs_mantenimento_eur"]=None if hold is None or v is None else _shown(
+            Fraction(Decimal(v))-Fraction(Decimal(hold)))
+    return {"stato":"COPERTURA_INCOMPLETA" if missing else
+                    "OSSERVAZIONE_DOPO_ORIZZONTE" if observed>=instant(comp["orizzonte_utc"]) else "OSSERVAZIONE_INTERMEDIA",
+            "versione_sha256":digest(proposal),"snapshot_origine":comp["snapshot_id"],
+            "snapshot_successivo":observation_id,"osservato_utc":observed.isoformat(timespec="seconds"),
+            "orizzonte_utc":comp["orizzonte_utc"],"asset_non_comparabili":missing,
+            "scenari":results,"esecuzione":"NON_ATTESTATA","preregistrazione":"NON_ATTESTATA_DAL_SOLO_DOCUMENTO",
+            "limite":comp["limite"]+" Nessun P/L effettivo o utilita economica dimostrati."}
+
+
+def prospective_comparison(proposal,bundle,*,context=None):
+    """Freeze three equal-capital counterfactuals at indicative EUR marks.
+
+    No trade, no historical cost, no simulated USDC parity. EUR cash is the
+    explicitly chosen portion of observed free EUR; all other cash/segments
+    are outside this model. Self-financing at reference marks is hypothetical.
+    """
+    from fractions import Fraction
+    if proposal.get("schema")!=SCHEMA_PROSPECTIVE:
+        return {"stato":"NON_PREDEFINITO_SCHEMA_STORICO"}
+    if not proposal_shape(proposal):raise BridgeError("Contratto prospettico")
+    created=instant(proposal["creato_utc"])
+    if created<instant(bundle["packet"]["generato_utc"]):raise BridgeError("Proposta precedente alla composizione")
+    context=context or read_context(bundle,now=created)
+    if (proposal["snapshot_id"]!=context["snapshot_id"] or
+            proposal["snapshot_utc"]!=context["snapshot_utc"]):
+        raise BridgeError("Fotografia confronto discordante")
+    spec=proposal["confronto_prospettico"]
+    if not isinstance(spec,dict):raise BridgeError("Confronto non strutturato")
+    if set(spec)=={"stato","motivo"} and spec["stato"]=="NON_CALCOLABILE":
+        if not text(spec["motivo"]).strip():raise BridgeError("Lacuna non motivata")
+        return {"stato":"NON_CALCOLABILE","motivo":spec["motivo"]}
+    if spec.get("stato")=="SIMULAZIONE_USDC":
+        return _economic_comparison(proposal,bundle,context,spec,created)
+    # Historical compatibility only. A new complete market packet must
+    # never silently bypass the integrated USDC economics.
+    if bundle["packet"].get("quotazioni_riesame") is not None:
+        raise BridgeError("Usare il contratto integrato SIMULAZIONE_USDC")
+    if set(spec)!={"stato","orizzonte_utc","cash_eur_iniziale","principale","alternativa"} or spec["stato"]!="SIMULAZIONE":
+        raise BridgeError("Contratto confronto non valido")
+    horizon=instant(spec["orizzonte_utc"])
+    if not created<horizon:
+        raise BridgeError("Orizzonte prospettico non valido")
+    if context["mercato"]["stato"]!="RECENTE" or context["saldo"]["stato"]!="RECENTE":
+        raise BridgeError("Fotografia iniziale non recente")
+    base=_prospective_baseline(bundle)
+    cash=_scenario_number(spec["cash_eur_iniziale"])
+    raw=bundle["packet"]["patrimonio"].get("liquidita_spot",{}).get("EUR",{})
+    free=numeric(raw.get("disponibile"));held=numeric(raw.get("saldo"))
+    if cash and (None in (free,held) or not 0<=free<=held or cash>Fraction(free)):
+        raise BridgeError("Cash EUR iniziale non disponibile")
+    initial=sum((v["q"]*v["p"] for v in base.values()),cash)
+    if initial<=0:raise BridgeError("Capitale iniziale nullo")
+    actions={r["token"]:r["azione"] for r in proposal["posizioni"]}
+    results={}
+    for name in ("principale","alternativa","mantenimento"):
+        row=spec[name] if name!="mantenimento" else {"variazioni_quantita":{},"costo_eur_ipotetico":"0"}
+        if not isinstance(row,dict) or set(row)!={"variazioni_quantita","costo_eur_ipotetico"}:
+            raise BridgeError("Scenario incompleto")
+        deltas=row["variazioni_quantita"]
+        if not isinstance(deltas,dict) or not set(deltas)<=set(base):
+            raise BridgeError("Asset esterno o non valorizzato nel confronto")
+        fees=_scenario_number(row["costo_eur_ipotetico"])
+        cash_after=cash-fees;qs={}
+        for token,v in base.items():
+            delta=_scenario_number(deltas.get(token,"0"),signed=True)
+            if delta < -v["free"]:raise BridgeError("Vendita oltre disponibilita")
+            if name=="principale":
+                a=actions.get(token)
+                valid=(a in ("MANTENERE","RINVIARE") and delta==0
+                       or a=="INCREMENTARE" and delta>0
+                       or a=="ALLEGGERIRE" and -v["q"]<delta<0
+                       or a=="USCIRE" and delta==-v["q"] and delta<0
+                       or a=="RUOTARE" and delta!=0)
+                if not valid:raise BridgeError("Azione principale e quantita incoerenti")
+            qs[token]=v["q"]+delta;cash_after-=delta*v["p"]
+        if cash_after<0:raise BridgeError("Finanziamento ipotetico insufficiente")
+        if fees and all(qs[t]==v["q"] for t,v in base.items()):
+            raise BridgeError("Costo senza movimento simulato")
+        results[name]={"quantita":{t:_shown(q) for t,q in qs.items()},
+                       "cash_eur_ipotetico":_shown(cash_after),"costo_eur_ipotetico":_shown(fees),
+                       "valore_iniziale_post_costi_eur":_shown(initial-fees)}
+    if results["principale"]==results["alternativa"]:raise BridgeError("Alternativa identica allo scenario principale")
+    return {"stato":"SIMULAZIONE_NON_APPROVATA","orizzonte_utc":horizon.isoformat(timespec="seconds"),
+            "snapshot_id":context["snapshot_id"],"capitale_iniziale_eur":_shown(initial),"scenari":results,
+            "limite":"Paniere Spot originario e quota EUR esplicita, prezzi indicativi EUR, cassa EUR costante; "
+                     "altre valute, asset esterni e derivati esclusi. Costi ipotetici, nessuna conversione o esecuzione attestata."}
+
+
+def prospective_review(proposal,origin,later,*,now=None):
+    """Revalue frozen quantities at a later observed EUR mark. No look-ahead
+    edits, no dependence on actual later holdings, no fill/P&L claims."""
+    from fractions import Fraction
+    moment=checked_now(now);created=instant(proposal["creato_utc"])
+    if created>moment:raise BridgeError("Proposta futura")
+    validate_proposal(proposal,origin,now=created)
+    comp=prospective_comparison(proposal,origin)
+    if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":return dict(comp,versione_sha256=digest(proposal))
+    later_time=instant(later["packet"]["rilevazione_kdd_utc"])
+    generated=instant(later["packet"]["generato_utc"])
+    if not created<later_time<=generated<=moment:
+        raise BridgeError("Fotografia successiva non verificabile")
+    if comp.get("modello")=="BOOK_USDC":
+        if (later.get("schema")!=SCHEMA_BUNDLE or digest(later["packet"])!=later.get("packet_sha256")
+                or instant(later["preparato_utc"])!=generated):
+            raise BridgeError("Fotografia successiva non integra")
+        raw=later["packet"].get("quotazioni_riesame")
+        observed=raw.get("osservato_utc",later["packet"]["rilevazione_kdd_utc"]) if isinstance(raw,dict) else later["packet"]["rilevazione_kdd_utc"]
+        return review_economic_observation(proposal,comp,raw,observed_utc=observed,
+            observation_id=later["packet_sha256"],now=moment)
+    view=read_context(later,now=generated)
+    if view["mercato"]["stato"]!="RECENTE":raise BridgeError("Prezzi successivi non recenti alla composizione")
+    base=_prospective_baseline(origin)
+    marks={};missing=[]
+    later_rows={r["token"]:r for r in later["packet"]["patrimonio"]["posizioni"]}
+    for token,v in base.items():
+        row=later_rows.get(token,{});src=row.get("fonte_prezzo_eur")
+        price=numeric(row.get("prezzo_eur"))
+        if (row.get("stato_identita")!="VALIDA" or not isinstance(src,dict)
+                or price is None or price<=0 or any(src.get(k)!=v["source"].get(k)
+                    for k in ("token","pair","pair_key","valuta_mercato","conversione_fonte"))):
+            missing.append(token);continue
+        marks[token]=Fraction(price)
+    scenarios={}
+    for name,s in comp["scenari"].items():
+        q={t:Fraction(Decimal(x)) for t,x in s["quantita"].items()}
+        cash=Fraction(Decimal(s["cash_eur_ipotetico"]))
+        total=None if missing else cash+sum((q[t]*marks[t] for t in base),Fraction(0))
+        scenarios[name]={"valore_eur":_shown(total) if total is not None else None,
+                         "delta_vs_iniziale_eur":_shown(total-Fraction(Decimal(comp["capitale_iniziale_eur"]))) if total is not None else None,
+                         "contributi_variazione_prezzo_eur":{t:_shown(q[t]*(marks[t]-base[t]["p"])) for t in marks}}
+    if not missing:
+        hold=Fraction(Decimal(scenarios["mantenimento"]["valore_eur"]))
+        for s in scenarios.values():s["differenza_vs_mantenimento_eur"]=_shown(Fraction(Decimal(s["valore_eur"]))-hold)
+    else:
+        for s in scenarios.values():s["differenza_vs_mantenimento_eur"]=None
+    return {"stato":"COPERTURA_INCOMPLETA" if missing else
+                    "OSSERVAZIONE_DOPO_ORIZZONTE" if later_time>=instant(comp["orizzonte_utc"]) else "OSSERVAZIONE_INTERMEDIA",
+            "versione_sha256":digest(proposal),"snapshot_origine":comp["snapshot_id"],"snapshot_successivo":view["snapshot_id"],
+            "osservato_utc":later_time.isoformat(timespec="seconds"),"orizzonte_utc":comp["orizzonte_utc"],
+            "asset_non_comparabili":missing,"scenari":scenarios,"esecuzione":"NON_ATTESTATA",
+            "preregistrazione":"NON_ATTESTATA_DAL_SOLO_DOCUMENTO",
+            "limite":comp["limite"]+" Un riscontro isolato non dimostra utilita economica; nessun P/L effettivo."}
+
+
+def prospective_html(proposal,bundle):
+    esc=lambda v:html.escape(str(v),quote=True)
+    view=prospective_comparison(proposal,bundle)
+    if view["stato"]=="NON_PREDEFINITO_SCHEMA_STORICO":
+        return "<p>Confronto quantitativo prospettico non predefinito nella versione storica.</p>"
+    if view["stato"]=="NON_CALCOLABILE":
+        return "<p>Confronto quantitativo non calcolabile: "+esc(view["motivo"])+"</p>"
+    parts=["<details class='kdd-prospective'><summary>Confronto prospettico · solo prova</summary>",
+           "<p>Capitale comune EUR "+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
+    for name,row in view["scenari"].items():
+        parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
+                     +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
+                     +"<p>Quantità simulate: "+esc(", ".join(t+" "+v for t,v in row["quantita"].items()))+"</p>")
+        if "liquidita_per_valuta" in row:
+            parts.append("<p>Liquidità per valuta: "+esc(", ".join(t+" "+v for t,v in row["liquidita_per_valuta"].items()))+
+                         " · fee ipotetiche EUR "+esc(row["fee_ipotetiche_eur"])+"</p>")
+            parts.append("<p>Pesi Spot inclusa liquidità: "+esc(", ".join(t+" "+str(v)+"%" for t,v in row["pesi_spot_cash_incluso_pct"].items()))+"</p>")
+            for operation in row["operazioni_simulate"]:
+                sim=operation["simulazione"]
+                parts.append("<p>"+esc(sim["lato"]+" "+operation["token"]+" · "+sim["input_richiesto"]+" "+sim["valuta_input"]
+                    +" → "+sim["output_netto_ipotetico"]+" "+sim["valuta_output"]+" · "+", ".join(operation["percorso"]["mercati_sottostanti"]))+"</p>")
+    parts.append("<p>"+esc(view["limite"])+"</p></details>")
+    return "".join(parts)
+
+
 def validate_proposal(proposal, bundle, *, now=None):
     context = read_context(bundle, now=now)
-    if not isinstance(proposal, dict) or proposal.get("schema") != SCHEMA_PROPOSAL:
-        raise BridgeError("Schema proposta sconosciuto")
-    if set(proposal) != PROPOSAL_FIELDS:
-        raise BridgeError("Contratto proposta non chiuso")
+    if not proposal_shape(proposal):
+        raise BridgeError("Contratto proposta non chiuso o schema sconosciuto")
     if proposal.get("snapshot_id") != context["snapshot_id"]:
         raise BridgeError("Fotografia proposta non attribuibile")
     if proposal.get("snapshot_utc") != context["snapshot_utc"]:
@@ -1233,6 +1739,10 @@ def validate_proposal(proposal, bundle, *, now=None):
     parent = proposal.get("sostituisce_sha256")
     if parent is not None and (not isinstance(parent, str) or not HEX.fullmatch(parent)):
         raise BridgeError("Riferimento revisione non valido")
+    if proposal["schema"]==SCHEMA_PROSPECTIVE:
+        # Validate at creation, not the current read, so historical proposals
+        # remain readable without pretending their data are current.
+        prospective_comparison(proposal,bundle,context=read_context(bundle,now=created))
     return proposal
 
 

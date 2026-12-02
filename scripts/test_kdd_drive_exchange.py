@@ -32,6 +32,409 @@ class DriveUIHandoffTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def _prospective_fixture(self, moment, *, prices=(1.,2000.), quantities=("4.20","1.0"), missing=()):
+        """Real packet producer on invented, independently timestamped balances."""
+        f=self.original.fixture
+        iso=moment.isoformat(timespec="seconds")
+        f.portfolio["data_ora_saldo_privato_utc"]=iso
+        f.portfolio["fonte_quantita"]="Kraken BalanceEx API privata SOLA LETTURA, "+iso
+        f.portfolio["posizioni"]=[]
+        f.report["posizioni"]=[]
+        f.snapshot["markets"]={}
+        f.snapshot["rilevazione_utc"]=iso
+        f.snapshot["trends"]={}
+        f.dossier={"kraken_istantanea_utc":iso}
+        f.report["rilevazione_utc"]=iso
+        f.report["saldo_stato"]={"ultimo_tentativo":"RIUSCITO","origine":"KRAKEN_BALANCEEX","acquisizione_saldo_utc":iso}
+        total=0.
+        for token,qty,price,key in zip(("ADA","ETH"),quantities,prices,("ADAEUR","XETHZEUR")):
+            if token in missing:continue
+            f.portfolio["posizioni"].append({"token":token,"quantita":qty,"disponibile_spot":qty,"costo_medio_eur":None})
+            f.snapshot["markets"][token]={"token":token,"pair":token+"/EUR","pair_key":key,"prezzo_eur":price}
+            value=float(qty)*price;total+=value
+            f.report["posizioni"].append({"token":token,"quantita":qty,"prezzo_eur":price,"valore_eur":value,
+                "pl_non_realizzato_eur":None,"decisione":"NESSUNA DECISIONE","note":[]})
+        f.report["totale_stimato_eur"]=total
+        f.report["totale_parziale"]=False
+        f.report["stato_totale"]="COMPLETO"
+        f.report["posizioni_valorizzate"]=len(f.report["posizioni"])
+        f.report["posizioni_incomplete"]=0
+        f.report["fotografia_portafoglio_sha256"]=bridge.wallet.portfolio_identity(f.portfolio)
+        f.dump()
+        return bridge.prepare(f.root,now=moment,_fixture=True)
+
+    def _prospective_proposal(self,bundle,created):
+        old=copy.deepcopy(self.original.plan)
+        old.update(schema=bridge.SCHEMA_PROSPECTIVE,proposta_id="PROSP-1",
+                   snapshot_id=bundle["packet_sha256"],snapshot_utc=bundle["packet"]["rilevazione_kdd_utc"],
+                   creato_utc=created.isoformat(timespec="seconds"),
+                   scenario="Scenario quantitativo sintetico",scenario_alternativo="Conservazione sintetica",
+                   confronto_prospettico={"stato":"SIMULAZIONE","orizzonte_utc":(created+dt.timedelta(days=1)).isoformat(),
+                       "cash_eur_iniziale":"0","principale":{"variazioni_quantita":{"ADA":"-2"},"costo_eur_ipotetico":"0.10"},
+                       "alternativa":{"variazioni_quantita":{},"costo_eur_ipotetico":"0"}})
+        old["posizioni"]=old["posizioni"][:2]
+        old["posizioni"][0]["azione"]="ALLEGGERIRE"
+        return old
+
+    def _persist_bundle(self,bundle):
+        folder=bridge.private_directory(bridge.OUTBOX,create=True)
+        bridge.exclusive_json(folder,bridge.digest(bundle)+".json",bundle)
+
+    def test_kdd29_frozen_comparison_archived_decision_and_later_changed_wallet(self):
+        moment=fixtures.T
+        origin=self._prospective_fixture(moment)
+        proposal=self._prospective_proposal(origin,moment)
+        self._persist_bundle(origin)
+        contract=bridge.read_context(origin,now=moment)["contratto_proposta"]
+        self.assertEqual(contract["schema_raccomandato"],bridge.SCHEMA_PROSPECTIVE)
+        self.assertEqual(set(contract["campi"]),set(proposal))
+        self.assertEqual(set(contract["campi_posizione"]),set(proposal["posizioni"][0]))
+        view=bridge.prospective_comparison(proposal,origin)
+        self.assertEqual(view["capitale_iniziale_eur"],"2004.2")
+        self.assertEqual(view["scenari"]["principale"]["cash_eur_ipotetico"],"1.9")
+        self.assertEqual(view["scenari"]["principale"]["valore_iniziale_post_costi_eur"],"2004.1")
+        self.assertEqual(view["scenari"]["mantenimento"]["quantita"]["ADA"],"4.2")
+        version=exchange.receive(bridge.canonical(proposal))
+        self.assertIn("Confronto prospettico",exchange.render_page("TOKEN"))
+        self.assertEqual(bridge.load_archive(),{})
+        no_review=exchange.review_archived_proposal(version)
+        self.assertEqual(no_review["stato"],"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE")
+        later=self._prospective_fixture(moment+dt.timedelta(days=1),prices=(2.,1900.),quantities=("0.5","3"))
+        self._persist_bundle(later)
+        before=exchange.review_archived_proposal(version,later["packet_sha256"])
+        self.assertEqual(before["preregistrazione"],"NON_ATTESTATA")
+        self.assertEqual(before["scenari"]["mantenimento"]["valore_eur"],"1908.4")
+        self.assertEqual(before["scenari"]["principale"]["valore_eur"],"1906.3")
+        self.assertEqual(before["scenari"]["principale"]["differenza_vs_mantenimento_eur"],"-2.1")
+        self.assertEqual(before["esecuzione"],"NON_ATTESTATA")
+        # A real, explicitly dated synthetic human event, not an execution.
+        real_now=bridge.checked_now
+        with mock.patch.object(bridge,"checked_now",side_effect=lambda n:real_now(n if n is not None else moment+dt.timedelta(minutes=1))):
+            self.assertEqual(exchange.record_decision(bridge.canonical({"sha256":version,"stato":"RIFIUTATA","nota":"Prova sintetica"})),"INSERITO")
+        # Replace A, then recover the exact frozen A from the existing history.
+        next_prop=self._prospective_proposal(later,moment+dt.timedelta(days=1))
+        next_prop.update(proposta_id="PROSP-2",confronto_prospettico={"stato":"NON_CALCOLABILE","motivo":"Copertura di prova incompleta"})
+        self.assertNotEqual(exchange.receive(bridge.canonical(next_prop)),version)
+        self.assertEqual(exchange.proposal_history()[version],proposal)
+        result=exchange.review_archived_proposal(version,later["packet_sha256"])
+        self.assertEqual(result["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
+        self.assertEqual(result["decisione_precedente"]["stato"],"RIFIUTATA")
+        self.assertEqual(result["scenari"],before["scenari"])
+        self.assertEqual(len(exchange.decision_history()),1)
+        self.assertEqual(bridge.load_archive(),{})
+        missing=self._prospective_fixture(moment+dt.timedelta(days=2),missing=("ADA",))
+        self._persist_bundle(missing)
+        incomplete=exchange.review_archived_proposal(version,missing["packet_sha256"])
+        self.assertEqual(incomplete["stato"],"COPERTURA_INCOMPLETA")
+        self.assertEqual(incomplete["asset_non_comparabili"],["ADA"])
+        self.assertIsNone(incomplete["scenari"]["principale"]["valore_eur"])
+        self.assertIsNone(incomplete["scenari"]["principale"]["differenza_vs_mantenimento_eur"])
+        auto=exchange.review_archived_proposal(version)
+        self.assertEqual(auto["snapshot_successivo"],later["packet_sha256"])
+        self.assertEqual(auto["selezione_fotografia"],"PRIMA_FOTOGRAFIA_ARCHIVIATA_DOPO_ORIZZONTE")
+        self.assertEqual(auto["scenari"],result["scenari"])
+        page=exchange.review_html(version)
+        self.assertIn("1906.3",page)
+        self.assertIn("RIFIUTATA",page)
+        self.assertIn("solo prova",page)
+
+    def test_kdd29_bad_sizing_horizon_and_incomplete_origin_rejected(self):
+        origin=self._prospective_fixture(fixtures.T)
+        proposal=self._prospective_proposal(origin,fixtures.T)
+        for key,value in (("cash_eur_iniziale","1"),("orizzonte_utc",fixtures.T.isoformat()),
+                          ("principale",{"variazioni_quantita":{"ADA":"-5"},"costo_eur_ipotetico":"0"}),
+                          ("principale",{"variazioni_quantita":{"ADA":"2"},"costo_eur_ipotetico":"0"}),
+                          ("principale",{"variazioni_quantita":{"ADA":"-2","ETH":"1"},"costo_eur_ipotetico":"0"}),
+                          ("alternativa",{"variazioni_quantita":{"SOL":"1"},"costo_eur_ipotetico":"0"})):
+            with self.subTest(key=key,value=value):
+                bad=copy.deepcopy(proposal);bad["confronto_prospettico"][key]=value
+                with self.assertRaises(bridge.BridgeError):bridge.validate_proposal(bad,origin,now=fixtures.T)
+        bad=copy.deepcopy(proposal)
+        bad["confronto_prospettico"]["alternativa"]=copy.deepcopy(bad["confronto_prospettico"]["principale"])
+        with self.assertRaisesRegex(bridge.BridgeError,"Alternativa identica"):bridge.validate_proposal(bad,origin,now=fixtures.T)
+        partial=self.original.bundle
+        partial_plan=copy.deepcopy(self.original.plan);partial_plan.update(schema=bridge.SCHEMA_PROSPECTIVE,
+            confronto_prospettico=copy.deepcopy(proposal["confronto_prospettico"]))
+        with self.assertRaisesRegex(bridge.BridgeError,"integralmente"):bridge.validate_proposal(partial_plan,partial,now=fixtures.T)
+        partial_plan["confronto_prospettico"]={"stato":"NON_CALCOLABILE","motivo":"Prezzo SXT assente"}
+        bridge.validate_proposal(partial_plan,partial,now=fixtures.T)
+        self.assertIn("Prezzo SXT assente",bridge.prospective_html(partial_plan,partial))
+        # Neither an old V001 nor a declared data gap receives fabricated metrics.
+        self.assertEqual(bridge.prospective_comparison(self.original.plan,partial)["stato"],"NON_PREDEFINITO_SCHEMA_STORICO")
+
+
+    def test_kdd91_external_usdc_funding_and_real_sqlite_review(self):
+        """Real refresh, native book producer, packet, proposal archive and
+        monitor worker; only synthetic upstream responses and an isolated root.
+        The later wallet/shortlist do not include the original opportunities.
+        """
+        import contextlib
+        from decimal import Decimal
+        import decision_desk as desk
+        import dossier_trade as dossier
+        import mercati_spot
+        import binance_reference
+        import verifica_piani
+        import studio_delta
+        from scripts import kdd27_runtime as runtime
+        origin_time=fixtures.T-dt.timedelta(days=400)
+        horizon=origin_time+dt.timedelta(days=366)
+        f=self.original.fixture
+        pairs={key:{"wsname":name,"altname":key,"status":"online"}
+               for key,name in {"ADAUSDC":"ADA/USDC","ETHEUR":"ETH/EUR",
+                                "SOLUSDC":"SOL/USDC","BTCUSDC":"BTC/USDC",
+                                "USDCZEUR":"USDC/EUR","AVAXEUR":"AVAX/EUR"}.items()}
+        monitor_root=f.root/"monitor"
+        def refresh_at(moment, *, later=False, missing_x=False, after=False, euros="0", usdc="200"):
+            iso=moment.isoformat(timespec="seconds")
+            # A=100, B=50, 200 USDC initially; later, entirely different Z.
+            roster=[("AVAX","1")] if later else [("ADA","100"),("ETH","50")]
+            f.portfolio["posizioni"]=[{"token":t,"quantita":q,"disponibile_spot":q,
+                                      "costo_medio_eur":None} for t,q in roster]
+            f.portfolio["data_ora_saldo_privato_utc"]=iso
+            f.portfolio["fonte_quantita"]="Kraken BalanceEx API privata SOLA LETTURA, "+iso
+            f.portfolio["liquidita_spot_api"]={t:{"saldo":"0","disponibile":"0"} for t in ("EUR","USD","USDC","EURC")}
+            if not later:
+                f.portfolio["liquidita_spot_api"]["USDC"]={"saldo":usdc,"disponibile":usdc}
+                f.portfolio["liquidita_spot_api"]["EUR"]={"saldo":euros,"disponibile":euros}
+            f.dossier={"kraken_istantanea_utc":iso}
+            f.dump()
+            prices={"ADAUSDC":15 if later else 10,"ETHEUR":18 if later else 20,
+                    "SOLUSDC":7.5 if later else 4,"BTCUSDC":100,
+                    "USDCZEUR":0.8 if later else 0.9,"AVAXEUR":12}
+            if after:prices["SOLUSDC"]=100
+            if missing_x:prices.pop("SOLUSDC")
+            # Ensure origin scanner admits X, and later shortlist does not.
+            def tick(k,v):
+                vol=1000000 if (k==("AVAXEUR" if later else "SOLUSDC")) else 1
+                return {"a":[str(v)],"b":[str(v)],"c":[str(v)],"o":str(v),
+                        "v":["1",str(vol)],"p":[str(v),str(v)],"h":[str(v),str(v)],
+                        "l":[str(v),str(v)]}
+            def fetch(endpoint,**kw):
+                if endpoint=="AssetPairs":return pairs
+                if endpoint=="Ticker":return {k:tick(k,v) for k,v in prices.items()}
+                key=kw["pair"]
+                if endpoint=="Depth":
+                    v=prices[key];return {key:{"bids":[[str(v),"10000",1]],"asks":[[str(v),"10000",1]]}}
+                if endpoint=="OHLC":
+                    seconds=kw["interval"]*60;last=int(moment.timestamp())//seconds*seconds
+                    v=prices[key];bars=[]
+                    for i in range(81):
+                        c=v*(0.95+0.0005*i)
+                        bars.append([last-(80-i)*seconds,c,c*1.001,c*.999,c,c,10+i%3,1])
+                    return {key:bars,"last":last}
+                raise AssertionError("Unexpected external request "+endpoint)
+            with contextlib.ExitStack() as stack:
+                for obj,key,value in (
+                    (desk,"DIR",f.root),(desk,"NOW",mock.Mock(return_value=moment)),
+                    (desk,"kraken",mock.Mock(side_effect=fetch)),
+                    (desk,"aggiorna_saldo_sola_lettura",mock.Mock(return_value={"stato":"RIUSCITO","controllato_utc":iso})),
+                    (desk,"fetch_feed",mock.Mock(return_value=([],None))),
+                    (desk.piano_gpt,"load",mock.Mock(return_value=None)),
+                    (verifica_piani,"safe_check",mock.Mock(return_value={"stato":"NESSUN_PIANO"})),
+                    (studio_delta,"safe_verify",mock.Mock(return_value={"stato":"NESSUN_ESPERIMENTO"})),
+                    (binance_reference,"collect",mock.Mock(return_value={"status":"NON_DISPONIBILE","tokens":[]})),
+                    (desk.time,"sleep",mock.Mock()),
+                ):
+                    stack.enter_context(mock.patch.object(obj,key,value))
+                if later:
+                    db=runtime.Store(monitor_root)
+                    # Real worker persists the real public producer's result.
+                    archived=db.run_manual_monitor(runtime.real_monitor_worker,moment)
+                    self.assertEqual(archived["status"],"MANUALE")
+                    self.assertFalse(db.latest()["payload"]["dossier_prodotto"])
+                    return archived
+                source=desk.refresh(prepare_dossier=False)
+                self.assertIn("SOL",[r["token"] for r in source["schede_v02"]])
+                funding=dossier.liquidabilita_usdc_book(dict(source,_verified_asset_pairs=pairs),
+                            f.portfolio,saldo_recente=True,kraken_client=fetch)
+                desk.save("dossier_multifonte.json",{"kraken_istantanea_utc":iso,
+                      "fotografia_portafoglio_sha256":desk.fotografia_portafoglio_sha256(f.portfolio),
+                      "profondita_book_pubblica":funding})
+                return bridge.prepare(f.root,now=moment,_fixture=True)
+        origin=refresh_at(origin_time)
+        self._persist_bundle(origin)
+        original=self.original.bundle
+        self.original.bundle=origin
+        proposal=self.original.proposal()
+        self.original.bundle=original
+        proposal.update(schema=bridge.SCHEMA_PROSPECTIVE,proposta_id="KDD91-EXTERNAL",
+                        creato_utc=origin_time.isoformat(),scenario="USDC diretti",
+                        scenario_alternativo="Finanziamento con vendita ADA",
+                        confronto_prospettico={"stato":"SIMULAZIONE_USDC","orizzonte_utc":horizon.isoformat(),
+                            "scenari":{"principale":{"operazioni":[{"token":"SOL","lato":"buy","input":"100","fee_rates":["0.01"]}]},
+                                       "alternativa":{"operazioni":[{"token":"ADA","lato":"sell","input":"10","fee_rates":["0.01"]},
+                                                                   {"token":"SOL","lato":"buy","input":"100","fee_rates":["0.01"]}]}}})
+        bridge.validate_proposal(proposal,origin,now=origin_time)
+        comp=bridge.prospective_comparison(proposal,origin)
+        self.assertEqual(comp["capitale_iniziale_eur"],"2080")
+        self.assertEqual(comp["scenari"]["principale"]["quantita"]["SOL"],"24.75")
+        self.assertEqual(comp["scenari"]["principale"]["liquidita_per_valuta"]["USDC"],"100")
+        self.assertEqual(comp["scenari"]["alternativa"]["liquidita_per_valuta"]["USDC"],"199")
+        self.assertEqual(comp["scenari"]["principale"]["costo_eur_ipotetico"],"0.9")
+        self.assertEqual(comp["scenari"]["alternativa"]["costo_eur_ipotetico"],"1.8")
+        self.assertEqual(comp["scenari"]["principale"]["valore_iniziale_post_costi_eur"],"2079.1")
+        self.assertEqual(comp["scenari"]["alternativa"]["valore_iniziale_post_costi_eur"],"2078.2")
+        version=exchange.receive(bridge.canonical(proposal))
+        real_now=bridge.checked_now
+        with mock.patch.object(bridge,"checked_now",side_effect=lambda n:real_now(n if n is not None else origin_time+dt.timedelta(minutes=1))):
+            self.assertEqual(exchange.record_decision(bridge.canonical({"sha256":version,"stato":"RIFIUTATA","nota":"Prova sintetica"})),"INSERITO")
+        # Supersede the rejected version while retaining its exact original.
+        newer=copy.deepcopy(proposal);newer.update(proposta_id="KDD91-SUCCESSIVA",
+            creato_utc=(origin_time+dt.timedelta(minutes=2)).isoformat(),
+            confronto_prospettico={"stato":"NON_CALCOLABILE","motivo":"Nuova valutazione qualitativa"})
+        self.assertNotEqual(exchange.receive(bridge.canonical(newer)),version)
+        self.assertEqual(exchange.proposal_history()[version],proposal)
+        with mock.patch.object(runtime,"private_root",return_value=monitor_root):
+            self.assertEqual(exchange.review_archived_proposal(version,now=horizon)["stato"],"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE")
+            refresh_at(horizon,later=True)
+            refresh_at(horizon+dt.timedelta(days=1),later=True,after=True)
+            result=exchange.review_archived_proposal(version,now=horizon+dt.timedelta(days=2))
+        self.assertEqual(result["stato"],"OSSERVAZIONE_DOPO_ORIZZONTE")
+        self.assertEqual(result["fonte_osservazione"]["famiglia"],runtime.MONITOR_JOB)
+        self.assertEqual(result["ritardo_orizzonte_secondi"],0)
+        self.assertEqual(result["decisione_precedente"]["stato"],"RIFIUTATA")
+        self.assertEqual(result["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
+        values={k:v["valore_eur"] for k,v in result["scenari"].items()}
+        self.assertEqual(values,{"mantenimento":"2260","principale":"2328.5","alternativa":"2287.7"})
+        self.assertEqual(result["esecuzione"],"NON_ATTESTATA")
+        # The alternative with no X must still be calculable when X is absent,
+        # but no opportunity counterfactual may fabricate its mark.
+        observation=runtime.review_observations(horizon,horizon+dt.timedelta(days=2),root=monitor_root)[0]
+        bad=copy.deepcopy(observation["quotazioni"])
+        bad["righe"]=[r for r in bad["righe"] if r["token"]!="SOL"]
+        incomplete=bridge.review_economic_observation(proposal,comp,bad,
+            observed_utc=observation["osservato_utc"],observation_id=observation["observation_id"],
+            now=horizon+dt.timedelta(days=2))
+        self.assertEqual(incomplete["stato"],"COPERTURA_INCOMPLETA")
+        self.assertEqual(incomplete["scenari"]["mantenimento"]["valore_eur"],"2260")
+        self.assertIsNone(incomplete["scenari"]["principale"]["valore_eur"])
+        for bad_amount in ("201","10000000"):
+            bad_proposal=copy.deepcopy(proposal)
+            bad_proposal["confronto_prospettico"]["scenari"]["principale"]["operazioni"][0]["input"]=bad_amount
+            with self.assertRaises(bridge.BridgeError):
+                bridge.validate_proposal(bad_proposal,origin,now=origin_time)
+
+
+        # Real conversion from a separately observed EUR balance (inverse
+        # native USDC/EUR book), rather than treating EUR and USDC as equal.
+        converted=refresh_at(origin_time+dt.timedelta(days=1),euros="90",usdc="0")
+        test_proposal=copy.deepcopy(proposal)
+        test_proposal.update(snapshot_id=converted["packet_sha256"],
+            snapshot_utc=converted["packet"]["rilevazione_kdd_utc"],
+            creato_utc=converted["packet"]["generato_utc"])
+        test_proposal["confronto_prospettico"]["scenari"]={
+            "principale":{"operazioni":[{"token":"EUR","lato":"sell","input":"90","fee_rates":["0"]},
+                                        {"token":"SOL","lato":"buy","input":"100","fee_rates":["0.01"]}]},
+            "alternativa":{"operazioni":[]},
+            "altra":{"operazioni":[{"token":"ADA","lato":"sell","input":"10","fee_rates":["0.01"]},
+                                   {"token":"SOL","lato":"buy","input":"99","fee_rates":["0.01"]}]}}
+        # Fixture price is 0.9 EUR per USDC, so conversion yields exactly 100.
+        bridge.validate_proposal(test_proposal,converted,now=origin_time+dt.timedelta(days=1))
+        c=bridge.prospective_comparison(test_proposal,converted)
+        self.assertEqual(c["capitale_iniziale_eur"],"1990")
+        self.assertEqual(c["scenari"]["principale"]["quantita"]["SOL"],"24.75")
+        self.assertEqual(c["scenari"]["principale"]["liquidita_per_valuta"]["EUR"],"0")
+        self.assertEqual(c["scenari"]["principale"]["liquidita_per_valuta"]["USDC"],"0")
+        self.assertEqual(c["scenari"]["mantenimento"]["liquidita_per_valuta"]["EUR"],"90")
+        self.assertEqual(c["scenari"]["altra"]["liquidita_per_valuta"]["EUR"],"90")
+        self.assertEqual(c["scenari"]["altra"]["liquidita_per_valuta"]["USDC"],"0")
+
+        # Mutations remain rejected by the ordinary bridge, even when the
+        # attacker recomputes the local packet digest.
+        def variant(change):
+            b=copy.deepcopy(origin);change(b["packet"])
+            b["packet_sha256"]=bridge.digest(b["packet"])
+            p=copy.deepcopy(proposal);p["snapshot_id"]=b["packet_sha256"]
+            return p,b
+        def stale_book(pkt):
+            candidate=next(r for r in pkt["opportunita_esterne_scanner"] if r["token"]=="SOL")
+            sample=candidate["book_usdc_candidato"]
+            stale=(origin_time-dt.timedelta(minutes=6)).isoformat()
+            sample["osservato_utc"]=stale;sample["orari_book_utc"]=[stale]
+        def mismatched_book(pkt):
+            candidate=next(r for r in pkt["opportunita_esterne_scanner"] if r["token"]=="SOL")
+            candidate["book_usdc_candidato"]["percorso"]["pair_keys"]=["ADAUSDC"]
+        def no_fx(pkt):
+            del pkt["quotazioni_riesame"]["fx"]["USDC"]
+        def duplicate_identity(pkt):
+            r=next(r for r in pkt["quotazioni_riesame"]["righe"] if r["token"]=="SOL")
+            pkt["quotazioni_riesame"]["righe"].append(dict(r,pair_key="OTHERKEY"))
+        def unavailable_cash(pkt):
+            pkt["patrimonio"]["liquidita_spot"]["USDC"]["disponibile"]="99"
+        def missing_book(pkt):
+            candidate=next(r for r in pkt["opportunita_esterne_scanner"] if r["token"]=="SOL")
+            candidate.pop("book_usdc_candidato")
+        for mutation in (stale_book,mismatched_book,no_fx,duplicate_identity,unavailable_cash,missing_book):
+            with self.subTest(mutation=mutation.__name__):
+                p,b=variant(mutation)
+                with self.assertRaises(bridge.BridgeError):
+                    bridge.validate_proposal(p,b,now=origin_time)
+        # A first observation lacking X must never be replaced by a later,
+        # more convenient observation that covers it.
+        monitor_root=f.root/"monitor_incomplete"
+        refresh_at(horizon,later=True,missing_x=True)
+        refresh_at(horizon+dt.timedelta(days=1),later=True,after=True)
+        with mock.patch.object(runtime,"private_root",return_value=monitor_root):
+            r=exchange.review_archived_proposal(version,now=horizon+dt.timedelta(days=2))
+            self.assertEqual(r["stato"],"COPERTURA_INCOMPLETA")
+            self.assertEqual(r["ritardo_orizzonte_secondi"],0)
+            self.assertEqual(r["scenari"]["mantenimento"]["valore_eur"],"2260")
+            self.assertIsNone(r["scenari"]["principale"]["valore_eur"])
+            # Review in the original UI exposes the source rather than a new
+            # price or an execution claim.
+            with mock.patch.object(bridge,"checked_now",side_effect=lambda n:real_now(n if n is not None else horizon+dt.timedelta(days=2))):
+                page=exchange.review_html(version)
+            self.assertIn("Fonte osservazione",page)
+            self.assertIn("RIFIUTATA",page)
+            self.assertIn("non calcolabile",page)
+
+    def test_kdd25_current_proposal_first_and_one_archive_mobile(self):
+        import serve
+        moment=dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        origin=self._prospective_fixture(moment)
+        proposal=self._prospective_proposal(origin,moment)
+        self._persist_bundle(origin)
+        version=exchange.receive(bridge.canonical(proposal))
+        source="<html><body><header><h1>KDD</h1></header><h2>1 · Decisioni e posizioni</h2><p>ORIGINALE</p><h2>2 · Candidati da valutare</h2><h2>3 · Macroeconomia e geopolitica</h2></body></html>"
+        with mock.patch.object(serve.desk,"DIR",self.original.fixture.root):
+            page=serve.with_controls(source)
+            self.assertEqual(page.count("id='kdd-featured-proposal'"),1)
+            self.assertEqual(page.count("id='kdd-gpt-patrimonio'"),1)
+            self.assertEqual(page.count("Scenario quantitativo sintetico"),1)
+            self.assertLess(page.index("id='kdd-featured-proposal'"),page.index("id='kdd-mobile-overview'"))
+            self.assertIn("NON APPROVATA",page)
+            self.assertIn("Confronto prospettico · solo prova",page)
+            self.assertIn("ORIGINALE",page)
+            import http.client,threading
+            from http.server import ThreadingHTTPServer
+            server=ThreadingHTTPServer(("127.0.0.1",0),serve.Handler)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=5)
+                conn.request("GET","/gpt/riesame?versione="+version,headers={"Host":"127.0.0.1:8765"})
+                response=conn.getresponse();body=response.read().decode();conn.close()
+                self.assertEqual(response.status,200)
+                self.assertIn("NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE",body)
+            finally:
+                server.shutdown();server.server_close();thread.join(timeout=3)
+            report=self.original.fixture.report
+            report["saldo_stato"]["acquisizione_saldo_utc"]=(moment-dt.timedelta(hours=2)).isoformat()
+            self.original.fixture.dump()
+            stale=serve.with_controls(source)
+            self.assertNotIn("id='kdd-featured-proposal'",stale)
+            self.assertNotIn("ipotesi GPT ALLEGGERIRE",stale)
+            self.assertIn("Proposta prospettica non attuale",stale)
+            report["saldo_stato"]["acquisizione_saldo_utc"]=moment.isoformat(timespec="seconds")
+            self.original.fixture.dump()
+            # A recorded refusal changes deliberation, not origin/price.
+            exchange.record_decision(bridge.canonical({"sha256":version,"stato":"RINVIATA","nota":"Prova sintetica"}))
+            page=serve.with_controls(source)
+            self.assertNotIn("id='kdd-featured-proposal'",page)
+            self.assertEqual(page.count("id='kdd-gpt-patrimonio'"),1)
+            self.assertIn("Proposta GPT · RINVIATA",page)
+            self.assertIn("ORIGINALE",page)
+
     def test_gpt_drive_roundtrip_with_persisted_original_and_manual_consent(self):
         with mock.patch.object(bridge,"prepare",return_value=self.original.bundle):
             exported=exchange.prepare_export()

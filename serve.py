@@ -293,6 +293,7 @@ def decision_home():
     # Read historical proposals without equating reception, approval and execution.
     proposal, proposal_state, proposal_sha, events = None, "ASSENTE", None, []
     proposal_bundle, author_events, author_ambiguous = None, [], False
+    approved = None
     legacy_sync_error = sync_private_error = sync_validation_error = None
     try:
         from scripts import kdd_drive_exchange as exchange
@@ -379,6 +380,9 @@ def decision_home():
         blocks.append("<p role='status'>STOP VALIDAZIONE: "
                       + esc(sync_validation_error) + "</p>")
 
+    archive_html=exchange.bridge.approved_html(verified_records=approved) if approved is not None else (
+        "<section id='kdd-gpt-patrimonio'><h2>Proposte patrimoniali GPT</h2>"
+        " <p>Archivio GPT temporaneamente non verificabile: STOP. Archivio non verificabile. Nessuna proposta è stata certificata.</p></section>")
     if report is None:
         blocks.append("<p>Proposta GPT: " + esc(proposal_state) +
                       ". <a href='/gpt'>Apri il ponte e l'archivio</a>.</p>")
@@ -394,6 +398,7 @@ def decision_home():
                                       for row in proposal["posizioni"] if isinstance(row, dict)) +
                               "</details>")
         blocks.append(author_history)
+        blocks.append("<details id='kdd-historical-proposals'><summary>Storico prove e proposte</summary>"+archive_html+"</details>")
         return "".join(blocks) + "</section>"
 
     try:
@@ -527,8 +532,32 @@ def decision_home():
 
     # Keep the full proposal, event timeline, versions and rejection details,
     # but do not lead the mobile home with historical synthetic material.
-    historical_proposals = "".join(blocks[historical_start:])
+    proposal_base_recent=False
+    if proposal_current and not sync_private_error and not sync_validation_error and not legacy_sync_error:
+        try:
+            proof=exchange.bridge.read_context(proposal_bundle,now=now)
+            proposal_base_recent=(proof["mercato"]["stato"]==proof["saldo"]["stato"]=="RECENTE"
+                               and balance_fresh=="RECENTE"
+                               and exchange.bridge.instant(balance_time)==exchange.bridge.instant(
+                                   proposal_bundle["packet"]["saldo"]["ultima_acquisizione_utc"]))
+        except Exception:
+            proposal_base_recent=False
+    if (proposal_current and proposal.get("schema")==exchange.bridge.SCHEMA_PROSPECTIVE
+            and not proposal_base_recent):
+        proposal_current=False
+        blocks.append("<p role='status'>Proposta prospettica non attuale: saldo, mercato o ricezione da verificare.</p>")
+    proposal_featured=(proposal_current and proposal_base_recent
+                       and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE")
+    current_article="".join(blocks[historical_start:]) if proposal_featured else ""
+    if proposal_featured:
+        current_article+=exchange.bridge.prospective_html(proposal,proposal_bundle)
+    historical_proposals = ("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
     del blocks[historical_start:]
+    if proposal_featured:
+        # Keep the actual original article only here; the late GPT section
+        # below links to it without another copy of the scenario.
+        blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"
+            "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>"+current_article+"</section>")
 
     # Pair provenance belongs to the same completed snapshot and wallet digest.
     dossier = None
@@ -741,7 +770,9 @@ def decision_home():
     blocks.append("<p><a href='/mercati/spot'>Esplora il catalogo completo Kraken Spot</a>"
                   " · <a href='/gpt'>Discuti le ipotesi in ChatGPT e consulta decisioni/storico</a>.</p>")
     blocks.append("<section id='kdd-gpt-current'><h3>GPT e decisioni</h3>")
-    if proposal_current:
+    if proposal_featured:
+        blocks.append("<p><a href='#kdd-featured-proposal'>Torna alla proposta corrente</a>.</p>")
+    elif proposal_current:
         blocks.append("<p><strong>Proposta GPT attuale riconciliata</strong> · " +
                       esc(proposal_state) + " · " +
                       esc(proposal.get("scenario", "")) +
@@ -900,43 +931,25 @@ def with_controls(page: str, result: str = "") -> str:
                      "<a href='http://127.0.0.1:8765/'>cruscotto locale aggiornabile</a> "
                      "(richiede Termux attivo).</p>")
     page = page.replace(static_notice, "", 1)
-    # The bridge is nonessential to the home: an unreadable archive must never
-    # take Spot navigation, wallet report or refresh controls offline.
-    try:
-        # Delay optional bridge import: malformed or unavailable G2 code cannot
-        # prevent localhost Spot dashboard from starting.
-        from scripts import kdd_bridge_g2 as bridge_g2
-        from scripts import kdd_drive_exchange as exchange
-        portfolio_proposals = bridge_g2.approved_html(
-            verified_records=exchange._checked_approvals())
-    except Exception:
-        portfolio_proposals = ("<section id='kdd-gpt-patrimonio' role='status'>"
-                               "<h2>Proposte patrimoniali GPT</h2>"
-                               "<p>Archivio GPT temporaneamente non verificabile: STOP. "
-                               "Archivio non verificabile. "
-                               "Nessuna proposta è stata certificata.</p></section>")
     try:
         decision_panel = decision_home()
     except Exception:
         # Never let this optional overlay prevent the intact original home from loading.
         decision_panel = ("<section id='kdd-decisioni' role='status'><h2>Quadro decisionale</h2>"
                           "<p>Riepilogo aggiunto non disponibile. "
-                          "Patrimonio originale, Spot, grafici e aggiornamento restano accessibili.</p></section>")
+                          "Patrimonio originale, Spot, grafici e aggiornamento restano accessibili. Archivio GPT temporaneamente non verificabile: STOP. <a href='/gpt'>Archivio GPT</a>.</p></section>")
     if target not in page:
         # Unexpected legacy markup: do not discard the original HTML/navigation.
-        return page.replace("</body>", toolbar + js + decision_panel + portfolio_proposals + "</body>", 1)
+        return page.replace("</body>", toolbar + js + decision_panel + "</body>", 1)
     before, after = page.split(target, 1)
     if "</header>" not in before:
-        return before + toolbar + js + decision_panel + portfolio_proposals + target + after
+        return before + toolbar + js + decision_panel + target + after
     header, legacy = before.split("</header>", 1)
     # Keep existing Spot plan and archives intact but secondary. Their script
     # freshness callbacks continue running; no archive or contract is rewritten.
     old_spot = ("<details id='kdd-legacy-spot'><summary>Apri precedenti piani Spot "
                 "singolo-token e verifiche storiche</summary>" + legacy +
                 "</details>")
-    portfolio = portfolio_proposals
-    archive = ("<details id='kdd-approved-archive'><summary>Apri archivio proposte "
-               "patrimoniali approvate</summary>" + portfolio + "</details>")
     part2 = "<h2>2 · Candidati da valutare</h2>"
     part3 = "<h2>3 · Macroeconomia e geopolitica</h2>"
     if part2 in after and part3 in after:
@@ -953,7 +966,7 @@ def with_controls(page: str, result: str = "") -> str:
         # by unverified text boundaries.
         diagnostics = target + after
     return (header + "</header>" + toolbar + js + decision_panel +
-            old_spot + archive + diagnostics)
+            old_spot + diagnostics)
 
 
 def load_sui_chart(timeframe, public_kraken=None):
@@ -1512,6 +1525,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self.check_host():
             return
         url = urllib.parse.urlsplit(self.path)
+        if url.path == "/gpt/riesame":
+            query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
+            version=query.get("versione",[])
+            if set(query)!={"versione"} or len(version)!=1 or not re.fullmatch(r"[0-9a-f]{64}",version[0]):
+                self.send_html(400,"<h1>Versione non valida</h1>")
+                return
+            try:
+                from scripts import kdd_drive_exchange as exchange
+                self.send_html(200,exchange.review_html(version[0]))
+            except Exception:
+                self.send_html(503,"<h1>Riesame non verificabile</h1><p><a href='/gpt'>Torna all'archivio</a></p>")
+            return
         if url.path == "/gpt":
             try:
                 from scripts import kdd_drive_exchange as exchange
