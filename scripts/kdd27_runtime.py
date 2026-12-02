@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import time
@@ -65,7 +66,7 @@ def private_root():
 
 
 
-def review_observations(horizon, now, *, root=None):
+def review_observations(horizon, now, *, root=None, required_tokens=None):
     """Read the existing SQLite archive, without enrolling jobs or writing.
     Selection uses the recorded actual ticker clock, not the current wallet.
     Return only the earliest observation(s), including missing mark coverage.
@@ -79,11 +80,14 @@ def review_observations(horizon, now, *, root=None):
     def parse(stamp):
         return instant(dt.datetime.fromisoformat(stamp))
     with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        families=(MONITOR_JOB,"DOSSIER_FRESHNESS","market_catalog")
+        if required_tokens is not None:families+=("ECONOMIC_EVIDENCE",)
+        placeholders=",".join("?" for _ in families)
         sql=("SELECT observation_id, run_id, family, observed_at, received_at, sha256, payload_z "
-             "FROM observations WHERE state='OSSERVATO' AND family IN (?,?,?) "
+             "FROM observations WHERE state='OSSERVATO' AND family IN ("+placeholders+") "
              "AND observed_at>=? AND observed_at<? ORDER BY observed_at,observation_id")
         for uid,run_id,family,observed_at,received_at,digest,compressed in c.execute(
-                sql,(MONITOR_JOB,"DOSSIER_FRESHNESS","market_catalog",
+                sql,(*families,
                      horizon.isoformat(timespec="seconds"),(now+dt.timedelta(seconds=1)).isoformat(timespec="seconds"))):
             recorded=parse(observed_at)
             if recorded<horizon or recorded>now:continue
@@ -93,7 +97,18 @@ def review_observations(horizon, now, *, root=None):
             if sha(raw)!=digest or uid!=expected:
                 raise ValueError("CORRUZIONE_OSSERVAZIONE")
             obj=json.loads(raw)
-            if family==MONITOR_JOB:
+            if family=="ECONOMIC_EVIDENCE":
+                public=obj["pubblico"]
+                if (obj.get("request_id")!=run_id or public["ticker_utc"]!=observed_at
+                        or obj.get("schema")!="kdd_economic_evidence_v001"):
+                    raise ValueError("Identità osservazione economica")
+                # A selective acquisition for unrelated assets is not a
+                # pertinent observation of this frozen counterfactual basket.
+                if not set(required_tokens)<=set(public["richiesti"])|set(public["valutazione_richiesta"]):
+                    continue
+                snapshot={"rilevazione_utc":observed_at,"quotazioni_riesame":public["marks"],
+                          "orari_fonti":{"kraken_ticker_risposta_utc":observed_at}}
+            elif family==MONITOR_JOB:
                 if obj.get("schema")!="kdd27_monitor_observation_v001":
                     raise ValueError("Schema osservazione monitor")
                 snapshot=obj["snapshot"]
@@ -181,7 +196,8 @@ class Store:
                 last_429_utc TEXT NOT NULL, attempts INTEGER NOT NULL)""")
             columns={row[1] for row in c.execute("PRAGMA table_info(dossier_requests)")}
             for name in ("snapshot_id","manifest_sha","source_observation_id",
-                         "publication_state","quality_json","next_attempt_at"):
+                         "publication_state","quality_json","next_attempt_at",
+                         "request_kind","request_json","economic_sha"):
                 if name not in columns:
                     c.execute("ALTER TABLE dossier_requests ADD COLUMN "+name+" TEXT")
         os.chmod(self.path, 0o600)
@@ -489,15 +505,63 @@ class Store:
         timestamp = iso(now)
         with self.connection() as c:
             c.execute("BEGIN IMMEDIATE")
-            row = c.execute("SELECT status FROM dossier_requests WHERE request_id=?",
+            row = c.execute("SELECT status,request_kind FROM dossier_requests WHERE request_id=?",
                             (request_id,)).fetchone()
             if row:
+                if row[1] not in (None,"DOSSIER"):
+                    raise ValueError("Identificativo richiesta già associato")
                 c.commit()
                 return {"request_id": request_id, "status": row[0], "reused_id": True}
             c.execute("INSERT INTO dossier_requests(request_id,requested_at,status)"
                       " VALUES(?,?,'IN_ATTESA')", (request_id,timestamp))
             c.commit()
         return {"request_id": request_id, "status": "IN_ATTESA", "reused_id": False}
+
+    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None):
+        """Explicit request on the same queue and runner lock as the dossier."""
+        from scripts import kdd_wallet_packet_g0 as wallet
+        request_id = request_id or uuid.uuid4().hex
+        if (not isinstance(origin_snapshot_id,str) or not re.fullmatch(r"[a-f0-9]{64}",origin_snapshot_id)
+                or not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",request_id)
+                or not isinstance(tokens,list) or not 1<=len(tokens)<=40):
+            raise ValueError("Richiesta economica non valida")
+        requested=list(dict.fromkeys(wallet.canonical_wallet_alias(wallet.safe_symbol(t)) for t in tokens))
+        if not requested:
+            raise ValueError("Nessun asset richiesto")
+        payload=encode({"snapshot_origine":origin_snapshot_id,"tokens":requested}).decode()
+        with self.connection() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row=c.execute("SELECT status,request_kind,request_json FROM dossier_requests WHERE request_id=?",
+                          (request_id,)).fetchone()
+            if row:
+                if row[1:]!=("ECONOMIC",payload):
+                    raise ValueError("Identificativo richiesta già associato")
+                return {"request_id":request_id,"status":row[0],"reused_id":True}
+            c.execute("INSERT INTO dossier_requests(request_id,requested_at,status,request_kind,request_json)"
+                      " VALUES(?,?,'IN_ATTESA','ECONOMIC',?)",(request_id,iso(now),payload))
+            c.commit()
+        return {"request_id":request_id,"status":"IN_ATTESA","reused_id":False}
+
+    def record_economic_evidence(self, request_id, evidence):
+        """Immutable existing observation store; exact JSON hash used by proposals."""
+        from scripts import kdd_wallet_packet_g0 as wallet
+        moment=instant()
+        wallet.economic_evidence_at_read(evidence,moment,origin_snapshot_id=evidence["snapshot_origine"])
+        if evidence["request_id"]!=request_id:
+            raise ValueError("Evidenza di altra richiesta")
+        raw=encode(evidence);digest=sha(raw);stamp=evidence["pubblico"]["ticker_utc"]
+        uid=sha(encode([request_id,"ECONOMIC_EVIDENCE",stamp,digest]))
+        with self.connection() as c:
+            c.execute("BEGIN IMMEDIATE")
+            previous=c.execute("SELECT sha256 FROM observations WHERE run_id=? AND family='ECONOMIC_EVIDENCE'",
+                               (request_id,)).fetchall()
+            if previous and previous!=[(digest,)]:
+                raise ValueError("Richiesta economica già congelata")
+            c.execute("INSERT OR IGNORE INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
+                      (uid,request_id,"ECONOMIC_EVIDENCE",stamp,iso(moment),digest,
+                       sqlite3.Binary(zlib.compress(raw)),len(raw),"OSSERVATO"))
+            c.commit()
+        return {"sha256":digest,"observation_id":uid}
 
     def dossier_status(self, request_id=None, limit=20):
         with self.connection() as c:
@@ -527,7 +591,7 @@ class Store:
             for _ in range(limit):
                 with self.connection() as c:
                     c.execute("BEGIN IMMEDIATE")
-                    row = c.execute("SELECT request_id FROM dossier_requests WHERE"
+                    row = c.execute("SELECT request_id,request_kind FROM dossier_requests WHERE"
                                     " status='IN_ATTESA' ORDER BY requested_at LIMIT 1").fetchone()
                     if row is None:
                         c.commit()
@@ -540,6 +604,22 @@ class Store:
                     produced = producer(self, request_id, instant(now))
                     if not isinstance(produced, dict):
                         raise ValueError("Invalid dossier producer result")
+                    if row[1]=="ECONOMIC":
+                        if not all(produced.get(k) for k in ("economic_sha","snapshot_id","snapshot_time","source_observation_id","handoff_file")):
+                            raise ValueError("Provenienza economica incompleta")
+                        state=produced.get("economic_status","PARZIALE_LOCALE")
+                        if state not in ("PRONTO_LOCALE","PARZIALE_LOCALE"):
+                            raise ValueError("Stato economico non valido")
+                        with self.connection() as c:
+                            c.execute("UPDATE dossier_requests SET status=?,completed_at=?,"
+                                      "economic_sha=?,snapshot_id=?,snapshot_time=?,source_observation_id=?,"
+                                      "handoff_file=?,publication_state=?,metrics_json=? WHERE request_id=?",
+                                      (state,iso(),produced["economic_sha"],produced["snapshot_id"],produced["snapshot_time"],
+                                       produced["source_observation_id"],produced["handoff_file"],
+                                       produced.get("publication_state","NON_PREPARATO"),
+                                       encode(produced.get("metrics") or {}).decode(),request_id))
+                        results.append((request_id,state))
+                        continue
                     required = ("snapshot_sha","snapshot_time","snapshot_id",
                                 "manifest_sha","dossier_sha","source_observation_id")
                     if any(not produced.get(k) for k in required):
@@ -639,12 +719,81 @@ def real_dossier_producer(store, request_id, now):
     meter=Telemetry()
     try:
         with meter:
-            outcome=_real_dossier_producer(store,request_id,instant(now))
+            request=store.dossier_status(request_id)
+            if request and request[0].get("request_kind")=="ECONOMIC":
+                outcome=_real_economic_producer(store,request_id)
+            else:
+                outcome=_real_dossier_producer(store,request_id,instant(now))
     finally:
         if hasattr(meter,"ended_utc"):
             store.record_throttles(meter.report().get("rate_limited",[]))
     outcome["metrics"]=meter.report()
     return outcome
+
+
+def read_economic_evidence(*, digest=None, request_id=None, root=None):
+    """Recover immutable evidence without creating a store or changing timestamps."""
+    if (digest is None)==(request_id is None):
+        raise ValueError("Specificare un'identità economica")
+    if digest is not None and (not isinstance(digest,str) or not re.fullmatch(r"[a-f0-9]{64}",digest)):
+        raise ValueError("Impronta economica non valida")
+    if request_id is not None and (not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",request_id)):
+        raise ValueError("Richiesta economica non valida")
+    path=(Path(root) if root is not None else private_root())/"monitor.sqlite3"
+    if not path.exists():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Archivio monitor non verificabile")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        sql=("SELECT observation_id,run_id,observed_at,sha256,payload_z,payload_bytes"
+             " FROM observations WHERE family='ECONOMIC_EVIDENCE' AND state='OSSERVATO' AND ")
+        rows=c.execute(sql+("sha256=?" if digest is not None else "run_id=?"),
+                       (digest if digest is not None else request_id,)).fetchall()
+    if not rows:return None
+    if len(rows)!=1:raise ValueError("Evidenza economica ambigua")
+    uid,rid,stamp,stored,compressed,size=rows[0]
+    raw=zlib.decompress(compressed)
+    if len(raw)!=size or sha(raw)!=stored or uid!=sha(encode([rid,"ECONOMIC_EVIDENCE",stamp,stored])):
+        raise ValueError("Corruzione evidenza economica")
+    value=json.loads(raw)
+    if encode(value)!=raw or value.get("request_id")!=rid or value["pubblico"]["ticker_utc"]!=stamp:
+        raise ValueError("Provenienza evidenza economica incoerente")
+    return {"payload":value,"sha256":stored,"observation_id":uid}
+
+
+def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None):
+    import dossier_trade
+    from scripts import kdd_drive_exchange as exchange
+    from scripts import kdd_wallet_packet_g0 as wallet
+    clock=clock or instant
+    req=store.dossier_status(request_id)
+    if len(req)!=1 or req[0].get("request_kind")!="ECONOMIC":
+        raise ValueError("Richiesta economica non registrata")
+    spec=json.loads(req[0]["request_json"])
+    origin_id=spec["snapshot_origine"]
+    origin=exchange._find_origins({origin_id})[origin_id]
+    previous=read_economic_evidence(request_id=request_id,root=store.root)
+    if previous is None:
+        paused=store.active_pauses(clock()).get("kraken")
+        if paused:raise BudgetDeferred("KRAKEN_HTTP_429",retry_at=paused)
+        evidence=dossier_trade.acquire_economic_evidence(
+            origin_id,request_id,spec["tokens"],balance_fetch=balance_fetch,
+            kraken_client=kraken_client,clock=clock,pause=pause)
+        if exchange.bridge.instant(evidence["saldo"]["osservato_utc"])<exchange.bridge.instant(origin["packet"]["generato_utc"]):
+            raise ValueError("Acquisizione precedente all'origine")
+        previous=store.record_economic_evidence(request_id,evidence)
+    else:
+        evidence=previous["payload"]
+    view=wallet.economic_evidence_at_read(evidence,clock(),origin_snapshot_id=origin_id)
+    if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE"):
+        raise ValueError("Evidenza scaduta: nuova richiesta necessaria")
+    name=exchange.export_economic_evidence(evidence,clock=clock)
+    complete=(view["stato"]=="RECENTE" and all(s in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK")
+                                               for s in view["stati_book"].values()))
+    return {"economic_status":"PRONTO_LOCALE" if complete else "PARZIALE_LOCALE",
+            "economic_sha":previous["sha256"],"snapshot_id":origin_id,
+            "snapshot_time":view["ticker_utc"],"source_observation_id":previous["observation_id"],
+            "handoff_file":name,"publication_state":"PRONTO_FOLDER_SYNC_NON_ATTESTATO"}
 
 
 def _real_dossier_producer(store, request_id, now):

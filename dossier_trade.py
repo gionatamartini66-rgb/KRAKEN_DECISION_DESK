@@ -271,7 +271,7 @@ def global_context():
             "aggiornato_sorgente_utc":d.get("updated_at"), "copertura":"Mercato crypto aggregato CoinGecko, non liquidità Kraken."}
 
 
-def _observe_usdc_route(route, catalog, fetch, cache, output, clock, pause):
+def _observe_usdc_route(route, catalog, fetch, cache, output, clock, pause, *, cache_failures=False):
     """Reuse exact Depth identities and one sample per native leg per acquisition."""
     import mercati_spot
     keys, legs = route["pair_keys"], route["mercati_sottostanti"]
@@ -284,19 +284,26 @@ def _observe_usdc_route(route, catalog, fetch, cache, output, clock, pause):
             if output["richieste_depth"]:
                 pause(1)
             output["richieste_depth"] += 1
-            raw = fetch("Depth", pair=k, count=25)
-            book = mercati_spot.checked_depth(raw, k, leg, catalog)
-            cache[k] = (book, clock().isoformat(timespec="seconds"))
+            try:
+                raw = fetch("Depth", pair=k, count=25)
+                observed = clock().isoformat(timespec="seconds")
+                book = mercati_spot.checked_depth(raw, k, leg, catalog)
+                cache[k] = (book, observed)
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError, ArithmeticError, AttributeError):
+                if cache_failures:cache[k]=None
+                raise
+        if cache[k] is None:
+            raise ValueError("Gamba già richiesta, non verificata")
     books = [cache[k][0] for k in keys]
     times = [cache[k][1] for k in keys]
     return books, times
 
 
 def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=None,
-                                 clock=None, pause=None):
+                                 clock=None, pause=None, raise_on_catalog_error=False):
     """Explicit public acquisition, independent of dossier, shortlist and amounts.
 
-    Partial #92 producer: caller must persist evidence and bind current private
+    Public producer: caller must persist evidence and bind current private
     balances before a comparison. No account data, trade, or background task.
     """
     import costi_spot
@@ -340,7 +347,10 @@ def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=N
             {k: v for k, v in markets.items() if k in selected},
             rates, ticker_at, ticker_at)
         output["ticker_utc"] = ticker_at
+        output["riferimenti_valutazione"] = {
+            k: v["pair_key"] for k, v in markets.items() if k in selected}
     except (OSError, RuntimeError, TypeError, ValueError, KeyError, ArithmeticError, AttributeError) as exc:
+        if raise_on_catalog_error:raise
         output["motivo"] = type(exc).__name__
         output["righe"] = [{"token": t, "stato": "NON_VERIFICABILE"} for t in requested]
         output["terminato_utc"] = clock().isoformat(timespec="seconds")
@@ -367,7 +377,7 @@ def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=N
                 if route["tipo"] not in ("NATIVA", "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
                     continue
             books, times = _observe_usdc_route(route, catalog, fetch, cache,
-                                               output, clock, pause)
+                                               output, clock, pause, cache_failures=True)
             if route["tipo"] == "CAMBIO_NATIVO":
                 for book in books:
                     costi_spot._validated_cross_book(book)
@@ -393,6 +403,38 @@ def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=N
     output["stato"] = "OSSERVAZIONE_PUBBLICA_PARZIALE"
     return output
 
+
+
+def acquire_economic_evidence(origin_snapshot_id, request_id, tokens, *,
+                              balance_fetch=None, kraken_client=None, clock=None, pause=None):
+    """Acquire one explicit economic observation, without rewriting wallet/dossier."""
+    import re
+    from decimal import Decimal
+    import kraken_readonly
+    from scripts import kdd_wallet_packet_g0 as packet
+    clock = clock or desk.NOW
+    # Request validation precedes any private access.
+    if (not isinstance(origin_snapshot_id, str) or not re.fullmatch(r"[a-f0-9]{64}", origin_snapshot_id)
+            or not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", request_id)
+            or not isinstance(tokens, (list, tuple))
+            or any(not isinstance(t, str) or not packet.SYMBOL.fullmatch(t) for t in tokens)
+            or not tokens):
+        raise ValueError("Richiesta economica non valida")
+    try:
+        balance = packet.economic_balance_photo(
+            kraken_readonly.observe_balance(fetch=balance_fetch, clock=clock))
+    except SystemExit as exc:
+        raise ValueError("Saldo read-only non configurato o non verificabile") from exc
+    valuation = [t for t, r in balance["righe"].items()
+                 if t not in packet.CASH_CURRENCIES and Decimal(r["saldo"]) > 0]
+    public = acquire_requested_usdc_books(tokens, valuation_tokens=valuation,
+                                         kraken_client=kraken_client, clock=clock, pause=pause,
+                                         raise_on_catalog_error=True)
+    evidence = {"schema": packet.ECONOMIC_EVIDENCE_SCHEMA,
+                "snapshot_origine": origin_snapshot_id, "request_id": request_id,
+                "saldo": balance, "pubblico": public, "nessun_ordine": True}
+    packet.economic_evidence_at_read(evidence, clock(), origin_snapshot_id=origin_snapshot_id)
+    return evidence
 
 def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=None, max_calls=4):
     """Same four-request budget as the legacy capacity; shared FX acquired once."""

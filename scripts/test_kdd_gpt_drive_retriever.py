@@ -1066,5 +1066,244 @@ class ConnectorCaptureTests(unittest.TestCase):
                     self.assertEqual(result["contesto_kdd"]["schema"], "kdd_gpt_read_context_v001")
 
 
+
+
+class EconomicCircuitTests(unittest.TestCase):
+    def setUp(self):
+        from scripts.test_kdd_drive_exchange import DriveUIHandoffTests
+        self.fixture=DriveUIHandoffTests("test_kdd91_external_usdc_funding_and_real_sqlite_review")
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.original=self.fixture.original
+        self.sync=self.fixture.sync
+        self._persist_bundle=self.fixture._persist_bundle
+
+    def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
+        import contextlib
+        import http.client
+        import threading
+        import time
+        from http.server import ThreadingHTTPServer
+        import decision_desk as desk
+        import kraken_readonly as account
+        import serve
+        from scripts import kdd_drive_exchange as exchange
+        from scripts import kdd_bridge_g2 as bridge
+        from scripts import test_kdd_bridge_g2 as fixtures
+        from scripts import kdd27_runtime as runtime
+        from scripts import kdd_gpt_drive_retriever as retriever
+        origin=self.original.bundle
+        self._persist_bundle(origin)
+        original_raw=bridge.canonical(origin)
+        old_file=exchange._export_bundle(origin)
+        origin_id=origin["packet_sha256"]
+        now=[fixtures.T+dt.timedelta(hours=2)]
+        horizon=now[0]+dt.timedelta(days=1)
+        balance={"ADA":{"balance":"100","hold_trade":"5"},"XETH":{"balance":"50"},
+                 "USDC":{"balance":"200"}}
+        pairnames={"ADAUSDC":"ADA/USDC","ETHEUR":"ETH/EUR","SOLUSDC":"SOL/USDC",
+                   "BTCUSDC":"BTC/USDC","USDCEUR":"USDC/EUR","AVAXEUR":"AVAX/EUR"}
+        pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in pairnames.items()}
+        prices={"ADAUSDC":"10","ETHEUR":"20","SOLUSDC":"4",
+                "BTCUSDC":"100","USDCEUR":"0.9","AVAXEUR":"12"}
+        calls=[]
+        def upstream(endpoint,**kw):
+            calls.append((endpoint,kw.get("pair")))
+            now[0]+=dt.timedelta(seconds=1)
+            if endpoint=="AssetPairs":return pairs
+            if endpoint=="Ticker":
+                return {k:{"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]}
+                        for k,v in prices.items()}
+            if endpoint!="Depth":raise AssertionError(endpoint)
+            k=kw["pair"]
+            depth="0.8" if k=="BTCUSDC" else "10000"
+            return {k:{"bids":[[prices[k],depth]],"asks":[[prices[k],depth]]}}
+        def private_upstream(endpoint,creds):
+            self.assertEqual(endpoint,"BalanceEx")
+            calls.append((endpoint,None))
+            now[0]+=dt.timedelta(seconds=1)
+            return copy.deepcopy(balance)
+        store_root=self.original.home/"economic-monitor"
+        auth=self.original.home/"synthetic-account.json"
+        auth.write_text('{"api_key":"synthetic","api_secret":"synthetic"}')
+        auth.chmod(0o600)
+        real_runtime_clock=runtime.instant
+        real_bridge_clock=bridge.checked_now
+        with contextlib.ExitStack() as stack:
+            for obj,k,val in (
+                (runtime,"private_root",lambda:store_root),
+                (runtime,"instant",lambda n=None:real_runtime_clock(now[0] if n is None else n)),
+                (bridge,"checked_now",lambda n=None:real_bridge_clock(now[0] if n is None else n)),
+                (desk,"NOW",lambda:now[0]),(desk,"kraken",upstream),
+                (desk,"DIR",self.original.fixture.root),
+                (account,"AUTH",auth),(account,"query_only",private_upstream),
+            ):
+                stack.enter_context(mock.patch.object(obj,k,val))
+            import dossier_trade
+            stack.enter_context(mock.patch.object(dossier_trade.time,"sleep",lambda _:None))
+            server=ThreadingHTTPServer(("127.0.0.1",0),serve.Handler)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            stack.callback(thread.join,3)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            store=runtime.Store()
+            def request_http(method,path,obj=None):
+                c=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=10)
+                try:
+                    c.request(method,path,body=None if obj is None else bridge.canonical(obj),
+                              headers={"Host":"127.0.0.1:8765","X-KDD-Token":serve.TOKEN,
+                                       "Content-Type":"application/json"})
+                    r=c.getresponse()
+                    return r.status,r.read().decode()
+                finally:c.close()
+            def acquire(tokens):
+                start=time.monotonic()
+                status,response=request_http("POST","/gpt/evidenze",{"snapshot_origine":origin_id,"tokens":tokens})
+                self.assertEqual(status,200,response)
+                rid=response.split()[-1]
+                for _ in range(500):
+                    row=store.dossier_status(rid)[0]
+                    if row["status"] not in ("IN_ATTESA","IN_CORSO"):
+                        break
+                    threading.Event().wait(.01)
+                self.assertEqual(row["status"],"PRONTO_LOCALE",row.get("error"))
+                raw=(self.sync/row["handoff_file"]).read_bytes()
+                files=[file_metadata(row["handoff_file"],rid,raw,when=now[0])]
+                # A pre-existing dossier is visible, but must not be downloaded.
+                original_files,original_blobs=publication_files(origin,"origin")
+                reader=FakeDrive(pages_from(files+original_files),{rid:raw,**original_blobs})
+                result=retriever.kdd_get_economic_evidence(reader,FOLDER,origin,rid,
+                              expected_origin_sha=bridge.digest(origin),clock=lambda:now[0])
+                self.assertEqual(result["stato"],"EVIDENZA_RECUPERATA",result.get("codice"))
+                self.assertEqual(reader.downloads,[rid])
+                self.assertEqual(result["evidenze_sha256"],row["economic_sha"])
+                self.assertEqual(bridge.digest(result["evidenza"]),row["economic_sha"])
+                self.assertEqual(result["contesto_kdd"]["mercato"]["stato"],"DA_AGGIORNARE")
+                self.assertEqual(result["contesto_kdd"]["evidenze_mirate_alla_lettura"]["stato"],"RECENTE")
+                # Exercise the actual connector-capture path used by GPT,
+                # not just the DriveReader protocol double.
+                capture=self.original.home/("capture-"+rid)
+                for sub in ("blobs","prima-prove","dopo-prove"):
+                    (capture/sub).mkdir(parents=True)
+                receipt={"folder_id":FOLDER,"pages":[{"requested_page_token":None,
+                           "response":{"files":files+original_files,"next_page_token":None}}]}
+                for scan in ("prima","dopo"):
+                    (capture/(scan+".json")).write_bytes(retriever.canonical(receipt))
+                    (capture/(scan+"-prove")/(rid+".json")).write_bytes(
+                        retriever.canonical({"metadata":files[0]}))
+                (capture/"blobs"/rid).write_bytes(raw)
+                select=connector.plan_downloads(connector.ConnectorCaptureReader(FOLDER,capture),
+                                                 needs_evidence=True,economic_request_id=rid)
+                self.assertEqual([x["id"] for x in select["file"]],[rid])
+                plan=connector.plan_downloads(connector.ConnectorCaptureReader(FOLDER,capture),
+                                               economic_request_id=rid)
+                self.assertEqual([x["id"] for x in plan["file"]],[rid])
+                captured=retriever.kdd_get_economic_evidence(
+                    connector.ConnectorCaptureReader(FOLDER,capture),FOLDER,origin,rid,
+                    expected_origin_sha=bridge.digest(origin),clock=lambda:now[0])
+                self.assertEqual(captured["stato"],"EVIDENZA_RECUPERATA",captured.get("codice"))
+                self.assertEqual(captured["evidenza"],result["evidenza"])
+                elapsed=time.monotonic()-start
+                print("KDD92 LOCAL HTTP-queue-producer-FolderSync fixture-Drive reader s:",round(elapsed,3))
+                return result
+            def op(t,side,n,fees=None):
+                return {"token":t,"lato":side,"input":str(n),"fee_rates":fees or ["0.01"]}
+            def proposal(result,main,alternative,extra=None,action="MANTENERE"):
+                p=copy.deepcopy(self.original.plan)
+                p.update(schema=bridge.SCHEMA_ECONOMIC,proposta_id="KDD92-"+result["request_id"][:8],
+                         creato_utc=now[0].isoformat(timespec="seconds"),
+                         evidenze_sha256=result["evidenze_sha256"],
+                         confronto_prospettico={"stato":"SIMULAZIONE_USDC","orizzonte_utc":horizon.isoformat(),
+                              "scenari":{"principale":{"operazioni":main},"alternativa":{"operazioni":alternative}}})
+                p["posizioni"]=p["posizioni"][:2]
+                p["posizioni"][0]["azione"]=action
+                if extra is not None:p["confronto_prospettico"]["scenari"]["fonte_eth"]={"operazioni":extra}
+                return p
+            a=acquire(["ADA","ETH","SOL"])
+            self.assertNotIn("BTC",[r["token"] for r in origin["packet"]["patrimonio"]["posizioni"]])
+            self.assertNotIn("BTC",[r["token"] for r in origin["packet"].get("opportunita_esterne_scanner",[])])
+            p1=proposal(a,[op("SOL","buy",100)],
+                           [op("ADA","sell",10),op("SOL","buy",100)],
+                           [op("ETH","sell",5,["0.01","0.01"]),op("SOL","buy",150)])
+            comp1=bridge.prospective_comparison(p1,origin,economic_evidence=a["evidenza"])
+            self.assertEqual(comp1["capitale_iniziale_eur"],"2080")
+            self.assertEqual(comp1["scenari"]["principale"]["quantita"]["SOL"],"24.75")
+            self.assertEqual(comp1["scenari"]["principale"]["costo_eur_ipotetico"],"0.9")
+            self.assertEqual(comp1["scenari"]["principale"]["liquidita_per_valuta"]["USDC"],"100")
+            self.assertEqual(set(comp1["scenari"]),{"principale","alternativa","fonte_eth","mantenimento"})
+            sha1=exchange.receive(bridge.canonical(p1))
+            self.assertIn("Evidenze economiche",exchange.render_page("TOKEN"))
+            from types import SimpleNamespace
+            class ClockDateTime(dt.datetime):
+                @classmethod
+                def now(cls,tz=None):
+                    return now[0] if tz is not None else now[0].replace(tzinfo=None)
+            local_dt=SimpleNamespace(datetime=ClockDateTime,timezone=dt.timezone,timedelta=dt.timedelta)
+            with mock.patch.object(serve,"dt",local_dt):
+                page=serve.decision_home()
+                self.assertEqual(page.count("id='kdd-featured-proposal'"),1)
+                self.assertLess(page.index("id='kdd-featured-proposal'"),page.index("id='kdd-mobile-overview'"))
+            now[0]+=dt.timedelta(hours=2)
+            self.assertEqual(bridge.prospective_comparison(p1,origin,economic_evidence=a["evidenza"]),comp1)
+            with mock.patch.object(serve,"dt",local_dt):
+                self.assertNotIn("id='kdd-featured-proposal'",serve.decision_home())
+            with self.assertRaises(bridge.BridgeError):exchange.confirm(sha1)
+            bad=copy.deepcopy(p1);bad["creato_utc"]=now[0].isoformat()
+            with self.assertRaises(bridge.BridgeError):exchange.receive(bridge.canonical(bad))
+            self.assertEqual(exchange.record_decision(bridge.canonical({"sha256":sha1,"stato":"RINVIATA",
+                                                                         "nota":"Riquantificazione"})),"INSERITO")
+            balance["ADA"]["balance"]="80";balance["USDC"]["balance"]="0"
+            prices["USDCEUR"]="0.8"
+            b=acquire(["ADA","ETH","BTC"])
+            p2=proposal(b,[op("ADA","sell",10),op("BTC","buy",80)],
+                           [op("ETH","sell",5,["0.01","0.01"]),op("BTC","buy",80)],
+                           action="ALLEGGERIRE")
+            comp2=bridge.prospective_comparison(p2,origin,economic_evidence=b["evidenza"])
+            self.assertEqual(comp2["capitale_iniziale_eur"],"1640")
+            self.assertEqual(comp2["scenari"]["principale"]["quantita"]["BTC"],"0.792")
+            self.assertEqual(comp2["scenari"]["principale"]["liquidita_per_valuta"]["USDC"],"19")
+            self.assertEqual(comp2["scenari"]["principale"]["costo_eur_ipotetico"],"1.44")
+            nofund=copy.deepcopy(p2)
+            nofund["confronto_prospettico"]["scenari"]["principale"]["operazioni"]=[op("BTC","buy",80)]
+            with self.assertRaisesRegex(bridge.BridgeError,"Finanziamento"):
+                bridge.prospective_comparison(nofund,origin,economic_evidence=b["evidenza"])
+            insufficient=copy.deepcopy(p2)
+            insufficient["confronto_prospettico"]["scenari"]["principale"]["operazioni"][-1]["input"]="90"
+            with self.assertRaisesRegex(bridge.BridgeError,"Profondita insufficiente"):
+                bridge.prospective_comparison(insufficient,origin,economic_evidence=b["evidenza"])
+            reserved=copy.deepcopy(p2)
+            reserved["confronto_prospettico"]["scenari"]["principale"]["operazioni"][0]["input"]="76"
+            with self.assertRaisesRegex(bridge.BridgeError,"Vendita oltre disponibilita"):
+                bridge.prospective_comparison(reserved,origin,economic_evidence=b["evidenza"])
+            with self.assertRaises(bridge.BridgeError):
+                bridge.prospective_comparison(p2,origin,economic_evidence=a["evidenza"])
+            sha2=exchange.receive(bridge.canonical(p2))
+            self.assertEqual(exchange.proposal_history()[sha1],p1)
+            self.assertEqual(exchange.confirm(sha2)["stato"],"INSERITO")
+            self.assertEqual(bridge.load_archive()[sha2]["proposta"],p2)
+            now[0]=horizon+dt.timedelta(minutes=1)
+            balance.clear();balance.update({"AVAX":{"balance":"3"}})
+            prices.update(ADAUSDC="12",ETHEUR="18",BTCUSDC="110",USDCEUR="0.7")
+            c=acquire(["ADA","ETH","BTC","SOL"])
+            review=exchange.review_archived_proposal(sha2,now=now[0])
+            self.assertEqual(review["fonte_osservazione"]["famiglia"],"ECONOMIC_EVIDENCE")
+            self.assertEqual(review["scenari"]["mantenimento"]["valore_eur"],"1572")
+            self.assertEqual(review["scenari"]["principale"]["valore_eur"],"1562.284")
+            self.assertEqual(review["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
+            status,page=request_http("GET","/gpt/riesame?versione="+sha2)
+            self.assertEqual(status,200)
+            self.assertIn("1562.284",page)
+            import io
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(exchange.main(["riesame-prospettico","--versione",sha2]),0)
+            self.assertEqual(json.loads(output.getvalue())["scenari"],review["scenari"])
+            self.assertEqual(bridge.canonical(origin),original_raw)
+            self.assertEqual((self.sync/old_file).read_bytes(),original_raw+b"\n")
+            self.assertEqual(len([p for p in self.sync.iterdir() if index.DOSSIER.fullmatch(p.name)]),1)
+            self.assertEqual([x[0] for x in calls].count("BalanceEx"),3)
+            self.assertTrue(all(x[0] in ("BalanceEx","AssetPairs","Ticker","Depth") for x in calls))
+
+
 if __name__ == "__main__":
     unittest.main()

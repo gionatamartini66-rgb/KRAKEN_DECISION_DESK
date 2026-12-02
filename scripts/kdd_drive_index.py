@@ -72,3 +72,15 @@ def check_index(index: dict, stamp: str, digest: str) -> None:
         raise ValueError("Indice KDD incoerente")
     if utc(index["snapshot_utc"]).isoformat(timespec="microseconds") != index["snapshot_utc"]:
         raise ValueError("Timestamp fotografia non canonico")
+
+
+# An economic observation is not a dossier and cannot replace its index.
+ECONOMIC = re.compile(r"kdd_evidence_v001_([A-Za-z0-9._-]{1,80})_([0-9a-f]{64})\.json\Z")
+
+
+def economic_name(request_id, digest):
+    name=f"kdd_evidence_v001_{request_id}_{digest}.json"
+    m=ECONOMIC.fullmatch(name)
+    if m is None or m.groups()!=(request_id,digest):
+        raise ValueError("Nome evidenza non valido")
+    return name

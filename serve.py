@@ -462,6 +462,8 @@ def decision_home():
         blocks.append("</details>")
 
     historical_start = len(blocks)
+    economic_proposal=bool(proposal and proposal.get("schema")==exchange.bridge.SCHEMA_ECONOMIC)
+    proposal_economic_evidence=None
     if proposal is None:
         blocks.append("<article><h3>Proposta GPT · " + esc(proposal_state) +
                       "</h3><p>Nessuna valutazione patrimoniale attribuibile per questa home. "
@@ -499,7 +501,10 @@ def decision_home():
                                     esc(e["creato_utc"]) + " · " + esc(e["nota"])
                                     for e in author_events) +
                           ". Nessuna operazione eseguita deducibile.</p>")
-        if not attributed:
+        if economic_proposal:
+            blocks.append("<p>Le quantità e i costi della proposta appartengono alla nuova acquisizione economica, "
+                          "non al report storico mostrato sotto.</p>")
+        elif not attributed:
             blocks.append("<p role='status'>Proposta storica NON RICONCILIATA con le "
                           "quantità e l'identità del patrimonio corrente: "
                           "azioni GPT originali NON attribuite alle posizioni attuali.</p>"
@@ -525,6 +530,18 @@ def decision_home():
         and report.get("rilevazione_utc") == proposal.get("snapshot_utc")
         and _decision_age(report.get("rilevazione_utc"), now=now) == "RECENTE"
         and _decision_age(proposal.get("snapshot_utc"), now=now) == "RECENTE")
+    if economic_proposal:
+        proposal_current=False
+        if proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
+            try:
+                proposal_economic_evidence=exchange.proposal_evidence(proposal)
+                exchange.bridge.require_current_evidence(proposal,proposal_bundle,proposal_economic_evidence,now=now)
+                proposal_current=proposal["confronto_prospettico"]["stato"]=="SIMULAZIONE_USDC"
+                if proposal_current:
+                    blocks.append("<p>Evidenze mirate: saldo "+esc(proposal_economic_evidence["saldo"]["osservato_utc"])+
+                                  " · ticker "+esc(proposal_economic_evidence["pubblico"]["ticker_utc"])+"</p>")
+            except (ValueError,OSError,KeyError,TypeError):
+                proposal_current=False
     if proposal is not None and not proposal_current:
         blocks.append("<p role='status'>La proposta resta attribuibile allo stesso "
                       "patrimonio ma NON È UNA PRIORITÀ GPT CORRENTE: "
@@ -535,14 +552,17 @@ def decision_home():
     proposal_base_recent=False
     if proposal_current and not sync_private_error and not sync_validation_error and not legacy_sync_error:
         try:
-            proof=exchange.bridge.read_context(proposal_bundle,now=now)
-            proposal_base_recent=(proof["mercato"]["stato"]==proof["saldo"]["stato"]=="RECENTE"
+            if economic_proposal:
+                proposal_base_recent=True
+            else:
+                proof=exchange.bridge.read_context(proposal_bundle,now=now)
+                proposal_base_recent=(proof["mercato"]["stato"]==proof["saldo"]["stato"]=="RECENTE"
                                and balance_fresh=="RECENTE"
                                and exchange.bridge.instant(balance_time)==exchange.bridge.instant(
                                    proposal_bundle["packet"]["saldo"]["ultima_acquisizione_utc"]))
         except Exception:
             proposal_base_recent=False
-    if (proposal_current and proposal.get("schema")==exchange.bridge.SCHEMA_PROSPECTIVE
+    if (proposal_current and proposal.get("schema") in exchange.bridge.PROSPECTIVE_SCHEMAS
             and not proposal_base_recent):
         proposal_current=False
         blocks.append("<p role='status'>Proposta prospettica non attuale: saldo, mercato o ricezione da verificare.</p>")
@@ -550,7 +570,7 @@ def decision_home():
                        and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE")
     current_article="".join(blocks[historical_start:]) if proposal_featured else ""
     if proposal_featured:
-        current_article+=exchange.bridge.prospective_html(proposal,proposal_bundle)
+        current_article+=exchange.bridge.prospective_html(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
     historical_proposals = ("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
     del blocks[historical_start:]
     if proposal_featured:
@@ -608,7 +628,7 @@ def decision_home():
         technical = holding.get("note")
         technical = "; ".join(str(x) for x in technical) if isinstance(technical, list) and technical else holding.get("errore", "Nessuna conclusione tecnica documentata")
         source = _decision_origin(token, holding.get("decisione"), decisions, observed)
-        gpt = proposal["posizioni"][i] if proposal_current and proposal else None
+        gpt = proposal["posizioni"][i] if proposal_current and proposal and not economic_proposal else None
         important = bool(holding.get("errore")) or (
             proposal_current and gpt is not None and
             gpt.get("azione") not in ("MANTENERE", "RINVIARE"))
@@ -1663,7 +1683,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.check_host():
             return
         path = urllib.parse.urlsplit(self.path).path
-        if path in ("/gpt/prepara", "/gpt/prepara-chat", "/gpt/ricevi", "/gpt/conferma", "/gpt/decisione"):
+        if path in ("/gpt/prepara", "/gpt/prepara-chat", "/gpt/ricevi", "/gpt/conferma", "/gpt/decisione", "/gpt/evidenze"):
             if not hmac.compare_digest(self.headers.get("X-KDD-Token", ""), TOKEN):
                 self.send_error(403, "Verifica richiesta non riuscita")
                 return
@@ -1676,6 +1696,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Lettura incompleta")
                 from scripts import kdd_drive_exchange as exchange
                 reply = exchange.handle(path.rsplit("/", 1)[-1], raw)
+                if path=="/gpt/evidenze":kick_dossier_queue()
                 self.send_body(200, reply, "text/plain; charset=utf-8")
             except (ValueError, OSError) as exc:
                 self.send_body(422, str(exc)[:180], "text/plain; charset=utf-8")

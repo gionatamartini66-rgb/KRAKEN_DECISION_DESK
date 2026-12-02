@@ -769,6 +769,165 @@ def candidate_book_at_read(item, token, route, now, *, snapshot_utc=None):
         return fallback
 
 
+# KDD-92: an independent Spot balance photograph, not a new dossier.
+ECONOMIC_EVIDENCE_SCHEMA = "kdd_economic_evidence_v001"
+CASH_CURRENCIES = ("EUR", "USD", "USDC", "EURC")
+
+
+def economic_balance_photo(snapshot):
+    """Project one complete BalanceEx response; no credential, ledger or non-Spot data."""
+    if (not isinstance(snapshot, dict)
+            or snapshot.get("source") != "Kraken Spot REST /0/private/BalanceEx (read-only)"
+            or snapshot.get("trading_allowed") is not False
+            or not isinstance(snapshot.get("account_segments"), list)):
+        raise PacketError("Acquisizione BalanceEx non attestata")
+    observed = when(snapshot.get("acquired_utc"), "saldo mirato")
+    rows = {}
+    for item in snapshot["account_segments"]:
+        if not isinstance(item, dict):
+            raise PacketError("Segmento saldo non valido")
+        if item.get("account_segment") != "spot":
+            if item.get("tradable_spot") is not False:
+                raise PacketError("Segmento non Spot incoerente")
+            continue
+        if item.get("tradable_spot") is not True:
+            raise PacketError("Identità Spot non verificabile")
+        token = canonical_wallet_alias(safe_symbol(item.get("token")))
+        qty = amount(item.get("balance"), "saldo mirato")
+        free = amount(item.get("available_balance"), "disponibile mirato")
+        if token in rows or qty is None or free is None or Decimal(free) > Decimal(qty):
+            raise PacketError("Saldo Spot duplicato o incompleto")
+        rows[token] = {"saldo": qty, "disponibile": free}
+    return {"osservato_utc": observed.isoformat(timespec="seconds"),
+            "fonte": "KRAKEN_BALANCEEX_COMPLETO_SPOT",
+            "righe": rows}
+
+
+def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
+    """Read immutable evidence at the actual clock. Expiry never modifies its bytes."""
+    from fractions import Fraction
+    if (not isinstance(evidence, dict)
+            or set(evidence) != {"schema", "snapshot_origine", "request_id", "saldo", "pubblico", "nessun_ordine"}
+            or evidence.get("schema") != ECONOMIC_EVIDENCE_SCHEMA
+            or evidence.get("snapshot_origine") != origin_snapshot_id
+            or not isinstance(origin_snapshot_id, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", origin_snapshot_id)
+            or not isinstance(evidence.get("request_id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", evidence["request_id"])
+            or evidence.get("nessun_ordine") is not True):
+        raise PacketError("Contratto evidenze economiche")
+    balance = evidence["saldo"]
+    public = evidence["pubblico"]
+    if (not isinstance(balance, dict)
+            or set(balance) != {"osservato_utc", "fonte", "righe"}
+            or balance["fonte"] != "KRAKEN_BALANCEEX_COMPLETO_SPOT"
+            or not isinstance(balance["righe"], dict)
+            or not isinstance(public, dict)
+            or public.get("schema") != "KDD_REQUESTED_USDC_BOOKS_V1"
+            or public.get("stato") != "OSSERVAZIONE_PUBBLICA_PARZIALE"):
+        raise PacketError("Fonte economica incompleta")
+    balance_time = when(balance["osservato_utc"], "saldo mirato")
+    started = when(public.get("iniziato_utc"), "inizio acquisizione")
+    ticker = when(public.get("ticker_utc"), "ticker mirato")
+    finished = when(public.get("terminato_utc"), "fine acquisizione")
+    if not balance_time <= started <= ticker <= finished <= now:
+        raise PacketError("Orologi evidenze economiche incoerenti")
+    marks = review_marks(public.get("marks"), now=finished,
+                         snapshot_utc=public["ticker_utc"])
+    if when(marks["osservato_utc"], "ticker") != ticker:
+        raise PacketError("Orologio quotazioni discordante")
+    choices = public.get("riferimenti_valutazione")
+    if not isinstance(choices, dict):
+        raise PacketError("Riferimenti di valutazione assenti")
+    for t, key in choices.items():
+        if safe_symbol(t) != canonical_wallet_alias(t):
+            raise PacketError("Identità non canonica")
+        row = marks["righe"].get(key)
+        if row is None or canonical_wallet_alias(row["token"]) != t:
+            raise PacketError("Riferimento di valutazione discordante")
+    base = {}
+    cash = {}
+    balance_states = {}
+    missing_marks = []
+    for token, row in balance["righe"].items():
+        if (safe_symbol(token) != canonical_wallet_alias(token)
+                or not isinstance(row, dict) or set(row) != {"saldo", "disponibile"}):
+            raise PacketError("Riga saldo non canonica")
+        qty, free = amount(row["saldo"], "saldo"), amount(row["disponibile"], "disponibile")
+        if qty is None or free is None or Decimal(free) > Decimal(qty):
+            raise PacketError("Saldo non integralmente osservato")
+        balance_states[token] = "ZERO_ESPLICITO" if Decimal(qty) == 0 else "OSSERVATO"
+        if token in CASH_CURRENCIES:
+            cash[token] = {"saldo": qty, "disponibile": free}
+            if Decimal(qty) and token not in marks["fx"]:
+                missing_marks.append(token)
+        elif Decimal(qty):
+            mark = marks["righe"].get(choices.get(token))
+            if mark is None:
+                missing_marks.append(token)
+                price=None;source=None
+            else:
+                price=Fraction(Decimal(mark["prezzo_quote"]))*Fraction(Decimal(mark["eur_per_quote"]))
+                source={"token":token,"pair":mark["pair"],"pair_key":mark["pair_key"]}
+            base[token]={"q":Fraction(Decimal(qty)),"free":Fraction(Decimal(free)),
+                         "p":price,"source":source}
+    # Kraken's complete Spot response may omit cash with no positive balance.
+    # Record that distinct state; failed/missing responses never reach here.
+    for currency in CASH_CURRENCIES:
+        if currency not in cash:
+            cash[currency] = {"saldo": "0", "disponibile": "0"}
+            balance_states[currency] = "ASSENTE_DALLA_FOTOGRAFIA_COMPLETA"
+    requested = public.get("richiesti")
+    valuation = public.get("valutazione_richiesta")
+    rows = public.get("righe")
+    if (not isinstance(requested, list) or not isinstance(valuation, list)
+            or not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)
+            or [r.get("token") for r in rows] != requested
+            or any(safe_symbol(t) != canonical_wallet_alias(t) for t in requested + valuation)
+            or len(set(requested)) != len(requested) or len(set(valuation)) != len(valuation)
+            or not set(base) <= set(valuation) | set(requested)
+            or not set(choices) <= set(requested) | set(valuation)):
+        raise PacketError("Copertura richieste economiche incoerente")
+    books = {}
+    book_states = {}
+    for row in rows:
+        token = row["token"]
+        state = row.get("stato")
+        book_states[token] = state
+        if state != "BOOK_PUBBLICO_OSSERVATO":
+            continue
+        times = row.get("orari_book_utc")
+        if (not isinstance(times, list) or not times
+                or any(not ticker <= when(t, "gamba book") <= finished for t in times)):
+            raise PacketError("Orologi book discordanti")
+        if token in CASH_CURRENCIES:
+            valid = cash_books_at_read([row], finished, public["ticker_utc"])
+            current = cash_books_at_read([row], now, public["ticker_utc"])
+            if not valid:
+                raise PacketError("Book cambio incoerente all'acquisizione")
+            book = current[0] if current else {"stato": "SCADUTO"}
+        else:
+            route = usdc_route_at_read(token, row.get("percorso"), public["ticker_utc"], finished)
+            historical = candidate_book_at_read(row, token, route, finished,
+                                                snapshot_utc=public["ticker_utc"])
+            if historical["stato"] != "BOOK_PUBBLICO_OSSERVATO":
+                raise PacketError("Book incoerente all'acquisizione")
+            current_route = usdc_route_at_read(token, row.get("percorso"), public["ticker_utc"], now)
+            book = candidate_book_at_read(row, token, current_route, now,
+                                          snapshot_utc=public["ticker_utc"])
+        book_states[token] = book["stato"]
+        if book["stato"] == "BOOK_PUBBLICO_OSSERVATO":
+            books[token] = book
+    recent = (source_status(balance_time, now)["stato"] == "RECENTE"
+              and source_status(ticker, now)["stato"] == "RECENTE")
+    return {"stato": ("RECENTE_NON_CALCOLABILE" if missing_marks else "RECENTE") if recent else "DA_AGGIORNARE",
+            "lacune_valutazione":sorted(missing_marks),
+            "saldo_utc": balance["osservato_utc"], "ticker_utc": public["ticker_utc"],
+            "terminato_utc": public["terminato_utc"],
+            "stati_saldo": balance_states, "stati_book": book_states,
+            "base": base, "cash": cash, "marks": marks, "books": books}
+
+
 def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -> list[dict]:
     now = now or dt.datetime.now(UTC)
     out = []
