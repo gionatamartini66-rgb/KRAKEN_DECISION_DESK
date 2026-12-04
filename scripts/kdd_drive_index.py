@@ -74,6 +74,22 @@ def check_index(index: dict, stamp: str, digest: str) -> None:
         raise ValueError("Timestamp fotografia non canonico")
 
 
+def latest_index_key(filenames):
+    """The index, not a dossier filename, commits a publication.
+
+    None means no index; multiple digests at the latest timestamp are an
+    ambiguity, never permission to fall back to an older publication.
+    """
+    keys = [match.groups() for name in filenames if (match := INDEX.fullmatch(name))]
+    if not keys:
+        return None
+    stamp = max(stamp for stamp, _ in keys)
+    digests = {digest for key, digest in keys if key == stamp}
+    if len(digests) != 1:
+        raise ValueError("Pubblicazione indicizzata corrente ambigua")
+    return stamp, digests.pop()
+
+
 # An economic observation is not a dossier and cannot replace its index.
 ECONOMIC = re.compile(r"kdd_evidence_v001_([A-Za-z0-9._-]{1,80})_([0-9a-f]{64})\.json\Z")
 

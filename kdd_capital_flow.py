@@ -1387,6 +1387,8 @@ def at_read(raw, asset_rows, economics, now):
     def interpret(group):
         enriched=[]
         for row,econ in zip(asset_rows[group],economics[group]):
+            current_binding = row.get("identita_alla_lettura") != "NON_VERIFICATO"
+            current_sample = fresh and current_binding
             refs=[]
             import kdd_network_defi as net
             n=net.NATIVE_IDS.get(row.get("progetto_id"))
@@ -1423,7 +1425,7 @@ def at_read(raw, asset_rows, economics, now):
                                            valore_usd_indicativo=None,
                                            limite_temporale="Ora acquisizione nota; ora del trasferimento non fornita"))
                         continue
-                    if (not fresh or record["stato"]!="OSSERVATO" or
+                    if (not current_sample or record["stato"]!="OSSERVATO" or
                             event_age>dt.timedelta(minutes=30)
                             or event_age<dt.timedelta(minutes=-2)):
                         events.append(dict(item,stato_alla_lettura="STORICO",
@@ -1490,7 +1492,7 @@ def at_read(raw, asset_rows, economics, now):
                                       for v in (ev.get("attribuzione") or {}).values()
                                       if isinstance(v,dict)))
                 observations.append({"rete":key[0],"asset_tecnico":key[1],
-                                     "stato":("OSSERVATO_CON_LIMITI" if fresh and record["stato"]=="OSSERVATO"
+                                     "stato":("OSSERVATO_CON_LIMITI" if current_sample and record["stato"]=="OSSERVATO"
                                               else "STORICO" if record["stato"]=="OSSERVATO" else "NON_DISPONIBILE"),
                                      "eventi":events,"detentori":holders_read,
                                      "operatori_etichettati_nel_campione":recognized,
@@ -1500,7 +1502,7 @@ def at_read(raw, asset_rows, economics, now):
                                          stato="CAMPIONE_ETICHETTATO_PARZIALE",
                                          fonte="ETICHETTE_PUBBLICHE_BLOCKSCOUT",
                                          limite="Non rappresenta flussi exchange globali, deposito non significa vendita")
-                                         if fresh and record["stato"]=="OSSERVATO" and (
+                                         if current_sample and record["stato"]=="OSSERVATO" and (
                                              exchange["eventi_ingresso"] + exchange["eventi_uscita"]
                                              + exchange["eventi_interni"]) > 0 else
                                          {"stato":"NON_ATTRIBUIBILE_O_STORICO",
@@ -1508,7 +1510,7 @@ def at_read(raw, asset_rows, economics, now):
                                           "flusso_netto_unita_minima":None,
                                           "limite":"Assenza di indirizzi exchange etichettati o campione scaduto: NON zero"}),
                                      "aggregato_detentori": (dict(record["aggregato_detentori"],
-                                          stato_alla_lettura="RECENTE" if fresh else "STORICO")
+                                          stato_alla_lettura="RECENTE" if current_sample else "STORICO")
                                           if isinstance(record.get("aggregato_detentori"),dict) else None),
                                       "detentori_top_somma_unita_minima":(str(sum(int(h["unita_minima"]) for h in record["detentori"]))
                                           if record["detentori"] else None),

@@ -1318,27 +1318,62 @@ def confirm(sha):
         _checked_approvals()
         return result
 
+def _read_local_publication(path, limit):
+    """Bounded shared-storage read: no private-mode requirement on Android."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not 2 <= info.st_size <= limit:
+        raise bridge.BridgeError("File esportazione non regolare")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if ((info.st_dev, info.st_ino, info.st_size) !=
+                (opened.st_dev, opened.st_ino, opened.st_size)
+                or not stat.S_ISREG(opened.st_mode)):
+            raise bridge.BridgeError("File esportazione sostituito")
+        raw = stream.read(limit+1)
+        after = path.lstat()
+        if (len(raw) != info.st_size or
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) !=
+                (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)):
+            raise bridge.BridgeError("File esportazione mutato")
+    return raw
+
+
 def latest_export():
     try:
         if EXCHANGE_ROOT.is_symlink() or not EXCHANGE_ROOT.is_dir():
             return "Cartella di FolderSync non accessibile."
-        names = {p.name for p in EXCHANGE_ROOT.iterdir() if p.is_file() and not p.is_symlink()}
-        dated = [match.groups() for name in names
-                 if (match := index.DOSSIER.fullmatch(name) or index.INDEX.fullmatch(name))]
-        if dated:
-            newest = max(stamp for stamp, _ in dated)
-            digests = {digest for stamp, digest in dated if stamp == newest}
-            if len(digests) == 1:
-                dossier, manifest = index.names(newest, digests.pop())
-                if dossier in names and manifest in names:
-                    return "Ultima coppia locale di esportazione: " + dossier
-            return "STOP FolderSync: esportazione corrente incompleta o ambigua."
+        # Include matching nonregular entries: a broken newest index must
+        # fail closed instead of silently selecting an older one.
+        names = {p.name for p in EXCHANGE_ROOT.iterdir()}
+        key = index.latest_index_key(names)
+        if key is not None:
+            stamp, digest = key
+            dossier, manifest = index.names(stamp, digest)
+            manifest_raw = _read_local_publication(EXCHANGE_ROOT / manifest, index.MAX_INDEX_BYTES)
+            metadata = bridge.strict_json(manifest_raw)
+            index.check_index(metadata, stamp, digest)
+            raw = _read_local_publication(EXCHANGE_ROOT / dossier, index.MAX_DOSSIER_BYTES)
+            bundle = bridge.strict_json(raw)
+            packet = bundle.get("packet")
+            if (not isinstance(packet, dict) or bundle.get("schema") != bridge.SCHEMA_BUNDLE
+                    or packet.get("schema") != bridge.wallet.SCHEMA
+                    or bridge.digest(packet) != bundle.get("packet_sha256")
+                    or bridge.canonical(bundle) + b"\n" != raw
+                    or bridge.canonical(metadata) + b"\n" != manifest_raw
+                    or index.publication(bundle, raw) != (dossier, manifest, metadata)):
+                raise bridge.BridgeError("Indice e dossier discordanti")
+            # This attests only the selected local pair, not receipt on Drive.
+            return "Ultima coppia locale di esportazione: " + dossier
+        if any(index.DOSSIER.fullmatch(name) for name in names):
+            return "STOP FolderSync: esportazione corrente incompleta (indice assente)."
         if any(index.LEGACY.fullmatch(name) for name in names):
             return "Dossier storici senza indice presenti per FolderSync."
         return "Nessun dossier pronto per FolderSync."
     except OSError:
-        # Optional legacy status must not take the private proposal view down.
-        return "STOP FolderSync: archivio condiviso non leggibile."
+        return "STOP FolderSync: archivio condiviso non leggibile o coppia indicizzata incompleta."
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return "STOP FolderSync: esportazione indicizzata corrente incompleta, alterata o ambigua."
 
 
 DECISION_EVENTS = "decision_events"

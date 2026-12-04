@@ -447,6 +447,39 @@ class ExportCommitRaceTests(unittest.TestCase):
         self.assertIsNotNone(freeze.get(store,uid))
         self.assertEqual(store.status()["dossiers"]["PARZIALE_LOCALE"],1)
 
+    def test_local_publication_index_is_authoritative_without_fallback(self):
+        def publish(bundle):
+            raw=bridge.canonical(bundle)+b"\n"
+            dossier,manifest,body=index.publication(bundle,raw)
+            (self.folder/dossier).write_bytes(raw)
+            (self.folder/manifest).write_bytes(index.canonical(body)+b"\n")
+            return dossier,manifest
+        older,old_index=publish(self.bundle)
+        newer=copy.deepcopy(self.bundle)
+        newer["preparato_utc"]=(self.T+dt.timedelta(seconds=1)).isoformat()
+        newest,new_index=publish(newer)
+        # A newer unindexed transport probe is not a publication.
+        orphan=index.names("20261231T235959000000Z","0"*64)[0]
+        (self.folder/orphan).write_bytes(b'{"schema":"synthetic-probe"}\n')
+        self.assertIn(newest,exchange.latest_export())
+        raw=(self.folder/newest).read_bytes()
+        (self.folder/newest).unlink()
+        self.assertTrue(exchange.latest_export().startswith("STOP"))
+        (self.folder/newest).write_bytes(raw[:-2]+b"X\n")
+        self.assertTrue(exchange.latest_export().startswith("STOP"))
+        (self.folder/newest).write_bytes(raw)
+        self.assertIn(newest,exchange.latest_export())
+        # A second index at the exact same stamp is ambiguity, never fallback.
+        stamp,digest=index.INDEX.fullmatch(new_index).groups()
+        other=index.names(stamp,"1"*64 if digest!="1"*64 else "2"*64)[1]
+        (self.folder/other).write_bytes(b"{}")
+        self.assertTrue(exchange.latest_export().startswith("STOP"))
+        (self.folder/other).unlink()
+        (self.folder/new_index).unlink()
+        self.assertIn(older,exchange.latest_export())
+        (self.folder/old_index).unlink()
+        self.assertTrue(exchange.latest_export().startswith("STOP"))
+
     def test_red_gpt_original_recovers_last_indexed_pair_despite_newer_orphan(self):
         """A newer dossier without index must not shadow valid indexed pair."""
         old_files,old_blobs=retrieval_fixture.publication_files(

@@ -1773,8 +1773,16 @@ def _historical_provenance_view(current, old_proof, family):
     return None
 
 
-def at_read(source, positions, shortlist, now, *, requested=None, packet_generated=None):
-    """Validate attribution and recalculate economic age, without source fetches."""
+def at_read(source, positions, shortlist, now, *, requested=None, packet_generated=None,
+            historical_bindings=None):
+    """Validate the stored identity; qualify economic use at the read clock.
+
+    historical_bindings, when supplied, receives a separate roster derived
+    from the verified original acquisition, never a current economic view.
+    Existing v001 packets may already contain the expired read-time identity;
+    only the exact expiry marker and its complete original proof can restore
+    its historical binding. No persisted document is modified.
+    """
     if not isinstance(source, dict) or source.get("schema") != VERSION:
         raise ValueError("Schema evidenza economica")
     acquired = stamp(source.get("acquisito_utc"))
@@ -1806,6 +1814,7 @@ def at_read(source, positions, shortlist, now, *, requested=None, packet_generat
               "letto_utc": now.isoformat(timespec="seconds"),
               "fonti_economiche": matrix if matrix is not None else [],
               "posizioni": [], "candidati": [], "richiesti": []}
+    bindings = {"posizioni": [], "candidati": [], "richiesti": []}
     for name, source_rows, expected in (
             ("posizioni", original_positions, positions),
             ("candidati", original_candidates, shortlist),
@@ -1825,7 +1834,11 @@ def at_read(source, positions, shortlist, now, *, requested=None, packet_generat
             identity = row.get("identita")
             if not isinstance(identity, dict) or identity.get("token") != row["token"]:
                 raise ValueError("Identita economica non valida")
-            if identity.get("stato") == "IDENTITA_VERIFICATA_DA_CATALOGO":
+            expired_identity = (identity.get("stato") == "NON_VERIFICATO"
+                                and identity.get("motivo") == "ATTESTAZIONE_IDENTITA_SCADUTA"
+                                and identity.get("metodo") == "KRAKEN_COINGECKO_MARKET")
+            historical_identity = identity
+            if identity.get("stato") == "IDENTITA_VERIFICATA_DA_CATALOGO" or expired_identity:
                 project_token = canonical_token(row["token"])
                 pair = identity.get("coppia")
                 pair_ok = (isinstance(pair, str) and pair.count("/") == 1
@@ -1847,6 +1860,20 @@ def at_read(source, positions, shortlist, now, *, requested=None, packet_generat
                         or (name in ("candidati","richiesti")
                             and pair != target.get("coppia_analisi"))):
                     raise ValueError("Identita CoinGecko non attribuibile")
+                if not is_curated:
+                    verified = stamp(identity["prova_mercato"].get("verificato_utc"))
+                    if (not verified or not dt.timedelta(0) <= acquired-verified <= dt.timedelta(days=7)
+                            or verified > now + dt.timedelta(minutes=2)):
+                        raise ValueError("Tempo attestazione identita non attribuibile")
+                if expired_identity:
+                    historical_identity = dict(identity, stato="IDENTITA_VERIFICATA_DA_CATALOGO",
+                                               motivo=None)
+            # Only binding fields are needed by the network roster; never
+            # pass historical fundamentals to the current valuation reader.
+            historical_row = {k: row[k] for k in ("indice", "token", "coppia_analisi",
+                                                   "network_metadata") if k in row}
+            historical_row["identita"] = dict(historical_identity)
+            bindings[name].append(historical_row)
             row_copy = dict(row)
             if name=="richiesti":
                 requested_at=stamp(row["richiesto_utc"])
@@ -2150,4 +2177,6 @@ def at_read(source, positions, shortlist, now, *, requested=None, packet_generat
                      v["giudizio_economico_integrato"]
                      ["contraddizioni_da_esaminare"]) for v in rows),
             "limite":"Cardinalita e informazioni disponibili; non qualita di previsione"}
+    if historical_bindings is not None:
+        historical_bindings.update(bindings)
     return result

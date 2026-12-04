@@ -1368,19 +1368,21 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
             or any(not isinstance(row,dict) for row in requests)):
         raise PacketError("Richieste economiche esplicite non strutturate")
     economic = dossier.get("evidenze_economiche")
+    historical_bindings = None
     if economic is not None:
         import kdd_economics
         try:
+            historical_bindings = {}
             economic = kdd_economics.at_read(
                 economic, positions, shortlist, now, requested=requests,
-                packet_generated=now)
+                packet_generated=now, historical_bindings=historical_bindings)
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise PacketError("Evidenza economica non attribuibile") from exc
     import kdd_network_defi
     try:
         network_defi = kdd_network_defi.at_read(
             dossier.get("evidenze_rete_defi"), positions, shortlist, now,
-            economics=economic)
+            economics=economic, historical_economics=historical_bindings)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise PacketError("Evidenza rete/DeFi non attribuibile") from exc
     spot_holdings=[]

@@ -80,6 +80,73 @@ class DriveUIHandoffTests(unittest.TestCase):
         folder=bridge.private_directory(bridge.OUTBOX,create=True)
         bridge.exclusive_json(folder,bridge.digest(bundle)+".json",bundle)
 
+    def test_historical_dynamic_identity_does_not_block_synced_successor(self):
+        import kdd_economics as econ
+        import kdd_network_defi as network
+        moment=fixtures.T
+        fixture=self.original.fixture
+        base=self.original.bundle["packet"]
+        positions=base["patrimonio"]["posizioni"]
+        candidates=base["opportunita_esterne_scanner"]
+        def row(i,source,candidate=False):
+            token=source["token"]
+            pair=source["coppia_analisi"] if candidate else token+"/EUR"
+            quote=pair.split("/")[1]
+            key=token+quote
+            catalog={key:{"pair_key":key,"pair":pair,"base":token,"quote":quote}}
+            discovered=None
+            if token not in econ.PROJECTS:
+                coin={"id":"synthetic-"+token.lower(),"name":"Synthetic "+token,"symbol":token}
+                discovered=econ.resolve_public(token,pair,{"coins":[coin]},
+                    {coin["id"]:{"name":coin["name"],"tickers":[{
+                        "market":{"identifier":"kraken"},"base":token,"target":quote,
+                        "is_stale":False,"is_anomaly":False}]}},moment)
+            identity=econ.identify(token,pair,key,catalog=catalog,discovered=discovered)
+            self.assertEqual(identity["stato"],"IDENTITA_VERIFICATA_DA_CATALOGO")
+            out={"indice":i,"token":token,"identita":identity,
+                 "fondamentali":econ.fundamentals(identity,None,moment,moment),
+                 "evento":econ.release_event(identity,None,moment,moment)}
+            if candidate:out["coppia_analisi"]=pair
+            return out
+        economic={"schema":econ.VERSION,"acquisito_utc":moment.isoformat(),
+                  "posizioni":[row(i,r) for i,r in enumerate(positions)],
+                  "candidati":[row(i,r,True) for i,r in enumerate(candidates)],
+                  "fonti_economiche":econ.sources_matrix(),
+                  "regime":{"stato":"INDETERMINATO","qualita":"INSUFFICIENTE"},
+                  "macro":econ.macro([],moment)}
+        def offline(url,payload=None):raise OSError("synthetic unavailable")
+        fixture.dossier["evidenze_economiche"]=economic
+        fixture.dossier["evidenze_rete_defi"]=network.collect(
+            moment,positions,candidates,fetch=offline,economics=economic,defi_extended=True)
+        fixture.dump()
+        bundle=bridge.prepare(fixture.root,now=moment,_fixture=True)
+        self._persist_bundle(bundle)
+        old=copy.deepcopy(self.original.plan)
+        old["snapshot_id"]=bundle["packet_sha256"]
+        first=bridge.canonical(old)
+        sha=exchange.receive(first)
+        self.assertEqual(sha,bridge.digest(old))
+        later=moment+dt.timedelta(days=7,seconds=1)
+        context=bridge.read_context(bundle,now=later)
+        self.assertEqual(context["evidenze_economiche_alla_lettura"]["posizioni"][2]["identita"]["stato"],
+                         "NON_VERIFICATO")
+        new=copy.deepcopy(old)
+        new.update(proposta_id="SYNTH-SUCCESSOR",creato_utc=later.isoformat(),sostituisce_sha256=None)
+        (self.sync/exchange.INCOMING_NAME).write_bytes(bridge.canonical(new))
+        exchange.receive_synced()
+        self.assertEqual(exchange.pending()[0],new)
+        self.assertEqual(exchange.proposal_history()[sha],old)
+        self.assertIn(sha,exchange.render_page("TOKEN"))
+        exchange.receive_synced()
+        self.assertEqual(exchange.proposal_history()[sha],old)
+        self.assertEqual(exchange.decision_history(),[])
+        self.assertEqual(bridge.load_archive(),{})
+        bad=copy.deepcopy(bundle)
+        bad["packet"]["evidenze_multifonte"]["rete_defi"]["sorgente"]["asset_reti"]["posizioni"][2]["progetto_id"]="wrong-project"
+        bad["packet_sha256"]=bridge.digest(bad["packet"])
+        with self.assertRaises(bridge.BridgeError):
+            bridge.read_context(bad,now=later)
+
     def test_kdd29_frozen_comparison_archived_decision_and_later_changed_wallet(self):
         moment=fixtures.T
         origin=self._prospective_fixture(moment)
