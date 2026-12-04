@@ -1243,6 +1243,16 @@ class EconomicCircuitTests(unittest.TestCase):
                 page=serve.decision_home()
                 self.assertEqual(page.count("id='kdd-featured-proposal'"),1)
                 self.assertLess(page.index("id='kdd-featured-proposal'"),page.index("id='kdd-mobile-overview'"))
+            # A second valid publication is transported only after expiry.
+            # Its creation and publication are fresh; receipt must not be.
+            now[0]+=dt.timedelta(seconds=1)
+            delayed=copy.deepcopy(p1)
+            delayed["proposta_id"]="KDD92-LATE"
+            delayed["creato_utc"]=now[0].isoformat(timespec="seconds")
+            delayed_sha=bridge.digest(delayed)
+            bridge.validate_proposal(delayed,origin,economic_evidence=a["evidenza"])
+            bridge.require_current_evidence(delayed,origin,a["evidenza"])
+            delayed_raw=bridge.canonical(delayed)+b"\n"
             now[0]+=dt.timedelta(hours=2)
             self.assertEqual(bridge.prospective_comparison(p1,origin,economic_evidence=a["evidenza"]),comp1)
             with mock.patch.object(serve,"dt",local_dt):
@@ -1250,7 +1260,41 @@ class EconomicCircuitTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):exchange.confirm(sha1)
             bad=copy.deepcopy(p1);bad["creato_utc"]=now[0].isoformat()
             with self.assertRaises(bridge.BridgeError):exchange.receive(bridge.canonical(bad))
-            self.assertEqual(exchange.record_decision(bridge.canonical({"sha256":sha1,"stato":"RINVIATA",
+            # Direct publication remains subject to actual-time freshness.
+            with self.assertRaises(exchange.ProposalValidationError):
+                exchange.receive(delayed_raw)
+            incoming=self.sync/exchange.INCOMING_NAME
+            wrong=copy.deepcopy(delayed);wrong["evidenze_sha256"]="f"*64
+            incoming.write_bytes(bridge.canonical(wrong)+b"\n")
+            with self.assertRaises(bridge.BridgeError):exchange.receive_synced()
+            self.assertEqual(exchange.pending()[0],p1)
+            incoming.write_bytes(delayed_raw)
+            status,page=request_http("GET","/gpt")
+            self.assertEqual(status,200)
+            self.assertIn(delayed_sha,page)
+            self.assertIn("DA AGGIORNARE",page)
+            self.assertIn("Conferma sospesa",page)
+            self.assertIn("Confronto prospettico",page)
+            self.assertNotIn("Confermo questa versione nel KDD",page)
+            self.assertIn("value='"+origin_id+"'",page)
+            self.assertIn("value='ADA ETH SOL'",page)
+            self.assertEqual(exchange.pending()[0],delayed)
+            self.assertEqual(exchange.proposal_history()[sha1],p1)
+            self.assertEqual(incoming.read_bytes(),delayed_raw)
+            with mock.patch.object(serve,"dt",local_dt):
+                home=serve.decision_home()
+                self.assertIn("id='kdd-pending-document'",home)
+                self.assertIn(delayed_sha,home)
+                self.assertNotIn("id='kdd-featured-proposal'",home)
+            status,_=request_http("POST","/gpt/conferma",{"sha256":delayed_sha})
+            self.assertEqual(status,422)
+            self.assertEqual(bridge.load_archive(),{})
+            self.assertEqual(exchange.decision_history(),[])
+            self.assertEqual(exchange.receive_synced(),delayed_sha)
+            incoming.write_bytes(bridge.canonical(p1)+b"\n")
+            self.assertEqual(exchange.receive_synced(),sha1)
+            self.assertEqual(exchange.pending()[0],delayed)
+            self.assertEqual(exchange.record_decision(bridge.canonical({"sha256":delayed_sha,"stato":"RINVIATA",
                                                                          "nota":"Riquantificazione"})),"INSERITO")
             balance["ADA"]["balance"]="80";balance["USDC"]["balance"]="0"
             prices["USDCEUR"]="0.8"
@@ -1279,6 +1323,7 @@ class EconomicCircuitTests(unittest.TestCase):
                 bridge.prospective_comparison(p2,origin,economic_evidence=a["evidenza"])
             sha2=exchange.receive(bridge.canonical(p2))
             self.assertEqual(exchange.proposal_history()[sha1],p1)
+            self.assertEqual(exchange.proposal_history()[delayed_sha],delayed)
             self.assertEqual(exchange.confirm(sha2)["stato"],"INSERITO")
             self.assertEqual(bridge.load_archive()[sha2]["proposta"],p2)
             now[0]=horizon+dt.timedelta(minutes=1)
