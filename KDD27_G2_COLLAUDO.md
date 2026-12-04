@@ -66,3 +66,11 @@ La copia storica conserva nome e digest; il registro SQLite separa preparazione 
 Il comando prepare-services --destination NUOVA_CARTELLA --installed-root PERCORSO --python PERCORSO --bash PERCORSO --sv PERCORSO genera le due unità runit con marker down, script run eseguibili e modello boot, senza registrarle. Prerequisiti: sul Samsung command -v sv non ha restituito un eseguibile; termux-battery-status e termux-wake-lock risultano presenti. Installare termux-services/runit e verificare Termux:Boot solo con successivo GO; non confondere presenza binario batteria con misura funzionante. Copiare le unità solo in occasione dell'attivazione esplicitamente autorizzata, verificare stop del vecchio server, percorso di installazione e script boot reale. Configurazione sperimentale con --daily-budget 6000 e scadenza esplicita, autorizzazioni private/trasporto distinte. La pagina Chrome /monitor/autonomia mostra anche quotazioni datate, roster, shortlist, lacune e stato ricevute. Le prove sintetiche non attestano persistenza a schermo spento o dopo riavvio del telefono.
 
 STOP alla candidata tecnica. I precedenti campioni, le cadenze e le stime del primo ciclo restano documentati come storia, non come configurazione vigente.
+
+### Riscontri di predisposizione
+
+Gate documentale eseguito localmente sulla nuova baseline e registrazione esatta: PASS, 29/29 identità, 8 chiuse, 13 file fuori dai quattro canonici. La prima CI della prosecuzione è partita prima dell'aggiornamento del testo PR: log con SUPERVISIONE-REGISTRO ancora PENDENTE; nuova esecuzione necessaria sul testo corretto, senza alterare il gate.
+
+Disponibilità locale rilevata sul volume Termux: 22.558.164 KiB liberi (~21,5 GiB). Lettura istantanea Termux:API riuscita: 30%, DISCHARGING, UNPLUGGED. Non è una misura del consumo imputabile al KDD. I servizi runit non risultano installati; predisposizione disabilitata provata su directory temporanea. Nessuna installazione di pacchetti, iscrizione boot o acquisizione privata eseguita.
+
+Verifiche aggiunte: riuso catalogo Kraken con orario metadati preservato; rifiuto della copia di uscita come ricevuta Drive e rifiuto copia alterata, confronto hash della copia indipendente; template disabilitati. 28 test mirati PASS nella prosecuzione. I risultati della CI sulla HEAD consegnata costituiscono l'ulteriore verifica tecnica.
