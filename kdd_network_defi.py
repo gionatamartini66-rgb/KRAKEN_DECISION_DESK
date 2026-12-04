@@ -831,7 +831,7 @@ def collect(now, positions, candidates, *, fetch=None, economics=None, previous=
     return original
 
 
-def at_read(source, positions, candidates, now, *, economics=None):
+def at_read(source, positions, candidates, now, *, economics=None, historical_economics=None):
     result = _BASE_AT_READ(source, positions, candidates, now)
     original = source.get("sorgente") if isinstance(source, dict) and "sorgente" in source else source
     enriched = original.get("asset_reti") if isinstance(original, dict) else None
@@ -840,7 +840,7 @@ def at_read(source, positions, candidates, now, *, economics=None):
             raise ValueError("economic identity required to consume contract evidence")
         result["asset_reti"] = _read_assets(
             enriched, _roster(positions), _roster(candidates, candidate=True),
-            economics, _now(now))
+            economics, _now(now), historical_economics=historical_economics)
         if "contesto_defi" in original:
             result["contesto_defi"]=defi_read(original["contesto_defi"],result["asset_reti"],_now(now))
     return result
@@ -861,9 +861,23 @@ def _collect_assets(now, positions, candidates, economic, previous, fetch):
     return result
 
 
-def _read_assets(raw, owned, candidates, economic, now):
+def _read_assets(raw, owned, candidates, economic, now, *, historical_economics=None):
     import kdd_capital_flow
-    result = _NETWORK_READ_ASSETS(raw, owned, candidates, economic, now)
+    binding = economic if historical_economics is None else historical_economics
+    result = _NETWORK_READ_ASSETS(raw, owned, candidates, binding, now)
+    # Keep the original roster readable, but don't attribute fresh
+    # network measurements to a project whose binding is no longer current.
+    for family in ("posizioni", "candidati"):
+        for row, current in zip(result[family], economic[family]):
+            if row["progetto_id"] is not None and not _qualified(current.get("identita"), row["token"]):
+                row["identita_alla_lettura"] = "NON_VERIFICATO"
+                def historical_observation(observation):
+                    return (dict(observation, stato="SCADUTO", valori=None)
+                            if observation.get("stato") == "OSSERVATO_CON_LIMITI" else observation)
+                row["osservazione_nativa"] = historical_observation(row["osservazione_nativa"])
+                row["osservazioni_contratti"] = [
+                    dict(c, osservazione=historical_observation(c["osservazione"]))
+                    for c in row["osservazioni_contratti"]]
     # Old dossiers predate this family; absence is not a zero reading.
     if "flussi_capitale" in raw:
         result["flussi_capitale"] = kdd_capital_flow.at_read(
@@ -1074,10 +1088,14 @@ def defi_read(raw, rows, now):
     for family in ("posizioni","candidati"):
         for r in rows.get(family,[]):
             c,p=_defi_targets({family:[r]})
+            expired = r.get("identita_alla_lettura") == "NON_VERIFICATO"
+            if expired:
+                c,p=[],[]
             bindings.append({"gruppo":family,"token":r.get("token"),
                              "progetto_id":r.get("progetto_id"),"chain_contesto":c,
                              "protocollo_contesto":p,
-                             "limite":"Contesto di rete/protocollo, non ricavo del possessore."})
+                             "limite":("Identita storica: attribuzione economica corrente non verificata."
+                                       if expired else "Contesto di rete/protocollo, non ricavo del possessore.")})
     return {"schema":DEFI_SCHEMA,"stato":"EVIDENZE_CON_LIMITI","righe":out,
             "associazioni_asset":bindings,
             "richieste":raw["richieste"],"budget":DEFI_BUDGET,

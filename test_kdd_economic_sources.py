@@ -1347,6 +1347,60 @@ class PrimaryFollowupTests(unittest.TestCase):
                          "SENZA_FONTE_PRIMARIA_ASSOCIATA")
 
 
+    def test_historical_network_binding_does_not_restore_economic_eligibility(self):
+        import kdd_network_defi as network
+        from test_kdd_network_defi import fake_fetch
+        coin={"id":"fictional-project","name":"Fictional","symbol":"ZZTEST"}
+        token="ZZTEST"
+        pair=token+"/EUR"
+        proof=economic.resolve_public(token,pair,{"coins":[coin]},
+            {coin["id"]:{"name":coin["name"],"tickers":[{
+                "market":{"identifier":"kraken"},"base":token,"target":"EUR",
+                "is_stale":False,"is_anomaly":False}]}},T)
+        key=token+"EUR"
+        ident=economic.identify(token,pair,key,catalog={key:{"pair_key":key,
+            "pair":pair,"base":token,"quote":"EUR"}},discovered=proof)
+        positions=[{"token":token}]
+        row={"indice":0,"token":token,"identita":ident,
+             "fondamentali":economic.fundamentals(ident,None,T,T),
+             "evento":economic.release_event(ident,None,T,T)}
+        source={"schema":economic.VERSION,"acquisito_utc":T.isoformat(),
+                "posizioni":[row],"candidati":[],"fonti_economiche":economic.sources_matrix(),
+                "regime":{"stato":"INDETERMINATO","qualita":"INSUFFICIENTE"},
+                "macro":economic.macro([],T)}
+        # No network requests: use the actual producer and synthetic replies.
+        def fetch(url,payload=None):
+            raise OSError("synthetic unavailable")
+        raw=network.collect(T,positions,[],fetch=fetch,economics=source,defi_extended=True)
+        frozen=copy.deepcopy((source,raw))
+        boundary=T+dt.timedelta(days=7)
+        for moment,qualified in ((T,True),(boundary,True),
+                                 (boundary+dt.timedelta(seconds=1),False)):
+            bindings={}
+            current=economic.at_read(source,positions,[],moment,historical_bindings=bindings)
+            view=network.at_read(raw,positions,[],moment,economics=current,historical_economics=bindings)
+            self.assertEqual(view["asset_reti"]["posizioni"][0]["progetto_id"],coin["id"])
+            self.assertEqual(current["posizioni"][0]["identita"]["stato"],
+                "IDENTITA_VERIFICATA_DA_CATALOGO" if qualified else "NON_VERIFICATO")
+            if not qualified:
+                self.assertEqual(current["posizioni"][0]["fondamentali"]["stato"],"NON_VERIFICATO_IDENTITA")
+                self.assertEqual(view["asset_reti"]["posizioni"][0]["identita_alla_lettura"],"NON_VERIFICATO")
+        self.assertEqual((source,raw),frozen)
+        # Re-read a packet already normalized at an expired clock.
+        late=boundary+dt.timedelta(seconds=1)
+        bindings={}
+        reread=economic.at_read(current,positions,[],late,historical_bindings=bindings)
+        network.at_read(raw,positions,[],late,economics=reread,historical_economics=bindings)
+        bad=copy.deepcopy(raw)
+        bad["asset_reti"]["posizioni"][0]["progetto_id"]="other-project"
+        with self.assertRaises(ValueError):
+            network.at_read(bad,positions,[],late,economics=reread,historical_economics=bindings)
+        bad=copy.deepcopy(source)
+        bad["posizioni"][0]["identita"]["coingecko_id"]="other-project"
+        with self.assertRaises(ValueError):
+            economic.at_read(bad,positions,[],late,historical_bindings={})
+
+
     def test_rt_eco_01_real_statuspage_shapes_and_ambiguous_identity(self):
         # Real notice *format*, invented BTC/SUI asset participation.
         now=T

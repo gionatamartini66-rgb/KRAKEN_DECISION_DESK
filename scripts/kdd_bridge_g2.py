@@ -1118,15 +1118,17 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
         bal_status = {"stato": "ORIGINE_SCONOSCIUTA", "eta_minuti": None}
     market_status = wallet.source_status(snap, moment)
     economic_read = None
+    historical_bindings = None
     multifonte = pkt.get("evidenze_multifonte")
     if isinstance(multifonte, dict) and multifonte.get("economia") is not None:
         import kdd_economics
         try:
+            historical_bindings = {}
             economic_read = kdd_economics.at_read(
                 multifonte["economia"], rows,
                 pkt.get("opportunita_esterne_scanner") or [], moment,
                 requested=multifonte.get("asset_richiesti_espliciti",[]),
-                packet_generated=generated)
+                packet_generated=generated, historical_bindings=historical_bindings)
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise BridgeError("Evidenza economica non verificabile") from exc
     # Re-evaluate persisted Futures evidence at the actual GPT read, not only
@@ -1146,7 +1148,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
         network_at_read = kdd_network_defi.at_read(
             multifonte.get("rete_defi") if isinstance(multifonte,dict) else None,
             rows, pkt.get("opportunita_esterne_scanner") or [], moment,
-            economics=economic_read)
+            economics=economic_read, historical_economics=historical_bindings)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise BridgeError("Evidenze on-chain/DeFi non verificabili") from exc
     spot_holdings=[]
@@ -1788,16 +1790,23 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
 
 
 def validate_proposal(proposal, bundle, *, now=None, economic_evidence=None):
-    context = read_context(bundle, now=now)
+    """Validate immutable proposals; historical comparison uses creation time.
+
+    v001 has no frozen comparison, v002 has a frozen dossier comparison,
+    v003 additionally binds separately persisted targeted evidence. Current
+    confirmation remains subject to require_current_evidence.
+    """
+    moment = checked_now(now)
     if not proposal_shape(proposal):
         raise BridgeError("Contratto proposta non chiuso o schema sconosciuto")
+    context = read_context(bundle, now=moment)
     if proposal.get("snapshot_id") != context["snapshot_id"]:
         raise BridgeError("Fotografia proposta non attribuibile")
     if proposal.get("snapshot_utc") != context["snapshot_utc"]:
         raise BridgeError("Fotografia temporale proposta incoerente")
     created = instant(proposal.get("creato_utc"))
     snap = instant(context["snapshot_utc"])
-    if created < snap or created > checked_now(now) + dt.timedelta(minutes=2):
+    if created < snap or created > moment + dt.timedelta(minutes=2):
         raise BridgeError("Data proposta incoerente")
     if not CODE.fullmatch(str(proposal.get("proposta_id", ""))):
         raise BridgeError("Identificativo proposta non valido")
