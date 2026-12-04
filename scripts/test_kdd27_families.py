@@ -180,3 +180,83 @@ class FamilyJobTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class AutonomyTests(FamilyJobTests):
+    # Reuse fixture helper, not the inherited expensive 30-day tests.
+    def test_trial_expiry_and_private_gate(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.configure_trial(self.store,now+dt.timedelta(hours=1),now=now)
+        self.assertEqual(self.store.run_due(lambda *a:self.fail("C bypass"),now),[])
+        x=core.real_family_worker(self.store,"wallet_spot","test",0)
+        self.assertEqual(x["state"],"RINVIATO_BUDGET")
+        self.assertEqual(svc.tick(self.store,now+dt.timedelta(hours=2)),"INATTIVO")
+        self.assertFalse(any(row[3] for row in self.store.status()["jobs"]))
+        self.assertEqual(self.store.status()["dossiers"],{})
+
+    def test_priority_and_crash_does_not_consume_siblings(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.configure_trial(self.store,now+dt.timedelta(hours=1),now=now)
+        self.store.enqueue_dossier("explicit",now)
+        events=[]
+        def producer(*args):
+            events.append("explicit")
+            raise RuntimeError("fixture")
+        self.assertEqual(svc.tick(self.store,now,producer=producer),"RICHIESTA_ESPLICITA")
+        self.assertEqual(events,["explicit"])
+        with self.assertRaises(KeyboardInterrupt):
+            self.store.run_due(lambda *a:(_ for _ in ()).throw(KeyboardInterrupt()),
+                               now,limit=1,reservation=lambda _:1)
+        self.assertEqual(sum(r[2]>int(now.timestamp()) for r in self.store.status()["jobs"]),1)
+        r=self.store.run_due(lambda n,i,d:{"payload":{"fixture":True},"observed_at":core.iso(now)},
+                             now,limit=1,reservation=lambda _:1)
+        self.assertEqual(len(r),1)
+        self.assertEqual(svc.used_calls(self.store,now),2)
+        with self.store.connection() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM runs WHERE status='INTERROTTO'").fetchone()[0],1)
+
+    def test_alert_dedup_focus_and_history_replay(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.schema(self.store)
+        def snap(v):return {"quotazioni_riesame":{"righe":[{"pair_key":"XBTUSD","pair":"BTC/USD","quote":"USD","prezzo_quote":str(v)}]}}
+        self.insert("market_catalog",snap(100),now-dt.timedelta(minutes=20))
+        self.insert("market_catalog",snap(104),now)
+        self.assertEqual(len(svc.alerts(self.store,now)),1)
+        self.assertEqual(svc.alerts(self.store,now),[])
+        self.assertEqual(svc.focus(self.store,now),["XBTUSD"])
+        self.assertEqual(svc.focus(self.store,now+dt.timedelta(hours=2)),[])
+        root=Path(self.tmp.name)/"sync";root.mkdir()
+        names=svc.export_pending(self.store,root)
+        self.assertEqual(len(names),2)
+        self.assertEqual(svc.export_pending(self.store,root),[])
+        for name in names:
+            self.assertEqual(core.sha((root/name).read_bytes()),name.split("_")[-1][:-5])
+        with self.store.connection() as c:c.execute("DELETE FROM monitor_exports")
+        self.assertEqual(svc.export_pending(self.store,root),names)
+        self.assertEqual(len(list(root.iterdir())),2)
+        self.assertIn("BTC/USD",svc.render_status(self.store))
+        self.assertEqual(self.store.status()["dossiers"],{})
+
+    def test_extra_preserves_due_and_dependency_order(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.configure_trial(self.store,now+dt.timedelta(hours=1),now=now)
+        names=[]
+        def worker(n,i,d):
+            names.append(n)
+            return {"payload":{"fixture":True},"observed_at":core.iso(now)}
+        self.store.run_due(worker,now,reservation=lambda _:0)
+        self.assertLess(names.index("market_catalog"),names.index("scanner"))
+        self.assertLess(names.index("wallet_spot"),names.index("portfolio_4tf"))
+        before=self.store.status()["jobs"]
+        self.store.run_due(worker,now+dt.timedelta(seconds=1),limit=1,
+                           reservation=lambda _:0,extra_family="spot_book")
+        self.assertEqual(names[-1],"spot_book")
+        self.assertEqual(before,self.store.status()["jobs"])
+
+# Do not execute inherited original scenarios twice.
+for _name in tuple(FamilyJobTests.__dict__):
+    if _name.startswith("test_") and _name not in AutonomyTests.__dict__:
+        setattr(AutonomyTests,_name,None)

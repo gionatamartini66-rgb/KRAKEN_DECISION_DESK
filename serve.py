@@ -903,7 +903,7 @@ def with_controls(page: str, result: str = "") -> str:
         "<button type='submit'>Prepara dossier approfondito su richiesta</button>"
         "</form><p role='status'>" + dossier_info + "</p>"
         "<p><a href='/dossier/stato'>Stato delle richieste dossier</a></p>"
-        "<p><a href='/monitor/fonti'>Copertura e freschezza delle fonti</a></p>"
+        "<p><a href='/monitor/autonomia'>Autonomia e segnalazioni</a></p><p><a href='/monitor/fonti'>Copertura e freschezza delle fonti</a></p>"
         "<p><a style='font-weight:700;color:#8aceff' href='/mercati/spot'>"
         "🌐 Seleziona coppia Kraken Spot · grafici 15m / 1H / 4H / 1D</a></p>"
         "<p><a href='/gpt'>📄 Proposte GPT nel KDD</a></p>"
@@ -1614,6 +1614,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_body(503,'{"stato":"ARCHIVIO_NON_VERIFICABILE"}',
                                "application/json; charset=utf-8")
+            return
+        if url.path in ("/monitor/autonomia","/monitor/storico"):
+            try:
+                from scripts import kdd27_runtime as k27
+                from scripts import kdd27_service as service
+                if url.path=="/monitor/autonomia":
+                    self.send_html(200,service.render_status(k27.Store()))
+                else:
+                    self.send_body(200,json.dumps(service.status(k27.Store()),ensure_ascii=False),
+                                   "application/json; charset=utf-8")
+            except Exception:
+                self.send_body(503,'{"stato":"NON_DISPONIBILE"}',"application/json; charset=utf-8")
             return
         if url.path == "/monitor/fonti":
             try:

@@ -108,7 +108,8 @@ def analyze_frame(data, now):
 
 
 def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
-            old_4h=None, max_queries=MAX_OHLC_PER_REFRESH, pause=None):
+            old_4h=None, max_queries=MAX_OHLC_PER_REFRESH, pause=None,
+            previous=None, rotation=0, periodic=False, frame_rotation=0):
     """One entry PER original wallet row, independent of scanner sample size.
 
     Requests are bounded; if budget is exhausted all rows remain visible with
@@ -186,14 +187,39 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                 entry["timeframe"][label]["motivo"] = entry["stato"]
         entries.append(entry)
     cache = {}
-    for label, tf in LABELS:
-        for entry in entries:
+    old_rows={(r.get("token"),r.get("pair_key"),r.get("coppia")):r
+              for r in (previous or {}).get("posizioni",[]) if isinstance(r,dict)}
+    if entries:
+        rotation=int(rotation)%len(entries)
+    rotated=entries[rotation:]+entries[:rotation]
+    frames=list(LABELS)
+    if periodic and len(entries)*4>max_queries:
+        frame_rotation=int(frame_rotation)%len(frames)
+        frames=frames[frame_rotation:]+frames[:frame_rotation]
+    for label, tf in frames:
+        for entry in rotated:
             meta = entry.get("_meta")
             if meta is None:
                 continue
             cache_key = (meta["pair_key"], label)
             if cache_key not in cache:
                 frame = None
+                old=old_rows.get((entry["token"],meta["pair_key"],meta["pair"]),{}).get("timeframe",{}).get(label,{})
+                if old.get("stato")=="AGGIORNATO":
+                    try:
+                        candidate={"timeframe":label,"observed_utc":old["rilevazione_utc"],
+                                   "closed_at_utc":old["chiusura_utc"],"pair":meta["pair"],
+                                   "pair_key":meta["pair_key"],"token":meta["base"],
+                                   "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
+                                   "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
+                        if charts.temporal_consistency(candidate,now=now)["fresh"]:
+                            # Preserve upstream observation and close clocks.
+                            cache[cache_key]=analyze_frame(candidate,now)
+                            result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
+                            entry["timeframe"][label]=cache[cache_key]
+                            continue
+                    except (ValueError,KeyError,TypeError,ArithmeticError):
+                        pass
                 if label == "4H" and isinstance(old_4h, dict):
                     try:
                         frame = from_old_4h(old_4h.get(entry["token"]), meta, now)
@@ -236,6 +262,9 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                               else "PARZIALE")
         entry["confronto_figure_4tf"] = kdd_candles.compare_context(entry["timeframe"])
         result["posizioni"].append(entry)
+    if periodic:
+        result["prossima_rotazione"]=(rotation+max(1,max_queries//4))%len(entries) if entries else 0
+        result["prossimo_frame"]=(frame_rotation+1)%len(frames)
     return result
 
 

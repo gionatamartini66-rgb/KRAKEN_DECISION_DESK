@@ -355,73 +355,107 @@ class Store:
         c.execute("UPDATE dossier_requests SET status='IN_ATTESA',"
                   " error='RIPRESA_DOPO_INTERRUZIONE' WHERE status='IN_CORSO'")
 
-    def run_due(self, worker, now=None):
-        """Execute only latest elapsed slot; record skipped nominal windows."""
+    def run_due(self, worker, now=None, *, limit=None, reservation=None, extra_family=None):
+        """One durable reservation at a time, dependency-first, no replay of missed slots.
+
+        The autonomous coordinator passes limit=1 so an explicit request can
+        take the shared runner lock between families. Existing callers can drain
+        the due set. A killed process cannot advance jobs it never started.
+        """
+        from scripts.kdd27_families import SPECS
         timestamp = int(instant(now).timestamp())
         with self.exclusive(nonblocking=True):
             with self.connection() as c:
                 c.execute("BEGIN IMMEDIATE")
                 self._recover(c)
+                if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trial_policy'").fetchone():
+                    active=c.execute("SELECT 1 FROM trial_policy WHERE starts<=? AND expires>?",(iso(instant(now)),iso(instant(now)))).fetchone()
+                    if not active:c.execute("UPDATE jobs SET enabled=0 WHERE profile='C'")
+                if reservation is None:
+                    # Profile C is executed exclusively by the budgeted coordinator.
+                    eligible=" AND profile!='C'"
+                else:eligible=""
                 rows = c.execute("SELECT name,interval_s,next_due_s FROM jobs"
-                                 " WHERE enabled=1 AND next_due_s<=?",
-                                 (timestamp,)).fetchall()
-                entries = []
-                for name, period, next_due in rows:
-                    missed = (timestamp - next_due) // period
-                    due = next_due + missed * period
-                    run_id = uuid.uuid4().hex
-                    c.execute("INSERT INTO runs(run_id,name,due_s,start_s,status,missed)"
-                              " VALUES(?,?,?,?,?,?)",
-                              (run_id, name, due, time.time(), "IN_CORSO", missed))
+                                 " WHERE enabled=1 AND next_due_s<=?"+eligible+
+                                 " ORDER BY next_due_s,name",(timestamp,)).fetchall()
+                c.commit()
+            extra=False
+            if not rows and reservation is not None and extra_family in SPECS:
+                with self.connection() as c:
+                    row=c.execute("SELECT name,interval_s,next_due_s FROM jobs WHERE name=? AND enabled=1",(extra_family,)).fetchone()
+                if row:
+                    rows=[(row[0],row[1],timestamp)]
+                    extra=True
+            by_name = {row[0]:row for row in rows}
+            ordered, visited = [], set()
+            def visit(name):
+                if name in visited or name not in by_name:
+                    return
+                visited.add(name)
+                for dep in SPECS.get(name,{}).get("dependencies",()):
+                    visit(dep)
+                ordered.append(by_name[name])
+            for name,_,_ in rows:
+                visit(name)
+            results = []
+            for name,period,next_due in ordered[:limit]:
+                missed = (timestamp - next_due) // period
+                due = next_due + missed * period
+                run_id = uuid.uuid4().hex
+                reserved = reservation(name) if reservation else None
+                with self.connection() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    c.execute("INSERT INTO runs(run_id,name,due_s,start_s,status,missed,metrics_json)"
+                              " VALUES(?,?,?,?,?,?,?)",
+                              (run_id,name,due,time.time(),"IN_CORSO",missed,
+                               encode({"reserved_calls":reserved}).decode()
+                               if reserved is not None else None))
                     if missed:
                         c.execute("INSERT INTO gaps VALUES(?,?,?,?,?)",
-                                  (run_id, name, next_due, due - period, missed))
-                    c.execute("UPDATE jobs SET next_due_s=? WHERE name=?",
-                              (due + period, name))
-                    entries.append((run_id, name, due, missed))
-                c.commit()
-            results = []
-            for run_id, name, due, missed in entries:
+                                  (run_id,name,next_due,due-period,missed))
+                    if not extra:
+                        c.execute("UPDATE jobs SET next_due_s=? WHERE name=?",
+                                  (due+period,name))
+                    c.commit()
                 try:
-                    measurement = worker(name, run_id, due)
-                    if not isinstance(measurement, dict) or "payload" not in measurement:
+                    measurement = worker(name,run_id,due)
+                    if not isinstance(measurement,dict) or "payload" not in measurement:
                         raise ValueError("Worker must return payload")
-                    payload = measurement["payload"]
-                    serialized = encode(payload)
-                    digest = sha(serialized)
-                    measured_at = measurement.get("observed_at") or iso()
-                    metrics = measurement.get("metrics") or {}
-                    cursor = measurement.get("cursor")
-                    state = measurement.get("state", "OSSERVATO")
+                    payload=measurement["payload"]
+                    serialized=encode(payload)
+                    digest=sha(serialized)
+                    measured_at=measurement.get("observed_at") or iso()
+                    metrics=dict(measurement.get("metrics") or {})
+                    if reserved is not None:
+                        metrics["reserved_calls"]=reserved
+                    cursor=measurement.get("cursor")
+                    state=measurement.get("state","OSSERVATO")
                     if state not in ("OSSERVATO","NON_ACQUISITO","NON_DISPONIBILE",
                                      "RINVIATO_BUDGET"):
                         raise ValueError("Invalid producer observation state")
-                    observation_id = sha(encode([run_id, name, measured_at, digest]))
+                    observation_id=sha(encode([run_id,name,measured_at,digest]))
                     with self.connection() as c:
                         c.execute("BEGIN IMMEDIATE")
                         c.execute("INSERT OR IGNORE INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
-                                  (observation_id, run_id, name, measured_at, iso(),
-                                   digest, sqlite3.Binary(zlib.compress(serialized)),
-                                   len(serialized), state))
+                                  (observation_id,run_id,name,measured_at,iso(),digest,
+                                   sqlite3.Binary(zlib.compress(serialized)),len(serialized),state))
                         if cursor is not None:
                             c.execute("INSERT INTO cursors VALUES(?,?,?)"
                                       " ON CONFLICT(family) DO UPDATE SET "
                                       "data_json=excluded.data_json,updated_at=excluded.updated_at",
-                                      (name, encode(cursor).decode(), iso()))
-                        c.execute("UPDATE runs SET status=?,finish_s=?,"
-                                  "metrics_json=?,snapshot_sha=? WHERE run_id=?",
-                                  ("RIUSCITO" if state=="OSSERVATO" else state,
-                                   time.time(), encode(metrics).decode(), digest, run_id))
+                                      (name,encode(cursor).decode(),iso()))
+                        c.execute("UPDATE runs SET status=?,finish_s=?,metrics_json=?,snapshot_sha=? WHERE run_id=?",
+                                  ("RIUSCITO" if state=="OSSERVATO" else state,time.time(),
+                                   encode(metrics).decode(),digest,run_id))
                         c.commit()
-                    results.append({"run_id": run_id,
-                                    "status": "RIUSCITO" if state=="OSSERVATO" else state,
-                                    "missed": missed,"family":name,"sha256": digest})
+                    results.append({"run_id":run_id,"status":"RIUSCITO" if state=="OSSERVATO" else state,
+                                    "missed":missed,"family":name,"sha256":digest})
                 except Exception as exc:
                     with self.connection() as c:
-                        c.execute("UPDATE runs SET status='ERRORE',finish_s=?,error=?"
-                                  " WHERE run_id=?", (time.time(), type(exc).__name__, run_id))
-                    results.append({"run_id": run_id, "status": "ERRORE",
-                                    "error": type(exc).__name__, "missed": missed})
+                        c.execute("UPDATE runs SET status='ERRORE',finish_s=?,error=? WHERE run_id=?",
+                                  (time.time(),type(exc).__name__,run_id))
+                    results.append({"run_id":run_id,"status":"ERRORE",
+                                    "error":type(exc).__name__,"missed":missed,"family":name})
             return results
 
     def run_manual_monitor(self, worker, now=None):
@@ -659,7 +693,7 @@ class Store:
         return results
 
 
-def real_family_worker(store, name, run_id, due):
+def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=None, allow_private=False):
     """Execute ONE existing source producer in its own due window."""
     from scripts import kdd27_families as families
     from scripts.kdd27_telemetry import Telemetry
@@ -674,15 +708,31 @@ def real_family_worker(store, name, run_id, due):
                 "observed_at":iso(),"state":"RINVIATO_BUDGET",
                 "metrics":{"source_calls":0,"provider_paused":blocked},
                 "cursor":None}
-    meter=Telemetry()
+    ceiling=families.SPECS[name]["producer_budget_calls"]
+    if max_calls is not None:
+        ceiling=min(ceiling,max_calls)
+    if ceiling<=0 or (name=="wallet_spot" and not allow_private and
+                     not (overrides and "balance_observe" in overrides)):
+        return {"payload":{"family":name,"stato":"NON_ACQUISITO",
+                           "motivo":"SALDO_NON_AUTORIZZATO" if name=="wallet_spot" else "BUDGET_GIORNALIERO"},
+                "observed_at":iso(),"state":"RINVIATO_BUDGET",
+                "metrics":{"total":{"calls":0,"bytes":0,"errors":0}}}
+    meter=Telemetry(max_calls=ceiling,paused=paused)
     try:
         with meter:
-            result=families.collect(store,name)
+            result=families.collect(store,name,overrides=dict(overrides or {},max_calls=ceiling))
+    except (Exception,SystemExit) as exc:
+        result={"payload":{"family":name,"stato":"NON_ACQUISITO","motivo":type(exc).__name__},
+                "observed_at":iso(),"state":"NON_ACQUISITO","metrics":{}}
     finally:
         if hasattr(meter,"ended_utc"):
             store.record_throttles(meter.report().get("rate_limited",[]))
     measured=meter.report()
     measured.update(result.get("metrics") or {})
+    measured['source_calls']=measured['total']['calls']
+    measured['call_accounting']='URLLIB_MISURATO'
+    if measured.get('budget_denied') and result.get('state')!='OSSERVATO':
+        result['state']='RINVIATO_BUDGET'
     return {"payload":result["payload"],
             "observed_at":result.get("observed_at") or iso(),
             "state":result.get("state","OSSERVATO"),

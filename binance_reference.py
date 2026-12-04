@@ -69,22 +69,32 @@ def parse_ticker(x):
             "spread_pct":100*(ask-bid)/((ask+bid)/2),
             "change_24h_pct":move}
 
-def collect(tokens, pairs_kraken, ticker_kraken, *, shortlist=()):
+def collect(tokens, pairs_kraken, ticker_kraken, *, shortlist=(), catalog=None, request=None):
     """Market data 24h rolling; Binance USDC + USDT vs Kraken EUR + USD + USDC.
     The different quote-currency coverage is explicitly disclosed in each result.
     """
-    tokens = list(dict.fromkeys(t.upper() for t in tokens if t and t.isalnum()))[:20]
+    tokens = list(dict.fromkeys(t.upper() for t in tokens if t and t.isalnum()))
+    request=request or api
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    info = api("exchangeInfo")
+    info = catalog if catalog is not None else request("exchangeInfo")
     permitted = {x["symbol"] for x in info.get("symbols",[])
                  if x.get("status") == "TRADING" and x.get("isSpotTradingAllowed",True)}
     symbols = [t + q for t in tokens for q in QUOTES if t+q in permitted]
     if not symbols:
         return {"status":"NO_PAIR", "observed_utc":now, "tokens":[],
                 "note":"Nessuna coppia Binance nei due quote indicati"}
-    tick = api("ticker/24hr", symbols=json.dumps(symbols,separators=(",",":")))
-    if not isinstance(tick,list):
-        raise ValueError("Binance bulk ticker unexpected schema")
+    # Bounded batches by symbols (not a fixed portfolio-size limit).
+    tick=[]
+    for start in range(0,len(symbols),40):
+        try:
+            batch=request("ticker/24hr",symbols=json.dumps(symbols[start:start+40],separators=(",",":")))
+            if not isinstance(batch,list):
+                raise ValueError("Binance bulk ticker unexpected schema")
+            tick.extend(batch)
+        except (OSError,ValueError,RuntimeError):
+            # Missing batches retain their requested token rows with an explicit
+            # unavailable state; not a claim that the pair is not listed.
+            continue
     ticker_by_symbol = {x["symbol"]:parse_ticker(x) for x in tick
                         if isinstance(x,dict) and x.get("symbol") in symbols}
     kraken = kraken_24h_base_volumes(pairs_kraken, ticker_kraken, tokens)
@@ -93,7 +103,7 @@ def collect(tokens, pairs_kraken, ticker_kraken, *, shortlist=()):
         rows = [dict(ticker_by_symbol[tok+q],quote=q)
                 for q in QUOTES if tok+q in ticker_by_symbol]
         if not rows:
-            result.append({"token":tok,"status":"NOT_LISTED_FOR_QUOTE","binance_pairs":[]})
+            result.append({"token":tok,"status":("TICKER_NON_DISPONIBILE" if any(tok+q in permitted for q in QUOTES) else "NOT_LISTED_FOR_QUOTE"),"binance_pairs":[]})
             continue
         bk_base = sum(row["base_qty_24h"] for row in rows)
         kr_base = sum(row["base_qty_24h"] for row in kraken.get(tok,{}).values())
@@ -120,7 +130,7 @@ def collect(tokens, pairs_kraken, ticker_kraken, *, shortlist=()):
         choice = max(record["binance_pairs"],key=lambda x:x["base_qty_24h"])
         done += 1
         try:
-            book = api("depth",symbol=choice["pair"],limit=10)
+            book = request("depth",symbol=choice["pair"],limit=10)
             bids = book.get("bids",[])
             asks = book.get("asks",[])
             bsum = sum(positive(q) for _,q in bids[:10])

@@ -18,13 +18,14 @@ _FAMILIES = (
  ("market_catalog",3600,1800,1800,2,()),
  ("scanner",21600,10800,3600,24,("market_catalog",)),
  ("portfolio_4tf",21600,10800,7200,80,("market_catalog","wallet_spot")),
- ("spot_book",7200,3600,300,4,("scanner",)),
- ("spot_trades",7200,3600,300,4,("scanner",)),
- ("binance_spot",7200,3600,900,6,("market_catalog","wallet_spot")),
- ("futures_public",7200,3600,900,2,()),
+ ("spot_book",7200,3600,300,4,("market_catalog","wallet_spot")),
+ ("spot_trades",7200,3600,300,4,("market_catalog","wallet_spot")),
+ ("binance_catalog",21600,21600,21600,1,()),
+ ("binance_spot",7200,3600,900,6,("market_catalog","wallet_spot","binance_catalog")),
+ ("futures_public",7200,3600,900,22,()),
  ("fundamentals",43200,21600,86400,9,("market_catalog","wallet_spot","portfolio_4tf")),
  ("primary_events",43200,21600,86400,8,("fundamentals",)),
- ("network_defi",43200,21600,86400,15,("wallet_spot",)),
+ ("network_defi",43200,21600,86400,41,("wallet_spot",)),
  ("macro_context",43200,21600,86400,1,()),
  ("decision_review",21600,10800,86400,8,()),
 )
@@ -34,14 +35,22 @@ FAMILY_PROVIDERS = {
  "wallet_spot":("kraken",), "market_catalog":("kraken",),
  "scanner":("kraken",), "portfolio_4tf":("kraken",),
  "spot_book":("kraken",),"spot_trades":("kraken",),
- "binance_spot":("binance",),"futures_public":("kraken",),
+ "binance_catalog":("binance",), "binance_spot":("binance",),"futures_public":("kraken",),
  "fundamentals":("coingecko","github"),
  "primary_events":("github",), "network_defi":("defillama",),
  "macro_context":("coingecko",), "decision_review":("kraken",)
 }
 
+TRIAL_PERIODS = {
+ "wallet_spot":1200,"market_catalog":1200,"scanner":7200,
+ "portfolio_4tf":900,"spot_book":7200,"spot_trades":7200,
+ "binance_catalog":21600,"binance_spot":7200,"futures_public":3600,
+ "fundamentals":21600,"primary_events":14400,"network_defi":21600,
+ "macro_context":21600,"decision_review":21600,
+}
+
 SPECS = OrderedDict((name,dict(
-    name=name,intervals={"A":a,"B":b},ttl_s=ttl,
+    name=name,intervals={"A":a,"B":b,"C":TRIAL_PERIODS[name]},ttl_s=ttl,
     producer_budget_calls=calls,dependencies=dependencies,
     approved=False,
 )) for name,a,b,ttl,calls,dependencies in _FAMILIES)
@@ -113,7 +122,8 @@ def collect(store, family, now=None, *, overrides=None):
     deps={}
     try:
         for dep in spec["dependencies"]:
-            deps[dep]=source(store,dep,now)
+            deps[dep]=source(store,dep,now,require_fresh=not (
+                dep=="scanner" and family in ("spot_book","spot_trades")))
     except MissingSource as exc:
         return {"state":"NON_ACQUISITO", "observed_at":now.isoformat(),
                 "payload":{"stato":"NON_ACQUISITO","motivo":str(exc),
@@ -125,13 +135,31 @@ def collect(store, family, now=None, *, overrides=None):
     result={}
     cursor=None
     if family=="wallet_spot":
-        status=(overrides["saldo"]() if "saldo" in overrides
-                else desk.aggiorna_saldo_sola_lettura())
-        wallet=desk.load("portafoglio.json",{"posizioni":[]})
-        result={"saldo_refresh":status,"wallet":wallet,
-                "wallet_sha256":desk.fotografia_portafoglio_sha256(wallet)}
-        if status.get("stato") != "RIUSCITO":
-            result["stato"]="NON_DISPONIBILE"
+        if "saldo" in overrides:  # backwards-compatible synthetic hook only
+            status=overrides["saldo"]()
+            wallet=desk.load("portafoglio.json",{"posizioni":[]})
+            result={"saldo_refresh":status,"wallet":wallet,
+                    "wallet_sha256":desk.fotografia_portafoglio_sha256(wallet)}
+            if status.get("stato")!="RIUSCITO":result["stato"]="NON_DISPONIBILE"
+        else:
+            import kraken_readonly,kdd_saldi
+            observe=overrides.get("balance_observe",kraken_readonly.observe_balance)
+            photo=observe()
+            original=desk.load("portafoglio.json",{})
+            prior=store.latest("wallet_spot",observed_only=True)
+            older=(prior or {}).get("payload",{}).get("wallet",{})
+            # Carry archived roster transitions only within the same T0.
+            if (older.get("t0_sha256") and older.get("t0_sha256")==original.get("t0_sha256")
+                    and older.get("t0_id")==original.get("t0_id")):
+                original=dict(original,**{k:older[k] for k in (
+                    "posizioni","token_visti_in_precedenza","storico_transizioni_posizioni",
+                    "fotografie_movimenti_balanceex") if k in older})
+            wallet=kdd_saldi.project_snapshot(photo,original)
+            now=stamped(photo["acquired_utc"])
+            if now is None:raise ValueError("Saldo senza timestamp")
+            result={"saldo_refresh":{"stato":"RIUSCITO","controllato_utc":now.isoformat()},
+                    "wallet":wallet,"wallet_sha256":desk.fotografia_portafoglio_sha256(wallet)}
+            count.calls=1
     elif family=="market_catalog":
         pairs=count("AssetPairs")
         tickers=count("Ticker")
@@ -156,7 +184,7 @@ def collect(store, family, now=None, *, overrides=None):
             old=store.latest("scanner",observed_only=True)
             previous=(old["payload"].get("ricerca") if old else None)
         chosen,report,_=ricerca_setup.scan(markets,conf,count,now.timestamp(),
-                                  max_requests=spec["producer_budget_calls"],
+                                  max_requests=min(spec["producer_budget_calls"],overrides.get("max_calls",spec["producer_budget_calls"])),
                                   previous=previous)
         result={"shortlist":chosen,"ricerca":report,
                 "copertura":report.get("copertura_progressiva_pct"),
@@ -166,59 +194,112 @@ def collect(store, family, now=None, *, overrides=None):
         import patrimonio_4tf
         catalog=deps["market_catalog"]
         portfolio=deps["wallet_spot"]["wallet"]
+        previous=store.latest("portfolio_4tf",observed_only=True)
+        old=(previous or {}).get("payload")
+        rotation=(store.get_cursor("portfolio_4tf") or {}).get("rotation",0)
         result=patrimonio_4tf.collect(
             portfolio, {"rilevazione_utc":now.isoformat()},
             asset_pairs=catalog["pairs"],fetch=count,
-            now=now,max_queries=spec["producer_budget_calls"])
+            now=now,max_queries=min(spec["producer_budget_calls"],overrides.get("max_calls",spec["producer_budget_calls"])),previous=old,
+            rotation=rotation,periodic=True,frame_rotation=(store.get_cursor("portfolio_4tf") or {}).get("frame_rotation",0))
+        cursor={"rotation":result.get("prossima_rotazione",0),"frame_rotation":result.get("prossimo_frame",0)}
     elif family in ("spot_book","spot_trades"):
-        rows=(deps["scanner"].get("shortlist") or [])[:4]
+        import serve,patrimonio_4tf,flusso_spot
+        cat=deps["market_catalog"]["pairs"]
+        catalog=serve.spot_catalog(lambda name:cat)
+        roster={}
+        for row in deps["wallet_spot"]["wallet"].get("posizioni",[]):
+            if not isinstance(row,dict):continue
+            meta,_,_=patrimonio_4tf.select_pair(row.get("token",""),catalog)
+            if meta:roster[meta["pair_key"]]=meta
+        scan=store.latest("scanner",observed_only=True)
+        for row in (scan or {}).get("payload",{}).get("shortlist",[]):
+            meta=catalog.get(row.get("pair_key"))
+            if meta and meta["pair"]==row.get("pair"):
+                roster[meta["pair_key"]]=meta
+        keys=sorted(roster)
+        last=(store.get_cursor(family) or {}).get("last")
+        pos=next((i+1 for i,k in enumerate(keys) if k==last),0)
+        rotated=keys[pos:]+keys[:pos]
+        focus=[k for k in overrides.get("focus_pairs",[]) if k in catalog][:2]
+        for k in focus:roster.setdefault(k,catalog[k])
+        selected=list(dict.fromkeys(focus+rotated))[:count.ceiling]
+        rows=[roster[k] for k in selected]
         observations=[]
-        if family=="spot_trades":
-            import flusso_spot
-            for row in rows:
-                if not row.get("pair") or not row.get("pair_key"):
-                    continue
-                if count.calls>=count.ceiling:
-                    break
-                outcome=flusso_spot.fetch(row["pair"],row["pair_key"],
-                                          now=now.timestamp(),fetcher=count)
-                observations.append(outcome)
-        else:
-            for row in rows:
-                if not row.get("pair_key") or not row.get("pair"):
-                    continue
-                try:
-                    raw=count("Depth",pair=row["pair_key"],count=10)
-                    observations.append({"pair":row["pair"],"data":raw,
-                                         "stato":"OSSERVATO"})
-                except (OSError,ValueError,RuntimeError,TypeError) as exc:
-                    observations.append({"pair":row["pair"],"stato":"NON_DISPONIBILE",
-                                         "motivo":type(exc).__name__})
-        result={"coppie":observations,"campione_scanner":len(rows),
-                "copertura":len(observations)}
-        if not any(row.get("stato") in ("OSSERVATO","COMPLETO_4H",
-                    "FINESTRA_4H_NON_COPERTA") for row in observations):
-            result["stato"]="NON_DISPONIBILE"
+        for row in rows:
+            if count.calls>=count.ceiling:break
+            key=row["pair_key"]
+            try:
+                if family=="spot_trades":
+                    outcome=flusso_spot.fetch(row["pair"],key,now=None,
+                        fetcher=count,aliases=flusso_spot.catalog_aliases(cat,key,row["pair"]),
+                        max_pages=1)
+                else:
+                    raw=count("Depth",pair=key,count=10)
+                    import costi_spot
+                    book=costi_spot._validated_cross_book(multi.checked_depth(raw,key,row["pair"],catalog))
+                    outcome={"pair":row["pair"],"data":book,"stato":"OSSERVATO"}
+                outcome=dict(outcome,pair_key=key,acquisizione_utc=desk.NOW().isoformat())
+            except (OSError,ValueError,RuntimeError,TypeError) as exc:
+                outcome={"pair":row["pair"],"pair_key":key,"stato":"NON_DISPONIBILE",
+                         "motivo":type(exc).__name__}
+            observations.append(outcome)
+        scanner=store.latest("scanner",observed_only=True)
+        result={"coppie":observations,"universo_coppie":len(keys),
+                "selezione_scanner_utc":(scanner or {}).get("observed_at"),
+                "limite":"La selezione storica non certifica prezzi/book attuali; campione a rotazione.",
+                "copertura":sum(r.get("stato") in ("OSSERVATO","COMPLETO_4H",
+                    "FINESTRA_4H_NON_COPERTA") for r in observations)}
+        rotated_done=[r["pair_key"] for r in observations if r["pair_key"] in rotated and r["pair_key"] not in focus]
+        cursor={"last":rotated_done[-1] if rotated_done else last} if observations else None
+        if not result["copertura"]:result["stato"]="NON_DISPONIBILE"
+    elif family=="binance_catalog":
+        import binance_reference
+        request=overrides.get("binance_request",binance_reference.api)
+        raw=request("exchangeInfo")
+        if not isinstance(raw,dict) or not isinstance(raw.get("symbols"),list):
+            raise ValueError("Catalogo Binance non valido")
+        # Only metadata needed by the original ticker producer; no raw 18 MB cache.
+        result={"symbols":[{k:row[k] for k in ("symbol","status","isSpotTradingAllowed") if k in row}
+                           for row in raw["symbols"] if isinstance(row,dict)],
+                "fonte":"Binance public exchangeInfo"}
+        now=desk.NOW()
+        count.calls=1
     elif family=="binance_spot":
         import binance_reference
         cat=deps["market_catalog"]
         wallet=deps["wallet_spot"]["wallet"]
         tokens=sorted({row["token"] for row in wallet.get("posizioni",[])
                        if isinstance(row,dict) and isinstance(row.get("token"),str)})
+        scan=store.latest("scanner",observed_only=True)
+        tokens+= [r["token"] for r in (scan or {}).get("payload",{}).get("shortlist",[])
+                  if isinstance(r.get("token"),str)]
+        bounded=BoundCalls(overrides.get("binance_request",binance_reference.api),count.ceiling)
         result=binance_reference.collect(tokens,cat["pairs"],cat["tickers"],
-                                         shortlist=())
-        # Provider function has its own bounded 2-call default here (no shortlist).
-        count.calls=2 if result.get("status")!="NO_PAIR" else 1
-        if result.get("status")!="OK":
+                   catalog=deps["binance_catalog"],request=bounded)
+        count.calls=bounded.calls
+        result["catalogo_osservato_utc"]=store.latest("binance_catalog",observed_only=True)["observed_at"]
+        if not any(r.get("status")=="OK" for r in result.get("tokens",[])):
             result["stato"]="NON_DISPONIBILE"
     elif family=="futures_public":
         import kdd_futures_flow
-        result=kdd_futures_flow.collect(now,request=(
-            overrides.get("futures_request",desk.request)))
-        count.calls=2
-        if not any(isinstance(result.get(key),dict)
-                   and result[key].get("stato")=="OSSERVATO"
-                   for key in ("funding","esecuzioni")):
+        wallet=store.latest("wallet_spot",observed_only=True)
+        scanner=store.latest("scanner",observed_only=True)
+        tokens=[r.get("token") for r in (wallet or {}).get("payload",{}).get("wallet",{}).get("posizioni",[])]
+        candidates=[r.get("token") for r in (scanner or {}).get("payload",{}).get("shortlist",[])]
+        old=store.get_cursor(family) or {}
+        slot=int(now.timestamp())//14400
+        deep=4 if slot!=old.get("deep_slot") else 0
+        bounded=BoundCalls(overrides.get("futures_request",desk.request),count.ceiling)
+        result=kdd_futures_flow.collect_markets(tokens,candidates=candidates,previous=old,
+                 request=bounded,clock=lambda:desk.NOW(),deep_limit=deep,include_catalog=True)
+        count.calls=bounded.calls
+        cursor=dict(old)
+        if deep and any(r.get("approfondimento",{}).get("stato")=="CAMPIONATO" for r in result["righe"]):
+            cursor["deep_slot"]=slot
+            cursor["ultimo_approfondito"]=result.get("ultimo_approfondito")
+        result["deep_limit"]=deep
+        if not any(r.get("ticker",{}).get("stato")=="OSSERVATO" for r in result["righe"]):
             result["stato"]="NON_DISPONIBILE"
     elif family=="fundamentals":
         import dossier_trade
@@ -282,6 +363,7 @@ def collect(store, family, now=None, *, overrides=None):
         import dossier_trade
         result=dossier_trade.global_context()
         count.calls=1
+        if not isinstance(result,dict) or result.get("errore"):result={"stato":"NON_DISPONIBILE","dati":result}
     else:
         import verifica_piani
         import studio_delta
