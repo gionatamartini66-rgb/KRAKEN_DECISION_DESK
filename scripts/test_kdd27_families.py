@@ -259,4 +259,3 @@ class AutonomyTests(unittest.TestCase):
                            reservation=lambda _:0,extra_family="spot_book")
         self.assertEqual(names[-1],"spot_book")
         self.assertEqual(before,self.store.status()["jobs"])
-

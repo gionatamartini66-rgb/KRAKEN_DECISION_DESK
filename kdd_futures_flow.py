@@ -659,7 +659,7 @@ def markets_at_read(source, tokens, now):
             if original.get("contratto") is not None:row={"token":token,"stato":"NON_VERIFICATO"}
         output.append(row)
     return {"schema":MULTI_VERSION,"stato":"EVIDENZE_CON_LIMITI","righe":output,
-            "richieste":source["richieste"],"budget":2+5*deep_limit,
+            "richieste":source["richieste"],"budget":2+5*DEEP_LIMIT,
             "ultimo_approfondito":source.get("ultimo_approfondito"),"limite":MULTI_LIMIT}
 
 def participation_context(verified):
