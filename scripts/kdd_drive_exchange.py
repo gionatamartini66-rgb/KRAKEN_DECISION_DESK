@@ -941,7 +941,10 @@ def _receive_locked(raw, *, synced=False):
                 "PUBBLICAZIONE_INCERTA: inbox da riconciliare") from exc
         return sha
 
-    proposal, candidate_bundle = validate_raw(raw,require_current=True)
+    # A synced document may arrive after its economic observations expire.
+    # Validate its original evidence and chronology, without making receipt
+    # an economic decision. Direct publication retains the freshness gate.
+    proposal, candidate_bundle = validate_raw(raw,require_current=not synced)
     # Only approvals can be named as an approved predecessor.
     if proposal["sostituisce_sha256"] != _approved_head(approved):
         raise bridge.BridgeError("Revisione non collegata all'ultima versione approvata")
@@ -975,10 +978,11 @@ def _receive_locked(raw, *, synced=False):
         os.chmod(stage, 0o600)
         if _private_file_identity(final) != before:
             raise bridge.BridgeError("Inbox privata mutata durante ricezione: STOP")
-        try:
-            bridge.require_current_evidence(proposal,candidate_bundle,proposal_evidence(proposal))
-        except bridge.BridgeError as exc:
-            raise ProposalValidationError("Evidenze scadute prima della ricezione: nuova quantificazione") from exc
+        if not synced:
+            try:
+                bridge.require_current_evidence(proposal,candidate_bundle,proposal_evidence(proposal))
+            except bridge.BridgeError as exc:
+                raise ProposalValidationError("Evidenze scadute prima della ricezione: nuova quantificazione") from exc
         try:
             os.replace(stage, final)
         except OSError as exc:
@@ -1516,6 +1520,7 @@ def render_page(token):
     except bridge.BridgeError:
         validation_error = "STOP VALIDAZIONE: ricezione KDD non verificabile"
     document_history = None
+    evidence_origin = evidence_tokens = ""
     deliberation_error = None
     approvals, events = {}, []
     try:
@@ -1569,9 +1574,16 @@ def render_page(token):
         economic_notice=""
         if evidence is not None:
             v=state["evidenze_mirate_alla_lettura"]
+            evidence_origin=proposal["snapshot_id"]
+            evidence_tokens=" ".join(evidence["pubblico"]["richiesti"])
             economic_notice=("<p>Evidenze economiche · saldo "+esc(v["saldo_utc"])+" · ticker "+
                              esc(v["ticker_utc"])+" · "+esc("ATTUALI" if economic_current else "DA AGGIORNARE")+
                              ". Dossier conoscitivo conservato con data propria.</p>")
+            if not economic_current:
+                economic_notice+=("<p class='warn' role='status'>Proposta ricevuta e conservata; "
+                    "il confronto sottostante è quello originale, non una quantificazione attuale. "
+                    "Conferma sospesa. <a href='#kdd-evidence-refresh'>Acquisisci evidenze mirate</a>, "
+                    "discuti gli effetti in chat e ricevi la nuova versione prima di confermare.</p>")
         preview = ("<p>SOLO PROVA DI FUNZIONALITÀ · nessun GO finanziario.</p><p><b>" + ("VERSIONE APPROVATA · STORICO" if already_approved else ("RIFIUTATA / RINVIATA" if declined else "NON APPROVATA")) + "</b> · SHA256 " + esc(sha) +
                    "</p><p>Fotografia " + esc(proposal["snapshot_utc"]) +
                    " · mercato " + esc(state["mercato"]["stato"]) +
@@ -1712,18 +1724,18 @@ La preparazione privata senza Drive è destinata a sviluppo e controprove.
 Desktop Commander non è un requisito di esercizio del KDD.</p>
 <button onclick='kddSend("/gpt/prepara-chat","","text/plain")'>
 Prepara fotografia privata di prova</button></details></section>
-<section><h2>Evidenze economiche per una discussione in corso</h2>
+<section id="kdd-evidence-refresh"><h2>Evidenze economiche per una discussione in corso</h2>
 <p>Usa l'identità della fotografia discussa in chat e indica gli asset da confrontare,
 inclusi quelli da usare per finanziamento. Il saldo e le quotazioni del patrimonio
 sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier.</p>
-<input id="kdd-evidence-origin" maxlength="64" placeholder="Snapshot ID dalla chat">
-<input id="kdd-evidence-tokens" maxlength="840" placeholder="Asset, separati da spazi">
+<input id="kdd-evidence-origin" maxlength="64" placeholder="Snapshot ID dalla chat" value='""" + esc(evidence_origin) + """'>
+<input id="kdd-evidence-tokens" maxlength="840" placeholder="Asset, separati da spazi" value='""" + esc(evidence_tokens) + """'>
 <button onclick="kddEvidence()">Acquisisci evidenze mirate</button>
 <p><a href="/dossier/stato">Stato richieste</a></p></section>
 <section><h2>2 · Ricezione della proposta da Drive</h2><p>FolderSync
 deposita proposta_portafoglio.json nella cartella KDD_TEST_SAMSUNG;
 il KDD controlla origine, integrità e versione prima di presentarla.
-La ricezione NON approva, NON invia ordini e NON esegue operazioni. Una proposta valida e temporalmente successiva può diventare corrente senza decisione sulla precedente, che resta nello storico.</p>
+La ricezione conserva il documento senza approvarlo o eseguire operazioni. La proposta valida e temporalmente successiva diventa il documento più recente; la precedente resta nello storico. Se le evidenze economiche sono scadute, il confronto originale resta consultabile e la conferma richiede una nuova quantificazione.</p>
 <details><summary>Apri la proposta da Drive (legacy)</summary><p>La sincronizzazione
 deve essere configurata e verificata separatamente. Se il file non è leggibile
 il KDD segnala STOP e conserva visibile la proposta privata già valida.</p></details>
