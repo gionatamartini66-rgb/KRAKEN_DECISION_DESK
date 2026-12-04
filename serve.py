@@ -578,6 +578,12 @@ def decision_home():
         # below links to it without another copy of the scenario.
         blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"
             "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>"+current_article+"</section>")
+    elif economic_proposal and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
+        blocks.insert(1,"<section id='kdd-pending-document' aria-label='Proposta ricevuta da riesaminare'>"
+            "<p><strong>Proposta GPT ricevuta · DA AGGIORNARE</strong></p>"
+            "<p>Versione "+esc(proposal_sha)+" · confronto originale consultabile; "
+            "non è una priorità economica corrente. "
+            "<a href='/gpt'>Apri la proposta e aggiorna le evidenze</a>.</p></section>")
 
     # Pair provenance belongs to the same completed snapshot and wallet digest.
     dossier = None
