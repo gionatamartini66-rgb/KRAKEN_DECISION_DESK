@@ -18,15 +18,15 @@ _FAMILIES = (
  ("market_catalog",3600,1800,1800,2,()),
  ("scanner",21600,10800,3600,24,("market_catalog",)),
  ("portfolio_4tf",21600,10800,7200,80,("market_catalog","wallet_spot")),
- ("spot_book",7200,3600,300,4,("market_catalog","wallet_spot")),
- ("spot_trades",7200,3600,300,4,("market_catalog","wallet_spot")),
+ ("spot_book",7200,3600,300,12,("market_catalog","wallet_spot")),
+ ("spot_trades",7200,3600,300,12,("market_catalog","wallet_spot")),
  ("binance_catalog",21600,21600,21600,1,()),
- ("binance_spot",7200,3600,900,6,("market_catalog","wallet_spot","binance_catalog")),
+ ("binance_spot",7200,3600,900,12,("market_catalog","wallet_spot","binance_catalog")),
  ("futures_public",7200,3600,900,22,()),
  ("fundamentals",43200,21600,86400,9,("market_catalog","wallet_spot","portfolio_4tf")),
- ("primary_events",43200,21600,86400,8,("fundamentals",)),
- ("network_defi",43200,21600,86400,41,("wallet_spot","fundamentals")),
- ("macro_context",43200,21600,86400,1,()),
+ ("primary_events",43200,21600,86400,8,("fundamentals","market_catalog")),
+ ("network_defi",43200,21600,86400,48,("wallet_spot","fundamentals")),
+ ("macro_context",43200,21600,86400,5,()),
  ("decision_review",21600,10800,86400,8,()),
 )
 # A provider pause blocks only families actually querying that provider.
@@ -42,11 +42,11 @@ FAMILY_PROVIDERS = {
 }
 
 TRIAL_PERIODS = {
- "wallet_spot":1200,"market_catalog":1200,"scanner":7200,
- "portfolio_4tf":900,"spot_book":7200,"spot_trades":7200,
- "binance_catalog":21600,"binance_spot":7200,"futures_public":3600,
- "fundamentals":21600,"primary_events":14400,"network_defi":21600,
- "macro_context":21600,"decision_review":21600,
+ "wallet_spot":1200,"market_catalog":600,"scanner":3600,
+ "portfolio_4tf":900,"spot_book":1800,"spot_trades":1800,
+ "binance_catalog":10800,"binance_spot":900,"futures_public":600,
+ "fundamentals":10800,"primary_events":3600,"network_defi":10800,
+ "macro_context":3600,"decision_review":10800,
 }
 
 SPECS = OrderedDict((name,dict(
@@ -122,8 +122,17 @@ def collect(store, family, now=None, *, overrides=None):
     deps={}
     try:
         for dep in spec["dependencies"]:
-            deps[dep]=source(store,dep,now,require_fresh=not (
-                dep=="scanner" and family in ("spot_book","spot_trades")))
+            try:
+                deps[dep]=source(store,dep,now,require_fresh=dep!="wallet_spot")
+            except MissingSource:
+                if dep!="wallet_spot":raise
+                # Existing locally registered identities only; no new private API.
+                registered=desk.load("portafoglio.json",{})
+                rows=registered.get("posizioni") if isinstance(registered,dict) else None
+                if not isinstance(rows,list):raise
+                deps[dep]={"wallet":{"posizioni":[{"token":r.get("token")} for r in rows if isinstance(r,dict)]},
+                           "roster_origin":"REGISTRO_LOCALE_NON_AGGIORNATO",
+                           "roster_osservato_utc":registered.get("data_ora_saldo_privato_utc")}
     except MissingSource as exc:
         return {"state":"NON_ACQUISITO", "observed_at":now.isoformat(),
                 "payload":{"stato":"NON_ACQUISITO","motivo":str(exc),
@@ -131,7 +140,7 @@ def collect(store, family, now=None, *, overrides=None):
                 "metrics":{"source_calls":0,"max_calls":spec["producer_budget_calls"],
                            "missing_dependency":str(exc)},
                 "cursor":None}
-    count=BoundCalls(overrides.get("kraken",desk.kraken),spec["producer_budget_calls"])
+    count=BoundCalls(overrides.get("kraken",desk.kraken),min(spec["producer_budget_calls"],overrides.get("max_calls",spec["producer_budget_calls"])))
     result={}
     cursor=None
     if family=="wallet_spot":
@@ -150,7 +159,10 @@ def collect(store, family, now=None, *, overrides=None):
             older=(prior or {}).get("payload",{}).get("wallet",{})
             # Carry archived roster transitions only within the same T0.
             if (older.get("t0_sha256") and older.get("t0_sha256")==original.get("t0_sha256")
-                    and older.get("t0_id")==original.get("t0_id")):
+                    and older.get("t0_id")==original.get("t0_id")
+                    and stamped(older.get("data_ora_saldo_privato_utc"))
+                    and (not stamped(original.get("data_ora_saldo_privato_utc")) or
+                         stamped(older.get("data_ora_saldo_privato_utc"))>=stamped(original.get("data_ora_saldo_privato_utc")))):
                 original=dict(original,**{k:older[k] for k in (
                     "posizioni","token_visti_in_precedenza","storico_transizioni_posizioni",
                     "fotografie_movimenti_balanceex") if k in older})
@@ -161,13 +173,24 @@ def collect(store, family, now=None, *, overrides=None):
                     "wallet":wallet,"wallet_sha256":desk.fotografia_portafoglio_sha256(wallet)}
             count.calls=1
     elif family=="market_catalog":
-        pairs=count("AssetPairs")
+        previous=store.latest("market_catalog",observed_only=True)
+        old=(previous or {}).get("payload",{})
+        meta_time=stamped(old.get("catalogo_osservato_utc"))
+        reuse=bool(meta_time and 0<=(now-meta_time).total_seconds()<10800
+                   and isinstance(old.get("pairs"),dict) and old["pairs"]
+                   and not old.get("catalogo_da_riesaminare"))
+        pairs=old["pairs"] if reuse else count("AssetPairs")
+        catalog_time=meta_time if reuse else (desk.NOW() if "kraken" not in overrides else now)
         tickers=count("Ticker")
         if not isinstance(pairs,dict) or not isinstance(tickers,dict):
             raise ValueError("Invalid Kraken catalog/ticker")
         ticker_clock=desk.NOW() if "kraken" not in overrides else now
         markets,rates=multi.assemble(pairs,tickers)
         result={"pairs":pairs,"tickers":tickers,
+                "catalogo_osservato_utc":catalog_time.isoformat(),
+                "catalogo_riusato":reuse,
+                "catalogo_chiavi_non_riconciliate":sorted(set(tickers)-set(pairs)),
+                "catalogo_da_riesaminare":bool((set(tickers)-set(pairs))-set(old.get("catalogo_chiavi_non_riconciliate",[]))) if reuse else False,
                 "ticker_osservato_utc":ticker_clock.isoformat(),
                 "quotazioni_riesame":multi.review_market_observation(markets,rates,
                      ticker_clock.isoformat(),ticker_clock.isoformat())}
@@ -276,7 +299,7 @@ def collect(store, family, now=None, *, overrides=None):
                   if isinstance(r.get("token"),str)]
         bounded=BoundCalls(overrides.get("binance_request",binance_reference.api),count.ceiling)
         result=binance_reference.collect(tokens,cat["pairs"],cat["tickers"],
-                   catalog=deps["binance_catalog"],request=bounded)
+                   catalog=deps["binance_catalog"],request=bounded,shortlist=[r.get("token") for r in (scan or {}).get("payload",{}).get("shortlist",[]) if isinstance(r.get("token"),str)])
         count.calls=bounded.calls
         result["catalogo_osservato_utc"]=store.latest("binance_catalog",observed_only=True)["observed_at"]
         if not any(r.get("status")=="OK" for r in result.get("tokens",[])):
@@ -292,7 +315,8 @@ def collect(store, family, now=None, *, overrides=None):
         deep=min(4,max(0,(overrides.get("max_calls",22)-2)//5)) if slot!=old.get("deep_slot") else 0
         bounded=BoundCalls(overrides.get("futures_request",desk.request),count.ceiling)
         result=kdd_futures_flow.collect_markets(tokens,candidates=candidates,previous=old,
-                 request=bounded,clock=lambda:desk.NOW(),deep_limit=deep,include_catalog=True)
+                 request=bounded,clock=lambda:desk.NOW(),deep_limit=deep,include_catalog=True,
+                 catalog_observation=(store.latest(family,observed_only=True) or {}).get("payload",{}).get("catalog_observation"))
         count.calls=bounded.calls
         cursor=dict(old)
         if deep and any(any(m.get("stato")=="OSSERVATO" for m in r.get("approfondimento",{}).get("metriche",{}).values()) or r.get("approfondimento",{}).get("esecuzioni",{}).get("stato")=="CAMPIONE_RECENTE" for r in result["righe"]):
@@ -316,7 +340,7 @@ def collect(store, family, now=None, *, overrides=None):
             {"rilevazione_utc":now.isoformat(),"feed":[]},wallet,four,candidates,
             now,asset_pairs=cat["pairs"],previous=prior)
         count.calls=result.get("richieste_effettuate",0)
-        if count.calls>count.ceiling:
+        if count.calls>spec["producer_budget_calls"]:
             raise ProducerBudget("ECONOMICS_BUDGET_DISCORDANTE")
         cursor={k:result.get(k) for k in (
             "prossimo_token_identita","prossimo_id_fondamentali",
@@ -329,11 +353,10 @@ def collect(store, family, now=None, *, overrides=None):
         http=overrides.get("public_fetch",lambda url:desk.request(url,timeout=10))
         result=kdd_economic_sources.collect(
            now,items,previous,http,network_allowed=True,
+           asset_pairs=deps["market_catalog"]["pairs"],
            rpc_fetch=overrides.get("rpc_fetch"),collect_project_issues=True,
            collect_kraken_status=True)
-        count.calls=result.get("richieste_effettuate",0)
-        if count.calls>count.ceiling:
-            raise ProducerBudget("PRIMARY_BUDGET_DISCORDANTE")
+        count.calls=result.get("richieste_pubbliche",0)
         cursor=result.get("cursori")
     elif family=="network_defi":
         import kdd_network_defi
@@ -344,14 +367,17 @@ def collect(store, family, now=None, *, overrides=None):
         prior=previous["payload"] if previous else None
         econ=store.latest("fundamentals",observed_only=True)
         economic=deps["fundamentals"]
-        scan=store.latest("scanner",observed_only=True)
-        candidates=[{"token":row.get("token"),"coppia_analisi":row.get("pair")}
-                    for row in (scan["payload"].get("shortlist",[]) if scan else [])]
+        # Network identity must be bound to the exact roster of the economic
+        # observation; a newer scanner/wallet may not relabel old identities.
+        owned=[{"token":r.get("token")} for r in economic.get("posizioni",[])]
+        candidates=[{"token":r.get("token"),"coppia_analisi":r.get("coppia_analisi")} for r in economic.get("candidati",[])]
         result=kdd_network_defi.collect(
             now,owned,candidates,fetch=overrides.get("onchain_fetch"),
             economics=economic,previous=prior,defi_extended=True)
-        if not any(isinstance(row,dict) and row.get("stato")=="OSSERVATO"
-                   for row in (result.get("fonti") or {}).values()):
+        if not (any(isinstance(row,dict) and row.get("stato")=="OSSERVATO"
+                   for row in (result.get("fonti") or {}).values()) or
+                any(r.get("stato")=="OSSERVATO" for r in (result.get("asset_reti") or {}).get("fonti_native",{}).values()) or
+                any(r.get("stato")=="OSSERVATO" for r in (result.get("contesto_defi") or {}).get("righe",[]))):
             result["stato"]="NON_DISPONIBILE"
         count.calls=(result.get("asset_reti") or {}).get(
                     "flussi_capitale",{}).get("richieste_effettuate",0)
@@ -361,9 +387,18 @@ def collect(store, family, now=None, *, overrides=None):
                 for k in ("prossima_rete_nativa","prossimo_contratto")}
     elif family=="macro_context":
         import dossier_trade
-        result=dossier_trade.global_context()
-        count.calls=1
-        if not isinstance(result,dict) or result.get("errore"):result={"stato":"NON_DISPONIBILE","dati":result}
+        feeds=[]; errors=[]; outcomes=[]
+        try: global_data=dossier_trade.global_context()
+        except (OSError,ValueError,RuntimeError,KeyError) as exc:global_data={"errore":type(exc).__name__}
+        for name,url,kind in desk.FEEDS:
+            rows,error=desk.fetch_feed(name,url,kind)
+            feeds.extend(rows)
+            outcomes.append({"fonte":url,"stato":"NON_DISPONIBILE" if error else "OSSERVATO","osservato_utc":desk.NOW().isoformat(),"righe":len(rows)})
+            if error:errors.append(error)
+        result={"global":global_data,"feed":feeds,"fonti":outcomes,"errori":errors,
+                "limite":"Campioni RSS, non giudizio macroeconomico o geopolitico"}
+        count.calls=1+len(desk.FEEDS)
+        if "errore" in global_data and all(r["stato"]!="OSSERVATO" for r in outcomes):result["stato"]="NON_DISPONIBILE"
     else:
         import verifica_piani
         import studio_delta
@@ -371,6 +406,11 @@ def collect(store, family, now=None, *, overrides=None):
                 "studio_delta":studio_delta.safe_verify()}
         count.calls=(result["verifica_piano"].get("chiamate_kraken",0)
                      +result["studio_delta"].get("chiamate_kraken",0))
+    if "wallet_spot" in deps:
+        w=store.latest("wallet_spot",observed_only=True)
+        result["roster_osservato_utc"]=(w or {}).get("observed_at") or deps["wallet_spot"].get("roster_osservato_utc")
+        result["roster_origin"]="ARCHIVIO_SALDO" if w else "REGISTRO_LOCALE_NON_AGGIORNATO"
+        result["roster_limite"]="Identità di selezione pubblica; non attestazione di saldo corrente"
     return {"state": "OSSERVATO" if result.get("stato") not in (
                    "NON_DISPONIBILE","NON_ACQUISITO") else "NON_ACQUISITO",
             "observed_at":now.isoformat(),

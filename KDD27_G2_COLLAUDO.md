@@ -33,3 +33,36 @@ Conservazione: stesso publisher atomico del bridge, nuovo prefisso kdd_history_v
 4. Collaudo prolungato da approvare: riferimento batteria 2h senza monitor, poi almeno 24h e preferibilmente 48h nelle stesse condizioni di rete/ricarica; schermo spento, DC scollegato, perdita rete e ripresa, kill del solo processo di prova e ripartenza, reboot controllato. Registrare orari, batteria/ricarica, traffico effettivo Android (se accessibile), CPU, latenza esplicita, RAM, crescita SQLite/WAL e cartella staging; confrontare baseline #96, lacune e assenza duplicati. Aprire Chrome senza Termux/DC, verificare portafoglio dinamico, alert con fonte/limiti, 24h di osservazioni successive, nuovi file Drive hash uguali, nessuna cancellazione, nessun dossier non richiesto, nessuna proposta GPT automatica. Testare richieste simultanee, provider 429 e conservazione originale. Niente accettazione autonomia prima di evidenza reale in assenza autore.
 ## Stato delle prove
 38 regressioni KDD-27 (suite esistente) PASS su prima versione tecnica isolata, 4 nuove discriminanti PASS dopo correzioni: policy/TTL/privato, priorità/crash, dedup/focus/storico, ordine dipendenze e slot extra. CI esistente avviata sulla PR; esiti definitivi da leggere sulla HEAD. Prove reali private, battery drain, riavvio Android, screen-off, ricezione Drive, sostenibilità a lungo termine e integrazione completa KDD-28 non eseguite. La verifica on-chain con budget ridotto non ha prodotto dati utilizzabili. Non considerare il mandato integralmente collaudato. STOP a Supervisione.
+
+## Prosecuzione GO-G2 — 04/12/2026, baseline 2034f5554ca3503e8fd52916979a813ab4cc3557
+
+Registrazione indipendente: ROADMAP_KDD.md@be6edf7f703fe72d16e657adce735360e3e0e9cc; PR #97. Il profilo seguente sostituisce le cadenze C e il limite 1845 ipotizzati sopra. Traffico illimitato dichiarato dall'autore: ottimizzare lavoro duplicato, non ridurre informazioni per risparmiare traffico. Nessuna frequenza permanente approvata.
+
+Nuovo profilo sperimentale configurabile, minuti: saldo 20, ticker Kraken 10, scanner 60, 4TF 15, book/trades 30, catalogo Binance 180, Binance Spot 15, Futures pubblici 10, fondamentali 180, fonti primarie 60, rete/DeFi 180, macro 60, riesame 180. Budget giornaliero sperimentale 6000 chiamate periodiche UTC (non quota provider); la riserva è per singola famiglia, non per numero di asset. Rispettare HTTP 429 e Retry-After; le famiglie multiprovider conservano gli altri risultati. Non estendere TTL economici. Le osservazioni book e trade restano campioni e diventano storiche dopo il TTL. Metadati Kraken riusati per massimo 3h con data originaria e nuova acquisizione se compaiono chiavi ticker non riconciliate nuove; dati di mercato effettivamente aggiornati per ogni ciclo. Metadati Futures riusati entro il vincolo originario di 15 min, separatamente dai ticker. Binance catalogo distinto; campioni book esterni limitati e rotanti dove previsto. Il valore della batteria è misurato quando Termux:API funziona; sospensione sperimentale nuove acquisizioni a 15% non in carica e sotto 512 MiB liberi (soglie prudenziali, non misure di autonomia).
+
+### Seconda misura pubblica, clone Samsung, roster sintetico di tre asset
+
+| Famiglia | Chiamate HTTP | Byte HTTP | Tempo s | CPU thread s | Byte zlib | Esito |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Kraken catalogo freddo | 2 | 1082711 | 1,006 | 0,2560 | 170702 | osservato |
+| Scanner | 8 | 445405 | 9,225 | 0,3357 | 5589 | 7,62% universo eleggibile |
+| 4TF | 12 | 699356 | 8,051 | 0,4751 | 71738 | 3 posizioni |
+| Book | 3 | 2246 | 2,264 | 0,1212 | 841 | 3 campioni |
+| Trades | 3 | 198646 | 3,069 | 0,1313 | 952 | 3 campioni |
+| Binance catalogo | 1 | 18209281 | 6,833 | 0,6677 | 15504 | osservato |
+| Binance ticker | 1 | 4364 | 1,573 | 0,0751 | 1397 | 5 righe |
+| Futures approfondito | 22 | 1021962 | 8,687 | 0,7167 | 32616 | 178 righe; nessuna richiesta negata dal budget |
+| Fondamentali | 6 | 124039 | 6,670 | 0,3968 | 7031 | 9 stati verificati nel payload; altri non verificati |
+| Eventi primari | 6 | 247372 | 17,005 | 0,2116 | 3642 | 6 stati osservati; 1 errore HTTP |
+| Rete/DeFi | 14 | 3623518 | 14,404 | 0,4215 | 5852 | 11 stati osservati; 3 errori HTTP; Solana 429 Retry-After 10s |
+| Macro | 5 | 37459 | 2,039 | 0,0565 | 1840 | global e quattro feed consultati |
+
+Contatori di stati nel payload non equivalgono a numero di asset coperti. Le fonti esterne non disponibili, non identificate e rotanti sono esplicite; non si inventano dati. La lacuna della prima prova DeFi è superata nel perimetro del campione; disponibilità completa non attestata. Il successivo campione Kraken con riuso: 1 chiamata, 413689 byte; osservazione catalogo originaria mantenuta. Futures bulk freddo 2 chiamate/933759 byte; riuso entro 15 min 1 chiamata/124904 byte, medesimo orario originario. Nessun saldo privato, riesame reale, dossier o ordine. Misure per singola famiglia, non rappresentano l'intero patrimonio dell'autore; dopo ulteriori correzioni di riuso e shortlist non tutte le misure sono ripetute sulla HEAD finale.
+
+### Trasporto e installazione
+
+La copia storica conserva nome e digest; il registro SQLite separa preparazione da verifica di una copia Drive indipendentemente scaricata. Il comando verify-drive-copy --copy PERCORSO --drive-file-id ID registra l'identità soltanto dopo confronto SHA-256, rifiuta il percorso di uscita e alterazioni. L'operatore attesta la provenienza del download: il comando non interroga Drive. La ricezione autentica automatica resta da collaudare con FolderSync. Non cancellare le copie locali, né i dati originali; nessun nuovo ponte. Il nuovo prefisso kdd_history_v001_ dovrà essere incluso nel filtro già esistente solo su GO pertinente, senza alterare gli altri prefissi. Se spazio insufficiente il monitor sospende nuovi campioni, Chrome resta accessibile.
+
+Il comando prepare-services --destination NUOVA_CARTELLA --installed-root PERCORSO --python PERCORSO --bash PERCORSO --sv PERCORSO genera le due unità runit con marker down, script run eseguibili e modello boot, senza registrarle. Prerequisiti: sul Samsung command -v sv non ha restituito un eseguibile; termux-battery-status e termux-wake-lock risultano presenti. Installare termux-services/runit e verificare Termux:Boot solo con successivo GO; non confondere presenza binario batteria con misura funzionante. Copiare le unità solo in occasione dell'attivazione esplicitamente autorizzata, verificare stop del vecchio server, percorso di installazione e script boot reale. Configurazione sperimentale con --daily-budget 6000 e scadenza esplicita, autorizzazioni private/trasporto distinte. La pagina Chrome /monitor/autonomia mostra anche quotazioni datate, roster, shortlist, lacune e stato ricevute. Le prove sintetiche non attestano persistenza a schermo spento o dopo riavvio del telefono.
+
+STOP alla candidata tecnica. I precedenti campioni, le cadenze e le stime del primo ciclo restano documentati come storia, non come configurazione vigente.

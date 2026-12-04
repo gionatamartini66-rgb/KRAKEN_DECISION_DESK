@@ -60,7 +60,7 @@ def provider(url):
     return hostname[:64]
 
 
-class MeterBudget(RuntimeError):
+class MeterBudget(OSError, RuntimeError):
     pass
 
 

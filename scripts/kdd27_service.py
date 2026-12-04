@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -34,12 +36,15 @@ def schema(store):
           previous_id TEXT NOT NULL, focus_until TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS battery_samples(
           observed_at TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS drive_receipts(
+          observation_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, drive_file_id TEXT NOT NULL,
+          verified_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS monitor_exports(
           observation_id TEXT PRIMARY KEY, filename TEXT NOT NULL, sha256 TEXT NOT NULL,
           staged_at TEXT NOT NULL);
         """)
 
-def configure_trial(store, expires, *, periods=None, daily_budget=1845,
+def configure_trial(store, expires, *, periods=None, daily_budget=6000,
                     allow_private=False, export_history=False, now=None):
     """Call only after separate authorization; no network or private reads."""
     now=rt.instant(now); expires=rt.instant(expires)
@@ -169,6 +174,50 @@ def export_pending(store,root=None,limit=4):
             done.append(filename)
     return done
 
+def verify_drive_copy(store,path,drive_file_id):
+    """Verify an independently retrieved Drive copy; origin supplied by operator.
+    Never infer a remote receipt from the outgoing FolderSync directory.
+    """
+    import re
+    from scripts import kdd_drive_exchange as ex
+    path=Path(path)
+    if path.resolve().is_relative_to(ex.EXCHANGE_ROOT.resolve()):
+        raise ValueError("Outgoing staging is not Drive evidence")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}",drive_file_id):
+        raise ValueError("Invalid Drive file ID")
+    schema(store)
+    with store.exclusive(nonblocking=True),store.connection() as c:
+        row=c.execute("SELECT observation_id,sha256 FROM monitor_exports WHERE filename=?",(path.name,)).fetchone()
+        if not row:raise ValueError("Unknown historical export")
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):raise ValueError("Not a regular file")
+            with os.fdopen(fd,"rb",closefd=False) as stream:
+                import hashlib
+                digest=hashlib.file_digest(stream,"sha256").hexdigest()
+        finally:os.close(fd)
+        if digest!=row[1]:raise ValueError("Drive copy digest mismatch")
+        c.execute("INSERT OR IGNORE INTO drive_receipts VALUES(?,?,?,?)",(row[0],digest,drive_file_id,rt.iso()))
+    return row[0]
+
+def prepare_services(destination,root,python,bash,sv):
+    """Generate disabled runit service templates OUTSIDE installed services.
+    No enrollment, start, wake-lock, package installation or boot registration.
+    """
+    dest=Path(destination)
+    if dest.exists():raise ValueError("Destination must be new")
+    paths=[Path(v) for v in (root,python,bash,sv)]
+    if not all(p.is_absolute() for p in paths):raise ValueError("Absolute paths required")
+    root,python,bash,sv=map(str,paths)
+    for name,action in (("kdd-monitor","run"),("kdd-web","watch-web")):
+        d=dest/name;d.mkdir(parents=True,mode=0o700)
+        (d/"down").touch()
+        program="#!"+bash+"\ncd "+shlex.quote(root)+" || exit 1\nexec "+shlex.quote(python)+" -m scripts.kdd27_service "+action+"\n"
+        (d/"run").write_text(program);(d/"run").chmod(0o700)
+    # Boot helper is deliberately only a template; user must first install runit.
+    (dest/"boot-template").write_text("#!"+bash+"\n# Copy only after explicit boot GO and termux-services setup.\n. "+shlex.quote(str(Path(sv).parent.parent/"etc/profile.d/start-services.sh"))+"\n")
+    return str(dest)
+
 def battery_sample(store,now=None):
     """Optional Android Termux:API measurement, not an estimate of energy use."""
     now=rt.instant(now)
@@ -207,6 +256,20 @@ def tick(store,now=None,*,worker=None,producer=None):
         if p["private_allowed"] or producer is not None:
             result=store.process_queue(producer or rt.real_dossier_producer,now,limit=1)
             if result:return "RICHIESTA_ESPLICITA"
+    if worker is None:
+        battery_sample(store,now)
+        with store.connection() as c:
+            row=c.execute("SELECT payload_json FROM battery_samples ORDER BY observed_at DESC LIMIT 1").fetchone()
+        b=json.loads(row[0]) if row else {}
+        if b.get("stato")=="OSSERVATO" and b.get("percentage",100)<=15 and b.get("plugged") in ("UNPLUGGED",""):
+            put_state(store,"energy_warning","BATTERIA_BASSA: monitoraggio sospeso; Chrome disponibile")
+            return "RINVIATO_BATTERIA"
+    put_state(store,"energy_warning",None)
+    free=shutil.disk_usage(store.root).free
+    if free<512*1024*1024:
+        put_state(store,"storage_warning","SPAZIO_INSUFFICIENTE: nuove acquisizioni sospese; storico conservato")
+        return "RINVIATO_SPAZIO"
+    put_state(store,"storage_warning",None)
     alerts(store,now)
     focused=focus(store,now)
     caps={}
@@ -232,7 +295,6 @@ def tick(store,now=None,*,worker=None,producer=None):
             export_pending(store)
             put_state(store,"handoff_error",None)
         except (OSError,ValueError,RuntimeError) as exc:put_state(store,"handoff_error",type(exc).__name__)
-    if worker is None:battery_sample(store,now)
     put_state(store,"heartbeat",rt.iso())
     return results
 
@@ -247,6 +309,7 @@ def status(store,now=None):
         size,count=c.execute("SELECT COALESCE(SUM(length(payload_z)),0),COUNT(*) FROM observations").fetchone()
         gaps=c.execute("SELECT COALESCE(SUM(count),0) FROM gaps").fetchone()[0]
         exports=c.execute("SELECT COUNT(*) FROM monitor_exports").fetchone()[0]
+        receipts=c.execute("SELECT COUNT(*) FROM drive_receipts").fetchone()[0]
         battery=[{"observed_at":r[0],**json.loads(r[1])} for r in c.execute("SELECT observed_at,payload_json FROM battery_samples ORDER BY observed_at DESC LIMIT 48")]
         db_bytes=sum(p.stat().st_size for p in (store.path,Path(str(store.path)+"-wal"),Path(str(store.path)+"-shm")) if p.exists())
         metrics=[dict(family=r[0],status=r[1],metrics=json.loads(r[2] or "{}"))
@@ -254,7 +317,7 @@ def status(store,now=None):
     wallet=store.latest("wallet_spot",observed_only=True)
     return dict(policy=p,service=state,coverage=store.family_coverage(now),alerts=recent,
                 wallet=wallet,compressed_bytes=size,observations=count,gaps=gaps,
-                staged_not_receipts=exports,used_calls=used_calls(store,now),recent_metrics=metrics,battery=battery,db_bytes=db_bytes)
+                staged_not_receipts=exports-receipts,drive_verified_copies=receipts,used_calls=used_calls(store,now),recent_metrics=metrics,battery=battery,db_bytes=db_bytes)
 
 def history(store,family, before=None, limit=20):
     if family not in SPECS or not 1<=limit<=50:raise ValueError("Invalid history selection")
@@ -284,7 +347,7 @@ def render_status(store):
     out=["<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>",
          "<title>KDD autonomia</title><h1>Autonomia KDD-27</h1><p><a href='/'>KDD</a></p>",
          "<p>Profilo: "+esc("SPERIMENTALE ATTIVO" if p.get("active") else "NON ATTIVO")+"; heartbeat: "+esc(beat)+"; età s: "+esc(round(age) if age is not None else "N/D")+"</p>",
-         "<p>Chiamate periodiche UTC: "+esc(s["used_calls"])+"; archivio compresso: "+esc(s["compressed_bytes"])+" byte; lacune: "+esc(s["gaps"])+"; copie preparate (non ricevute Drive): "+esc(s["staged_not_receipts"])+"</p>",
+         "<p>Chiamate periodiche UTC: "+esc(s["used_calls"])+"; archivio compresso: "+esc(s["compressed_bytes"])+" byte; lacune: "+esc(s["gaps"])+"; copie preparate (non ricevute Drive): "+esc(s["staged_not_receipts"])+"; copie Drive verificate: "+esc(s["drive_verified_copies"])+"</p>",
          "<p>Batteria: "+esc(s["battery"][0] if s["battery"] else "NON MISURATA")+"; SQLite e WAL: "+esc(s["db_bytes"])+" byte</p>",
          "<h2>Fonti</h2><table><tr><th>Famiglia</th><th>Stato</th><th>Ultima osservazione UTC</th><th>TTL (s)</th></tr>"]
     for k,v in s["coverage"].items():
@@ -294,12 +357,29 @@ def render_status(store):
         out.append("<li>"+esc(a["pair"])+" "+esc(round(a["value_pct"],2))+"% · "+esc(a["observed_at"])+" · fonte Kraken Ticker "+esc(a["source_id"])+"</li>")
     out+=["</ul><h2>Ultima fotografia privata archiviata</h2>"]
     w=s["wallet"]
+    market=store.latest("market_catalog",observed_only=True)
+    by_token={}
+    for m in ((market or {}).get("payload",{}).get("quotazioni_riesame") or {}).get("righe",[]):
+        by_token.setdefault(m.get("token"),[]).append(m)
+    if market:
+        out.append("<p>Mercato Kraken: "+esc(market["observed_at"])+" · "+esc(s["coverage"]["market_catalog"]["stato"])+"; prezzi indicativi, non eseguibili.</p>")
     if w:
         out.append("<p>"+esc(w["observed_at"])+" · "+esc(s["coverage"]["wallet_spot"]["stato"])+"</p><ul>")
         for r in w["payload"].get("wallet",{}).get("posizioni",[]):
-            if isinstance(r,dict):out.append("<li>"+esc(r.get("token"))+"</li>")
+            if isinstance(r,dict):
+                token=r.get("token")
+                marks="; ".join(str(m.get("pair"))+" "+str(m.get("prezzo_quote")) for m in by_token.get(token,[]))
+                out.append("<li>"+esc(token)+" · quantità archiviata "+esc(r.get("quantita","N/D"))+" · "+esc(marks or "quotazione non disponibile")+"</li>")
         out.append("</ul>")
     else:out.append("<p>Non acquisita.</p>")
+    scan=store.latest("scanner",observed_only=True)
+    if scan:
+        out.append("<h2>Mercati da esaminare</h2><p>"+esc(scan["observed_at"])+" · "+esc(s["coverage"]["scanner"]["stato"])+" · copertura progressiva "+esc(scan["payload"].get("copertura"))+"%</p><ul>")
+        for r in scan["payload"].get("shortlist",[]):
+            out.append("<li>"+esc(r.get("token"))+" · "+esc(r.get("pair"))+" · "+esc(r.get("categoria"))+"</li>")
+        out.append("</ul>")
+    for key in ("storage_warning","energy_warning","handoff_error","last_error"):
+        if s["service"].get(key):out.append("<p>"+esc(s["service"][key])+"</p>")
     out.append("<p><a href='/monitor/storico'>Stato e dati archiviati JSON</a></p>")
     return "".join(out)
 
@@ -309,12 +389,12 @@ def run(store):
     schema(store)
     while not stop.is_set():
         try:
-            tick(store)
+            outcome=tick(store)
             put_state(store,"heartbeat",rt.iso())
             put_state(store,"last_error",None)
         except Exception as exc:
             put_state(store,"last_error",type(exc).__name__)
-        stop.wait(10)
+        stop.wait(2 if isinstance(locals().get("outcome"),list) and outcome else 10)
 
 def watch_web(root):
     """Restart only the child owned by this process; never kill an existing service."""
@@ -340,13 +420,21 @@ def watch_web(root):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=("run","watch-web","configure-trial","stop-trial","status"))
-    parser.add_argument("--until");parser.add_argument("--daily-budget",type=int,default=1845)
+    parser.add_argument("action",choices=("run","watch-web","configure-trial","stop-trial","status","verify-drive-copy","prepare-services"))
+    parser.add_argument("--until");parser.add_argument("--daily-budget",type=int,default=6000)
     parser.add_argument("--periods-json");parser.add_argument("--allow-private",action="store_true")
     parser.add_argument("--export-history",action="store_true")
+    parser.add_argument("--copy");parser.add_argument("--drive-file-id")
+    parser.add_argument("--destination");parser.add_argument("--installed-root");parser.add_argument("--python");parser.add_argument("--bash");parser.add_argument("--sv")
     args=parser.parse_args()
+    if args.action=="prepare-services":
+        if not all((args.destination,args.installed_root,args.python,args.bash,args.sv)):parser.error("absolute template paths required")
+        return print(prepare_services(args.destination,args.installed_root,args.python,args.bash,args.sv))
     if args.action=="watch-web":return watch_web(Path(__file__).resolve().parents[1])
     store=rt.Store()
+    if args.action=="verify-drive-copy":
+        if not args.copy or not args.drive_file_id:parser.error("--copy and --drive-file-id required")
+        return print(verify_drive_copy(store,args.copy,args.drive_file_id))
     if args.action=="configure-trial":
         if not args.until:parser.error("--until UTC is required")
         return configure_trial(store,dt.datetime.fromisoformat(args.until),daily_budget=args.daily_budget,

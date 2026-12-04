@@ -81,7 +81,7 @@ def collect(tokens, pairs_kraken, ticker_kraken, *, shortlist=(), catalog=None, 
                  if x.get("status") == "TRADING" and x.get("isSpotTradingAllowed",True)}
     symbols = [t + q for t in tokens for q in QUOTES if t+q in permitted]
     if not symbols:
-        return {"status":"NO_PAIR", "observed_utc":now, "tokens":[],
+        return {"status":"NO_PAIR", "observed_utc":now, "tokens":[{"token":t,"status":"NOT_LISTED_FOR_QUOTE","binance_pairs":[]} for t in tokens],
                 "note":"Nessuna coppia Binance nei due quote indicati"}
     # Bounded batches by symbols (not a fixed portfolio-size limit).
     tick=[]
@@ -95,8 +95,15 @@ def collect(tokens, pairs_kraken, ticker_kraken, *, shortlist=(), catalog=None, 
             # Missing batches retain their requested token rows with an explicit
             # unavailable state; not a claim that the pair is not listed.
             continue
-    ticker_by_symbol = {x["symbol"]:parse_ticker(x) for x in tick
-                        if isinstance(x,dict) and x.get("symbol") in symbols}
+    ticker_by_symbol={}
+    ambiguous=set()
+    for x in tick:
+        if not isinstance(x,dict) or x.get("symbol") not in symbols:continue
+        symbol=x["symbol"]
+        if symbol in ticker_by_symbol or symbol in ambiguous:
+            ambiguous.add(symbol);ticker_by_symbol.pop(symbol,None);continue
+        try:ticker_by_symbol[symbol]=parse_ticker(x)
+        except (ValueError,TypeError,KeyError,ArithmeticError):ambiguous.add(symbol)
     kraken = kraken_24h_base_volumes(pairs_kraken, ticker_kraken, tokens)
     result = []
     for tok in tokens:

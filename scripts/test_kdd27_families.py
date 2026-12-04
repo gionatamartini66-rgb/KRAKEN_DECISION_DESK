@@ -259,3 +259,43 @@ class AutonomyTests(unittest.TestCase):
                            reservation=lambda _:0,extra_family="spot_book")
         self.assertEqual(names[-1],"spot_book")
         self.assertEqual(before,self.store.status()["jobs"])
+
+    def test_catalogue_reuse_preserves_metadata_clock(self):
+        from unittest import mock
+        import decision_desk as desk
+        now=core.instant()
+        old=now-dt.timedelta(minutes=10)
+        pairs={"XBTUSD":{"status":"online","wsname":"XBT/USD"}}
+        self.insert("market_catalog",{"pairs":pairs,"tickers":{},"catalogo_osservato_utc":core.iso(old)},old)
+        calls=[]
+        def fetch(endpoint,**kwargs):
+            calls.append(endpoint)
+            return {}
+        with mock.patch.object(desk,"kraken",side_effect=fetch):
+            result=families.collect(self.store,"market_catalog",now,overrides={"kraken":fetch})
+        self.assertEqual(calls,["Ticker"])
+        self.assertEqual(result["payload"]["catalogo_osservato_utc"],core.iso(old))
+        self.assertTrue(result["payload"]["catalogo_riusato"])
+
+    def test_independent_drive_copy_and_disabled_service_templates(self):
+        from scripts import kdd27_service as svc
+        import shutil
+        now=core.instant()
+        svc.schema(self.store)
+        self.insert("market_catalog",{"value":1},now)
+        root=Path(self.tmp.name)/"out";root.mkdir()
+        files=svc.export_pending(self.store,root)
+        downloaded=Path(self.tmp.name)/"download";downloaded.mkdir()
+        path=downloaded/files[0];shutil.copyfile(root/files[0],path)
+        with mock.patch("scripts.kdd_drive_exchange.EXCHANGE_ROOT",root):
+            with self.assertRaises(ValueError):svc.verify_drive_copy(self.store,root/files[0],"fixture_id")
+            ident=svc.verify_drive_copy(self.store,path,"fixture_id")
+            self.assertTrue(ident)
+            path.write_bytes(b"bad")
+            with self.assertRaises(ValueError):svc.verify_drive_copy(self.store,path,"fixture_id")
+        self.assertEqual(svc.status(self.store)["drive_verified_copies"],1)
+        dest=Path(self.tmp.name)/"templates"
+        svc.prepare_services(dest,"/fictional/root","/fictional/python","/fictional/bash","/fictional/bin/sv")
+        for name in ("kdd-monitor","kdd-web"):
+            self.assertTrue((dest/name/"down").exists())
+            self.assertTrue((dest/name/"run").stat().st_mode & 0o100)

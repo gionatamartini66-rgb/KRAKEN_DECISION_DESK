@@ -703,11 +703,11 @@ def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=No
         return real_monitor_worker(name,run_id,due)
     paused=store.active_pauses()
     blocked={p:paused[p] for p in families.FAMILY_PROVIDERS[name] if p in paused}
-    if blocked:
+    if blocked and name in ("wallet_spot","market_catalog","scanner","portfolio_4tf","spot_book","spot_trades","binance_catalog","binance_spot","futures_public","decision_review"):
         return {"payload":{"family":name,"stato":"RINVIATO_PROVIDER",
                            "provider_ripresa_utc":blocked},
                 "observed_at":iso(),"state":"RINVIATO_BUDGET",
-                "metrics":{"source_calls":0,"provider_paused":blocked},
+                "metrics":{"source_calls":0,"total":{"calls":0,"bytes":0,"errors":0},"provider_paused":blocked},
                 "cursor":None}
     ceiling=families.SPECS[name]["producer_budget_calls"]
     if max_calls is not None:
@@ -948,12 +948,18 @@ def _real_dossier_producer(store, request_id, now):
     # Keep the archived dossier's acquisition sequence authoritative when
     # available. Periodic samples remain a fallback for missing families;
     # they are not allowed to rewind an already advanced dossier cursor.
-    if economic.get("stato")=="RECENTE" and "evidenze_economiche" not in previous_dossier:
-        previous_dossier["evidenze_economiche"]=economic["osservazione"]
-        used_ids.append(economic["observation_id"])
-    if network.get("stato")=="RECENTE" and "evidenze_rete_defi" not in previous_dossier:
-        previous_dossier["evidenze_rete_defi"]=network["osservazione"]
-        used_ids.append(network["observation_id"])
+    def newer_sample(family,key):
+        if family.get("stato")!="RECENTE":return
+        from scripts.kdd27_families import stamped
+        sample=family.get("osservazione")
+        old=previous_dossier.get(key)
+        new_time=stamped(sample.get("acquisito_utc")) if isinstance(sample,dict) else None
+        old_time=stamped(old.get("acquisito_utc")) if isinstance(old,dict) else None
+        if isinstance(sample,dict) and (key not in previous_dossier or (new_time and old_time and new_time>old_time)):
+            previous_dossier[key]=sample
+            used_ids.append(family["observation_id"])
+    newer_sample(economic,"evidenze_economiche")
+    newer_sample(network,"evidenze_rete_defi")
     cached_artifact=frozen_archive.recent_artifact(store,frozen,instant(),CACHE_SECONDS)
     reused_from=None
     if cached_artifact:
