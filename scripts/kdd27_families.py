@@ -25,7 +25,7 @@ _FAMILIES = (
  ("futures_public",7200,3600,900,22,()),
  ("fundamentals",43200,21600,86400,9,("market_catalog","wallet_spot","portfolio_4tf")),
  ("primary_events",43200,21600,86400,8,("fundamentals",)),
- ("network_defi",43200,21600,86400,41,("wallet_spot",)),
+ ("network_defi",43200,21600,86400,41,("wallet_spot","fundamentals")),
  ("macro_context",43200,21600,86400,1,()),
  ("decision_review",21600,10800,86400,8,()),
 )
@@ -289,13 +289,13 @@ def collect(store, family, now=None, *, overrides=None):
         candidates=[r.get("token") for r in (scanner or {}).get("payload",{}).get("shortlist",[])]
         old=store.get_cursor(family) or {}
         slot=int(now.timestamp())//14400
-        deep=4 if slot!=old.get("deep_slot") else 0
+        deep=min(4,max(0,(overrides.get("max_calls",22)-2)//5)) if slot!=old.get("deep_slot") else 0
         bounded=BoundCalls(overrides.get("futures_request",desk.request),count.ceiling)
         result=kdd_futures_flow.collect_markets(tokens,candidates=candidates,previous=old,
                  request=bounded,clock=lambda:desk.NOW(),deep_limit=deep,include_catalog=True)
         count.calls=bounded.calls
         cursor=dict(old)
-        if deep and any(r.get("approfondimento",{}).get("stato")=="CAMPIONATO" for r in result["righe"]):
+        if deep and any(any(m.get("stato")=="OSSERVATO" for m in r.get("approfondimento",{}).get("metriche",{}).values()) or r.get("approfondimento",{}).get("esecuzioni",{}).get("stato")=="CAMPIONE_RECENTE" for r in result["righe"]):
             cursor["deep_slot"]=slot
             cursor["ultimo_approfondito"]=result.get("ultimo_approfondito")
         result["deep_limit"]=deep
@@ -343,13 +343,13 @@ def collect(store, family, now=None, *, overrides=None):
         previous=store.latest("network_defi",observed_only=True)
         prior=previous["payload"] if previous else None
         econ=store.latest("fundamentals",observed_only=True)
-        economic=econ["payload"] if econ else None
+        economic=deps["fundamentals"]
         scan=store.latest("scanner",observed_only=True)
         candidates=[{"token":row.get("token"),"coppia_analisi":row.get("pair")}
                     for row in (scan["payload"].get("shortlist",[]) if scan else [])]
         result=kdd_network_defi.collect(
             now,owned,candidates,fetch=overrides.get("onchain_fetch"),
-            economics=economic,previous=prior)
+            economics=economic,previous=prior,defi_extended=True)
         if not any(isinstance(row,dict) and row.get("stato")=="OSSERVATO"
                    for row in (result.get("fonti") or {}).values()):
             result["stato"]="NON_DISPONIBILE"

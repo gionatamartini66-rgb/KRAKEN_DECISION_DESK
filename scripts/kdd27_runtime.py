@@ -246,13 +246,14 @@ class Store:
                 provider=entry.get("provider")
                 if not isinstance(provider,str) or not 1<=len(provider)<=64:
                     continue
-                row=c.execute("SELECT attempts FROM provider_pauses"
+                row=c.execute("SELECT attempts,until_utc FROM provider_pauses"
                               " WHERE provider=?",(provider,)).fetchone()
                 attempts=(row[0]+1) if row else 1
                 retry=entry.get("retry_after_s")
                 if type(retry) is not int or not 1<=retry<=86400:
                     retry=min(3600,60*(2**min(attempts,5)))
                 until=iso(moment+dt.timedelta(seconds=retry))
+                if row:until=max(until,row[1])
                 c.execute("INSERT INTO provider_pauses VALUES(?,?,?,?)"
                           " ON CONFLICT(provider) DO UPDATE SET"
                           " until_utc=excluded.until_utc,"

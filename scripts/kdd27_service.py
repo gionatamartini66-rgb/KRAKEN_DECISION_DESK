@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -31,6 +32,8 @@ def schema(store):
           id TEXT PRIMARY KEY, observation_id TEXT NOT NULL, pair_key TEXT NOT NULL,
           pair TEXT NOT NULL, observed_at TEXT NOT NULL, value_pct REAL NOT NULL,
           previous_id TEXT NOT NULL, focus_until TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS battery_samples(
+          observed_at TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS monitor_exports(
           observation_id TEXT PRIMARY KEY, filename TEXT NOT NULL, sha256 TEXT NOT NULL,
           staged_at TEXT NOT NULL);
@@ -166,6 +169,28 @@ def export_pending(store,root=None,limit=4):
             done.append(filename)
     return done
 
+def battery_sample(store,now=None):
+    """Optional Android Termux:API measurement, not an estimate of energy use."""
+    now=rt.instant(now)
+    with store.connection() as c:
+        last=c.execute("SELECT MAX(observed_at) FROM battery_samples").fetchone()[0]
+        if last and (now-dt.datetime.fromisoformat(last)).total_seconds()<1800:return
+    binary=shutil.which("termux-battery-status")
+    result={"stato":"NON_DISPONIBILE"}
+    if binary:
+        try:
+            proc=subprocess.run([binary],capture_output=True,timeout=5,check=True)
+            data=json.loads(proc.stdout)
+            value=data.get("percentage")
+            if type(value) is int and 0<=value<=100:
+                result={"stato":"OSSERVATO","percentage":value,
+                        "status":str(data.get("status",""))[:32],
+                        "plugged":str(data.get("plugged",""))[:32]}
+        except (OSError,ValueError,subprocess.SubprocessError):pass
+    with store.connection() as c:
+        c.execute("INSERT OR IGNORE INTO battery_samples VALUES(?,?)",(rt.iso(now),rt.encode(result).decode()))
+    return result
+
 def tick(store,now=None,*,worker=None,producer=None):
     now=rt.instant(now); schema(store)
     p=policy(store,now)
@@ -207,6 +232,7 @@ def tick(store,now=None,*,worker=None,producer=None):
             export_pending(store)
             put_state(store,"handoff_error",None)
         except (OSError,ValueError,RuntimeError) as exc:put_state(store,"handoff_error",type(exc).__name__)
+    if worker is None:battery_sample(store,now)
     put_state(store,"heartbeat",rt.iso())
     return results
 
@@ -221,12 +247,34 @@ def status(store,now=None):
         size,count=c.execute("SELECT COALESCE(SUM(length(payload_z)),0),COUNT(*) FROM observations").fetchone()
         gaps=c.execute("SELECT COALESCE(SUM(count),0) FROM gaps").fetchone()[0]
         exports=c.execute("SELECT COUNT(*) FROM monitor_exports").fetchone()[0]
+        battery=[{"observed_at":r[0],**json.loads(r[1])} for r in c.execute("SELECT observed_at,payload_json FROM battery_samples ORDER BY observed_at DESC LIMIT 48")]
+        db_bytes=sum(p.stat().st_size for p in (store.path,Path(str(store.path)+"-wal"),Path(str(store.path)+"-shm")) if p.exists())
         metrics=[dict(family=r[0],status=r[1],metrics=json.loads(r[2] or "{}"))
                  for r in c.execute("SELECT name,status,metrics_json FROM runs ORDER BY start_s DESC LIMIT 30")]
     wallet=store.latest("wallet_spot",observed_only=True)
     return dict(policy=p,service=state,coverage=store.family_coverage(now),alerts=recent,
                 wallet=wallet,compressed_bytes=size,observations=count,gaps=gaps,
-                staged_not_receipts=exports,used_calls=used_calls(store,now),recent_metrics=metrics)
+                staged_not_receipts=exports,used_calls=used_calls(store,now),recent_metrics=metrics,battery=battery,db_bytes=db_bytes)
+
+def history(store,family, before=None, limit=20):
+    if family not in SPECS or not 1<=limit<=50:raise ValueError("Invalid history selection")
+    with store.connection() as c:
+        sql="SELECT observation_id,run_id,observed_at,received_at,sha256,payload_z,state FROM observations WHERE family=?"
+        args=[family]
+        if before:
+            # Cursor is a previously returned stable observation ID.
+            anchor=c.execute("SELECT received_at,observation_id FROM observations WHERE family=? AND observation_id=?",(family,before)).fetchone()
+            if not anchor:raise ValueError("Invalid history cursor")
+            sql+=" AND (received_at,observation_id)<(?,?)"
+            args.extend(anchor)
+        rows=c.execute(sql+" ORDER BY received_at DESC,observation_id DESC LIMIT ?",(*args,limit+1)).fetchall()
+    result=[]
+    for ident,run,obs,rec,digest,compressed,state in rows[:limit]:
+        raw=zlib.decompress(compressed)
+        if rt.sha(raw)!=digest:raise ValueError("CORRUZIONE_OSSERVAZIONE")
+        result.append(dict(observation_id=ident,run_id=run,observed_at=obs,received_at=rec,sha256=digest,state=state,payload=json.loads(raw)))
+    return dict(family=family,observations=result,next_cursor=result[-1]["observation_id"] if len(rows)>limit else None,
+                warning="Storico datato; la presenza non attesta freschezza economica.")
 
 def render_status(store):
     s=status(store); esc=lambda x:html.escape(str(x),quote=True)
@@ -237,9 +285,10 @@ def render_status(store):
          "<title>KDD autonomia</title><h1>Autonomia KDD-27</h1><p><a href='/'>KDD</a></p>",
          "<p>Profilo: "+esc("SPERIMENTALE ATTIVO" if p.get("active") else "NON ATTIVO")+"; heartbeat: "+esc(beat)+"; età s: "+esc(round(age) if age is not None else "N/D")+"</p>",
          "<p>Chiamate periodiche UTC: "+esc(s["used_calls"])+"; archivio compresso: "+esc(s["compressed_bytes"])+" byte; lacune: "+esc(s["gaps"])+"; copie preparate (non ricevute Drive): "+esc(s["staged_not_receipts"])+"</p>",
+         "<p>Batteria: "+esc(s["battery"][0] if s["battery"] else "NON MISURATA")+"; SQLite e WAL: "+esc(s["db_bytes"])+" byte</p>",
          "<h2>Fonti</h2><table><tr><th>Famiglia</th><th>Stato</th><th>Ultima osservazione UTC</th><th>TTL (s)</th></tr>"]
     for k,v in s["coverage"].items():
-        out.append("<tr>"+"".join("<td>"+esc(x)+"</td>" for x in (k,v["stato"],v["osservato_utc"],v["ttl_s"]))+"</tr>")
+        out.append("<tr><td><a href='/monitor/storico?family="+esc(k)+"'>"+esc(k)+"</a></td>"+"".join("<td>"+esc(x)+"</td>" for x in (v["stato"],v["osservato_utc"],v["ttl_s"]))+"</tr>")
     out+=["</table><h2>Segnalazioni da esaminare</h2><p>Variazione sperimentale ≥3% tra osservazioni della stessa coppia entro 40 minuti; non è proposta economica. Dati storici datati.</p><ul>"]
     for a in s["alerts"]:
         out.append("<li>"+esc(a["pair"])+" "+esc(round(a["value_pct"],2))+"% · "+esc(a["observed_at"])+" · fonte Kraken Ticker "+esc(a["source_id"])+"</li>")

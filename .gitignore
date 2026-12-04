@@ -18,6 +18,8 @@
 !/scripts/kdd27_telemetry.py
 !/scripts/kdd27_families.py
 !/scripts/kdd27_freeze.py
+!/scripts/kdd27_service.py
+!/KDD27_G2_COLLAUDO.md
 !/scripts/test_kdd27_runtime.py
 !/scripts/test_kdd27_families.py
 !/scripts/test_kdd27_export_commit.py

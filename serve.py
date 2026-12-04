@@ -1622,7 +1622,10 @@ class Handler(BaseHTTPRequestHandler):
                 if url.path=="/monitor/autonomia":
                     self.send_html(200,service.render_status(k27.Store()))
                 else:
-                    self.send_body(200,json.dumps(service.status(k27.Store()),ensure_ascii=False),
+                    from urllib.parse import parse_qs
+                    q=parse_qs(url.query)
+                    data=service.history(k27.Store(),q["family"][0],q.get("before",[None])[0]) if "family" in q else service.status(k27.Store())
+                    self.send_body(200,json.dumps(data,ensure_ascii=False),
                                    "application/json; charset=utf-8")
             except Exception:
                 self.send_body(503,'{"stato":"NON_DISPONIBILE"}',"application/json; charset=utf-8")

@@ -181,8 +181,9 @@ class FamilyJobTests(unittest.TestCase):
 if __name__=="__main__":
     unittest.main()
 
-class AutonomyTests(FamilyJobTests):
-    # Reuse fixture helper, not the inherited expensive 30-day tests.
+class AutonomyTests(unittest.TestCase):
+    setUp=FamilyJobTests.setUp
+    insert=FamilyJobTests.insert
     def test_trial_expiry_and_private_gate(self):
         from scripts import kdd27_service as svc
         now=core.instant()
@@ -236,6 +237,9 @@ class AutonomyTests(FamilyJobTests):
         with self.store.connection() as c:c.execute("DELETE FROM monitor_exports")
         self.assertEqual(svc.export_pending(self.store,root),names)
         self.assertEqual(len(list(root.iterdir())),2)
+        page=svc.history(self.store,"market_catalog",limit=1)
+        self.assertTrue(page["next_cursor"])
+        self.assertEqual(len(svc.history(self.store,"market_catalog",page["next_cursor"],limit=1)["observations"]),1)
         self.assertIn("BTC/USD",svc.render_status(self.store))
         self.assertEqual(self.store.status()["dossiers"],{})
 
@@ -256,7 +260,3 @@ class AutonomyTests(FamilyJobTests):
         self.assertEqual(names[-1],"spot_book")
         self.assertEqual(before,self.store.status()["jobs"])
 
-# Do not execute inherited original scenarios twice.
-for _name in tuple(FamilyJobTests.__dict__):
-    if _name.startswith("test_") and _name not in AutonomyTests.__dict__:
-        setattr(AutonomyTests,_name,None)
