@@ -462,7 +462,7 @@ def decision_home():
         blocks.append("</details>")
 
     historical_start = len(blocks)
-    economic_proposal=bool(proposal and proposal.get("schema")==exchange.bridge.SCHEMA_ECONOMIC)
+    economic_proposal=bool(proposal and proposal.get("schema") in exchange.bridge.EVIDENCE_SCHEMAS)
     proposal_economic_evidence=None
     if proposal is None:
         blocks.append("<article><h3>Proposta GPT · " + esc(proposal_state) +
@@ -536,7 +536,7 @@ def decision_home():
             try:
                 proposal_economic_evidence=exchange.proposal_evidence(proposal)
                 exchange.bridge.require_current_evidence(proposal,proposal_bundle,proposal_economic_evidence,now=now)
-                proposal_current=proposal["confronto_prospettico"]["stato"]=="SIMULAZIONE_USDC"
+                proposal_current=proposal["confronto_prospettico"]["stato"] in ("SIMULAZIONE_USDC","SIMULAZIONE_SPOT_FUTURES")
                 if proposal_current:
                     blocks.append("<p>Evidenze mirate: saldo "+esc(proposal_economic_evidence["saldo"]["osservato_utc"])+
                                   " · ticker "+esc(proposal_economic_evidence["pubblico"]["ticker_utc"])+"</p>")

@@ -399,7 +399,7 @@ def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None):
 
 
 def proposal_evidence(proposal):
-    if proposal.get("schema")!=bridge.SCHEMA_ECONOMIC:
+    if proposal.get("schema") not in bridge.EVIDENCE_SCHEMAS:
         return None
     from scripts import kdd27_runtime as runtime
     try:
