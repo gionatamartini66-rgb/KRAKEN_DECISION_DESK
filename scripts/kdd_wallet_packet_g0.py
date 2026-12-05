@@ -804,6 +804,14 @@ def economic_balance_photo(snapshot):
             "righe": rows}
 
 
+def futures_private_content(raw):
+    # Fail closed for malformed / future schemas. A public observation may
+    # contain only the exact empty account sentinel, no history or topology.
+    import kraken_futures_readonly as fr
+    return (not isinstance(raw,dict) or raw.get("conto")!={"schema":fr.SCHEMA,"stato":"NON_ACQUISITO","fonti":{},"nessun_ordine":True}
+            or raw.get("topologia") is not None or "storico_contabile" in raw)
+
+
 def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
     """Read immutable evidence at the actual clock. Expiry never modifies its bytes."""
     from fractions import Fraction

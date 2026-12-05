@@ -818,7 +818,7 @@ def targeted_at_read(raw, now):
             or not set(raw["books"])<=set(raw["roster"])):
         raise ValueError("copertura evidenze Futures")
     topology=raw["topologia"]
-    if (not isinstance(topology,dict) or set(topology)!={"tipo","fonte"} or
+    if topology is not None and (not isinstance(topology,dict) or set(topology)!={"tipo","fonte"} or
         topology["tipo"] not in ("SEPARATO","UNIFIED") or topology["fonte"]!="ATTESTAZIONE_AUTORE"):
         raise ValueError("topologia non attestata")
     account=at_read(raw["conto"],now);markets=fe.markets_at_read(raw["mercati"],now)
@@ -829,7 +829,8 @@ def targeted_at_read(raw, now):
     states={k:book_at_read(raw["books"].get(k),k,now) for k in raw["roster"]}
     ready={k:v for k,v in states.items() if v["stato"]=="RECENTE"}
     marks={v["contratto"] for v in markets["righe"] if v["catalogo_stato"]=="RECENTE" and v["ticker_stato"]=="RECENTE"}
-    state="RECENTE" if account["stato"]=="RECENTE" and set(raw["roster"])<=marks and set(wanted)<=set(ready) else "PARZIALE"
+    covered=set(raw["roster"])<=marks and set(wanted)<=set(ready)
+    state=("RECENTE" if account["stato"]=="RECENTE" and topology is not None else "PUBBLICO_RECENTE") if covered else "PARZIALE"
     return {"stato":state,"conto":account,"mercati":markets,"topologia":topology,
             "books":ready,"stati_book":{k:v["stato"] for k,v in states.items()},"richiesti":wanted,
             "roster":raw["roster"],"osservato_utc":raw["osservato_utc"],"nessun_ordine":True}

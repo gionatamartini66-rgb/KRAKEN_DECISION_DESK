@@ -1276,7 +1276,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                     "alternativa":"stesso contratto; nessuna operazione per attesa"},
                 "percorsi_relativi":{"asset":"lista fattori positivi a passi equidistanti; tutti i sottostanti e asset fisici"},
                 "mantenimento":"calcolato dal medesimo patrimonio riconciliato",
-                "limite":"Topologia attestata nella richiesta, classi SEE e conto verificati; solo simulazione."}
+                "limite":"Se conto/topologia non verificati, soltanto variazioni ipotetiche pubbliche: nessun saldo, margine disponibile o patrimonio complessivo attribuito."}
     return result
 
 
@@ -1676,12 +1676,12 @@ def _futures_dependencies(view,spec):
     if set(spec)!={"stato","orizzonte_utc","scenari","percorsi_relativi"}:
         raise BridgeError("Contratto confronto Spot/Futures")
     f=view.get("futures",{})
-    if view.get("stato")!="RECENTE" or f.get("conto",{}).get("stato")!="RECENTE" or f.get("quadro",{}).get("stato")!="CONDIZIONALE_TOPOLOGIA_ATTESTATA":
-        raise BridgeError("Patrimonio Spot/Futures non recente o non riconciliato")
+    if view.get("stato")!="RECENTE" or not f:
+        raise BridgeError("Evidenze Spot/Futures non recenti")
     scenarios=spec["scenari"]
     if not isinstance(scenarios,dict) or not {"principale","alternativa"}<=set(scenarios) or "mantenimento" in scenarios:
         raise BridgeError("Scenari Futures assenti")
-    needed=set(f["quadro"]["posizioni"]); needed_books=set();spot_books=set()
+    needed=set(f["quadro"].get("posizioni",{})); needed_books=set();spot_books=set()
     for row in scenarios.values():
         if not isinstance(row,dict) or set(row)!={"operazioni","operazioni_futures","trasferimento_usdc"} or not isinstance(row["operazioni_futures"],list) or not isinstance(row["operazioni"],list):
             raise BridgeError("Scenario Spot/Futures non valido")
@@ -1725,7 +1725,8 @@ def _futures_comparison(proposal,bundle,context,spec,created,*,economic_evidence
         for v in values:
             if _scenario_number(v)<=0:raise BridgeError("Fattore prezzo non positivo")
     try:
-        comp=fe.compare_integrated(f["quadro"],base,f["mercati"],f["books"],scenarios,
+        calculator=fe.compare_integrated if f["quadro"].get("stato")=="CONDIZIONALE_TOPOLOGIA_ATTESTATA" else fe.compare_public
+        comp=calculator(f["quadro"],base,f["mercati"],f["books"],scenarios,
             horizon_hours=Decimal(str((horizon-created).total_seconds()))/Decimal(3600),
             paths=paths,fx_usdc=view["marks"]["fx"]["USDC"]["eur"])
     except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
@@ -1746,10 +1747,11 @@ def review_futures_marks(proposal,comp,raw,market_raw,*,observed_utc,observation
     recent={r["contratto"]:r for r in fm["righe"] if r["ticker_stato"]=="RECENTE" and r["catalogo_stato"]=="RECENTE"
             and instant(r["ticker"]["ticker_server_utc"])>=observed}
     rec=comp["riconciliazione"]
+    public_only=rec is None
     fx=marks["fx"].get("USD",{}).get("eur")
     rows={};missing=set(spot_mark["asset_non_comparabili"])
     nonspot=Decimal(0); missing_phys=[]
-    for token,q in rec["fisico_non_spot_quantita"].items():
+    for token,q in (rec or {}).get("fisico_non_spot_quantita",{}).items():
         qty=Decimal(q)
         if not qty:continue
         rate=marks["fx"].get(token,{}).get("eur")
@@ -1771,7 +1773,7 @@ def review_futures_marks(proposal,comp,raw,market_raw,*,observed_utc,observation
         spot_value=spot_mark["scenari"][name]["valore_eur"]
         missing.update(absent)
         total=None
-        if not absent and spot_value is not None and row["stato_futures"]=="SIMULAZIONE_CONDIZIONALE":
+        if not public_only and not absent and spot_value is not None and row["stato_futures"]=="SIMULAZIONE_CONDIZIONALE":
             accrued=Decimal(rec["portfolio_flex_usd"])-Decimal(rec["saldo_flex_usd"])
             total=Decimal(spot_value)+nonspot+(accrued+pnl-Decimal(row["costi_futures_usd"]))*Decimal(fx)
         rows[name]={"valore_spot_eur":spot_value,
@@ -1787,7 +1789,7 @@ def review_futures_marks(proposal,comp,raw,market_raw,*,observed_utc,observation
         if hold is not None and row["valore_eur"] is not None:
             row["differenza_vs_mantenimento_eur"]=str(Decimal(row["valore_eur"])-Decimal(hold))
     return {**spot_mark,"modello":"SPOT_FUTURES_V1","scenari":rows,
-            "stato":"COPERTURA_INCOMPLETA" if missing else "RIESAME_MARK_CONDIZIONALE",
+            "stato":"COPERTURA_INCOMPLETA" if missing else "RIESAME_MARK_PUBBLICO" if public_only else "RIESAME_MARK_CONDIZIONALE",
             "asset_non_comparabili":sorted(missing),"esecuzione":"NON_ATTESTATA",
             "orari_futures":{k:v["ticker"]["ticker_server_utc"] for k,v in recent.items()},
             "limite":"Valore ipotetico mark-only, condizionato alla sopravvivenza delle posizioni. Funding successivo, liquidazioni intermedie e fill non attestati; nessun P&L effettivo attribuito."}

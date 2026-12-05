@@ -383,7 +383,7 @@ def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None):
     if len(raw)>bridge.MAX_BYTES:
         raise bridge.BridgeError("Evidenza fuori misura")
     def gate():
-        if evidence.get("schema")==bridge.wallet.FUTURES_EVIDENCE_SCHEMA and (futures_export_gate is None or futures_export_gate() is not True):
+        if evidence.get("schema")==bridge.wallet.FUTURES_EVIDENCE_SCHEMA and bridge.wallet.futures_private_content(evidence["futures"]) and (futures_export_gate is None or futures_export_gate() is not True):
             raise bridge.BridgeError("Pubblicazione privata Futures non autorizzata")
         view=bridge.wallet.economic_evidence_at_read(evidence,clock(),
                     origin_snapshot_id=evidence["snapshot_origine"])
@@ -1736,8 +1736,9 @@ function kddEvidence(){
  const mode=document.getElementById("kdd-wallet-mode").value;
  const body={snapshot_origine:origin,tokens:tokens};
  if(contracts.length){
-  if(!mode){document.getElementById("feedback").textContent="Attestare il tipo di wallet osservato su Kraken.";return;}
-  body.futures_contracts=contracts;body.wallet_mode=mode;
+  body.futures_contracts=contracts;body.wallet_mode=mode||null;
+  body.futures_private=document.getElementById("kdd-futures-private").checked;
+  body.futures_export=document.getElementById("kdd-futures-export").checked;
  }
  kddSend("/gpt/evidenze",JSON.stringify(body),"application/json");
 }
@@ -1800,7 +1801,10 @@ sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier
 <input id="kdd-evidence-contracts" maxlength="1800" placeholder="Simboli esatti PF_ o FF_">
 <label>Tipo di wallet verificato personalmente su Kraken
 <select id="kdd-wallet-mode"><option value="">Non attestato</option><option value="SEPARATO">Separato</option><option value="UNIFIED">Unified</option></select></label>
-<p>La richiesta non attiva raccolte private; occorre autorizzazione Futures e trasporto già registrata. Nessun ordine.</p></details>
+<p>Osservazione pubblica anche senza conto. I due consensi seguenti valgono soltanto per questa richiesta, indipendentemente dal trial.</p>
+<label><input type="checkbox" id="kdd-futures-private">Autorizzo la lettura privata Futures per questa richiesta</label>
+<label><input type="checkbox" id="kdd-futures-export">Autorizzo separatamente il trasferimento delle evidenze private Futures per questa richiesta</label>
+<p>Se il trasferimento non è autorizzato, le evidenze private restano locali. Nessun job periodico o ordine.</p></details>
 <button onclick="kddEvidence()">Acquisisci evidenze mirate</button>
 <p><a href="/dossier/stato">Stato richieste</a></p></section>
 <section><h2>2 · Ricezione della proposta da Drive</h2><p>FolderSync
@@ -1835,7 +1839,7 @@ def handle(action, raw):
         from scripts import kdd27_runtime as runtime
         if len(raw)>4096:raise bridge.BridgeError("Richiesta troppo lunga")
         obj=bridge.strict_json(raw)
-        if not isinstance(obj,dict) or set(obj) not in ({"snapshot_origine","tokens"},{"snapshot_origine","tokens","futures_contracts","wallet_mode"}):
+        if not isinstance(obj,dict) or set(obj) not in ({"snapshot_origine","tokens"},{"snapshot_origine","tokens","futures_contracts","wallet_mode","futures_private","futures_export"}):
             raise bridge.BridgeError("Richiesta economica non valida")
         origin=obj["snapshot_origine"]
         if not isinstance(origin,str) or not bridge.HEX.fullmatch(origin):
@@ -1844,12 +1848,7 @@ def handle(action, raw):
         store=runtime.Store()
         options={}
         if "futures_contracts" in obj:
-            from scripts import kdd27_service as service
-            service.schema(store)
-            p=service.policy(store) or {}
-            if not p.get("futures_private_allowed") or not p.get("futures_export_allowed"):
-                raise bridge.BridgeError("Richiede autorizzazione distinta Futures privata e trasporto")
-            options={"futures_contracts":obj["futures_contracts"],"wallet_mode":obj["wallet_mode"]}
+            options={k:obj[k] for k in ("futures_contracts","wallet_mode","futures_private","futures_export")}
         req=store.enqueue_economic(origin,obj["tokens"],**options)
         return "Richiesta economica accodata: "+req["request_id"]
     if action == "ricevi":

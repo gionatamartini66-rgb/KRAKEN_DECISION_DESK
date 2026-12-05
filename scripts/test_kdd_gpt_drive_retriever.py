@@ -1135,14 +1135,11 @@ class EconomicCircuitTests(unittest.TestCase):
                               (bridge,"checked_now",lambda n=None:real_checked(now[0] if n is None else n))):
                 stack.enter_context(mock.patch.object(obj,k,val))
             store=rt.Store()
-            rid=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO")["request_id"]
+            rid=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO",futures_private=True,futures_export=True)["request_id"]
             kwargs=dict(balance_fetch=balance,kraken_client=upstream,clock=lambda:now[0],pause=lambda _:None,
                         futures_fetch=private,futures_request=public)
-            with self.assertRaisesRegex(ValueError,"FUTURES_PRIVATE_EXPORT_NON_AUTORIZZATO"):
-                rt._real_economic_producer(store,rid,**kwargs)
+            # Explicit author consent is independent of trial enrollment.
             self.assertEqual(calls,[])
-            service.configure_trial(store,now[0]+dt.timedelta(days=1),allow_private=True,export_history=True,
-                                    allow_futures_private=True,export_futures_history=True,now=now[0])
             result=rt._real_economic_producer(store,rid,**kwargs)
             self.assertEqual(result["economic_status"],"PRONTO_LOCALE")
             raw=(self.sync/result["handoff_file"]).read_bytes()
@@ -1178,7 +1175,7 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(ex.record_decision(bridge.canonical({"sha256":digest,"stato":"RINVIATA",
                                    "nota":"Decisione sintetica per prova archivio"})),"INSERITO")
             now[0]+=dt.timedelta(hours=1)
-            rid2=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO")["request_id"]
+            rid2=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO",futures_private=True,futures_export=True)["request_id"]
             rt._real_economic_producer(store,rid2,**kwargs)
             review=ex.review_archived_proposal(digest,now=now[0])
             self.assertEqual(review["stato"],"RIESAME_MARK_CONDIZIONALE")

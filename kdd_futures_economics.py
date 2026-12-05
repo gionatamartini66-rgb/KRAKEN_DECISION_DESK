@@ -625,3 +625,47 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
             "scenari":outputs,"riconciliazione":reconciled,
             "limite":"Simulazione condizionale a prezzi e funding costante; non esecuzione. FX costante; "
                      "conversioni automatiche, interessi, margini aggiornati e liquidazione reale non garantiti."}
+
+
+def compare_public(quadro, spot_comparison, markets, books, specs, *, horizon_hours, paths, fx_usdc):
+    """Incremental hypothetical Futures legs only; no assumed empty account,
+    available collateral, margin mode eligibility or actual total wealth."""
+    hours=n(horizon_hours,positive=True)
+    bysym={r["contratto"]:r for r in markets["righe"]}
+    factors={alias(k):[n(v,positive=True) for v in vv] for k,vv in paths.items()}
+    lengths={len(v) for v in factors.values()}
+    if len(lengths)!=1 or not next(iter(lengths)):raise ValueError("orizzonti discordanti")
+    outputs={}
+    if set(specs)!=set(spot_comparison["scenari"])-{"mantenimento"}:raise ValueError("scenari discordanti")
+    for name,sp in spot_comparison["scenari"].items():
+        spec=specs.get(name,{"operazioni":[],"trasferimento_usdc":"0"})
+        if n(spec["trasferimento_usdc"],nonnegative=True)!=0:raise ValueError("trasferimento non simulabile senza conto")
+        rows={};cost=D(0);fees=D(0);pnl=D(0);fund=D(0);im=D(0);mm=D(0)
+        for op in spec["operazioni"]:
+            sym=op["contratto"];m=bysym[sym];q=n(op["delta_base"])
+            if sym in rows:raise ValueError("contratto duplicato")
+            if m["ticker_stato"]!="RECENTE" or m["catalogo_stato"]!="RECENTE" or m["stato"]!="PUBBLICATO" or m["territorio"]=="VIETATO_IT":
+                raise ValueError("contratto non verificato")
+            mark=n(m["ticker"]["mark_usd"],positive=True); asset=m["sottostante"]
+            fee=n(op["fee_rate"],nonnegative=True)
+            if fee>=1:raise ValueError("fee non valida")
+            if not q:continue
+            exe=walk_book(books[sym],q,mark=mark)
+            if exe["stato"]!="STIMA_BOOK":raise ValueError("book insufficiente")
+            fees+=n(exe["nozionale"])*fee;cost+=n(exe["costo_vs_mark"])+n(exe["nozionale"])*fee
+            rate=D(0) if m["tipo"]=="FIXED" else n(m["ticker"]["funding_assoluto_orario"])
+            pnl+=q*mark*(factors[asset][-1]-1);fund-=q*rate*hours
+            cls=eea_class(sym); req=margin_requirements(abs(q)*mark,n(exe["nozionale"]),cls,leverage_limit=op["leva"]) if cls else None
+            if req:im+=n(req["im_usd"]);mm+=n(req["mm_usd"])
+            rows[sym]={"q":s(q),"mark":s(mark),"mode":op["mode"],"asset":asset,"requisiti_teorici":req}
+        known=all(row["requisiti_teorici"] is not None for row in rows.values())
+        outputs[name]={**sp,"capitale_originario_eur":None,"stato_futures":"SIMULAZIONE_PUBBLICA_INCREMENTALE",
+            "patrimonio_finale_eur":None,"funding_futures_usd":s(fund),"pnl_futures_usd":s(pnl),
+            "costi_futures_usd":s(cost),"fee_futures_usd":s(fees),"delta_ipotetico_futures_usd":s(pnl+fund-cost),
+            "im_teorico_lordo_usd":s(im) if known else None,"mm_teorico_lordo_usd":s(mm) if known else None,
+            "im_cross_usd":None,"mm_cross_usd":None,"im_isolated_usd":None,"mm_isolated_usd":None,
+            "equity_margine_usd":None,"usdc_residuo":None,"posizioni_futures":rows,
+            "accesso_individuale":"NON_ATTESTATO","rischio_conto":"NON_CALCOLABILE"}
+    return {**spot_comparison,"modello":"SPOT_FUTURES_V1","riconciliazione":None,
+            "capitale_iniziale_eur":spot_comparison["capitale_iniziale_eur"],"scenari":outputs,
+            "limite":"Capitale indicato esclusivamente Spot. Gambe Futures incrementali ipotetiche, requisiti teorici lordi non margini del conto; nessuna disponibilita, rischio di liquidazione, accessibilita o patrimonio totale attestati."}

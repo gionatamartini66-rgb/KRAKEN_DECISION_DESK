@@ -585,7 +585,7 @@ class Store:
             c.commit()
         return {"request_id": request_id, "status": "IN_ATTESA", "reused_id": False}
 
-    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None, *, futures_contracts=None, wallet_mode=None):
+    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None, *, futures_contracts=None, wallet_mode=None, futures_private=False, futures_export=False):
         """Explicit request on the same queue and runner lock as the dossier."""
         from scripts import kdd_wallet_packet_g0 as wallet
         request_id = request_id or uuid.uuid4().hex
@@ -597,11 +597,18 @@ class Store:
         if not requested:
             raise ValueError("Nessun asset richiesto")
         spec={"snapshot_origine":origin_snapshot_id,"tokens":requested}
-        if futures_contracts is not None or wallet_mode is not None:
+        if type(futures_private) is not bool or type(futures_export) is not bool:
+            raise ValueError("Consensi Futures non validi")
+        if futures_contracts is not None:
             import kdd_futures_flow as flow
-            if wallet_mode not in ("SEPARATO","UNIFIED"):raise ValueError("Topologia Futures esplicita richiesta")
-            spec["futures_contracts"]=flow.requested_contracts(futures_contracts)
-            spec["wallet_mode"]=wallet_mode
+            if wallet_mode not in (None,"SEPARATO","UNIFIED") or (wallet_mode is not None and not futures_private):
+                raise ValueError("Topologia non attestata o consenso assente")
+            if futures_export and not futures_private:
+                raise ValueError("Consenso trasferimento privato senza acquisizione")
+            spec.update(futures_contracts=flow.requested_contracts(futures_contracts),wallet_mode=wallet_mode,
+                        futures_private=futures_private,futures_export=futures_export)
+        elif wallet_mode is not None or futures_private or futures_export:
+            raise ValueError("Consensi senza richiesta Futures")
         payload=encode(spec).decode()
         with self.connection() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -868,13 +875,14 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
     origin=exchange._find_origins({origin_id})[origin_id]
     previous=read_economic_evidence(request_id=request_id,root=store.root)
     future_requested="futures_contracts" in spec
+    # Consent is bound to this immutable, explicit request; never derived from
+    # a trial or inherited from a prior request. Legacy queued requests fail closed.
+    if future_requested and ("futures_private" not in spec or "futures_export" not in spec):
+        raise ValueError("FUTURES_CONSENSI_NON_ATTESTATI")
     def futures_go():
-        from scripts import kdd27_service as service
-        service.schema(store)
-        p=service.policy(store,clock()) or {}
-        return p.get("futures_private_allowed") is True and p.get("futures_export_allowed") is True
-    if future_requested and not futures_go():
-        raise ValueError("FUTURES_PRIVATE_EXPORT_NON_AUTORIZZATO")
+        return future_requested and spec.get("futures_private") is True
+    def export_go():
+        return futures_go() and spec.get("futures_export") is True
     if previous is None:
         paused=store.active_pauses(clock()).get("kraken")
         if paused:raise BudgetDeferred("KRAKEN_HTTP_429",retry_at=paused)
@@ -886,13 +894,12 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
         if future_requested:
             import kraken_futures_readonly as private_futures
             import kdd_futures_flow as flow
-            if not futures_go():raise ValueError("FUTURES_PRIVATE_NON_AUTORIZZATO")
-            account=private_futures.capture(authorized=True,fetch=futures_fetch,clock=clock,authorization=futures_go)
+            account=private_futures.capture(authorized=futures_go(),fetch=futures_fetch,clock=clock,authorization=futures_go)
             old=(store.latest("futures_public",observed_only=True) or {}).get("payload")
             prior=(store.latest("ECONOMIC_EVIDENCE",observed_only=True) or {}).get("payload",{}).get("futures",{})
             evidence={**evidence,"schema":wallet.FUTURES_EVIDENCE_SCHEMA,
                 "futures":flow.collect_targeted(spec["futures_contracts"],account,
-                    {"tipo":spec["wallet_mode"],"fonte":"ATTESTAZIONE_AUTORE"},
+                    {"tipo":spec["wallet_mode"],"fonte":"ATTESTAZIONE_AUTORE"} if spec["wallet_mode"] else None,
                     previous=old,previous_books=prior.get("books"),request=futures_request,clock=clock)}
         previous=store.record_economic_evidence(request_id,evidence)
     else:
@@ -900,12 +907,17 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
     view=wallet.economic_evidence_at_read(evidence,clock(),origin_snapshot_id=origin_id)
     if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE"):
         raise ValueError("Evidenza scaduta: nuova richiesta necessaria")
+    if future_requested and futures_go() and not export_go():
+        return {"economic_status":"PARZIALE_LOCALE","economic_sha":previous["sha256"],
+                "snapshot_id":origin_id,"snapshot_time":view["ticker_utc"],
+                "source_observation_id":previous["observation_id"],"handoff_file":None,
+                "publication_state":"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO"}
     name=exchange.export_economic_evidence(evidence,clock=clock,
-            **({"futures_export_gate":futures_go} if future_requested else {}))
+            **({"futures_export_gate":export_go} if future_requested else {}))
     complete=(view["stato"]=="RECENTE" and all(s in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK")
                                                for s in view["stati_book"].values()))
     if future_requested:
-        complete=complete and view.get("futures",{}).get("stato")=="RECENTE" and view["futures"]["quadro"].get("stato")=="CONDIZIONALE_TOPOLOGIA_ATTESTATA"
+        complete=complete and view.get("futures",{}).get("stato") in ("RECENTE","PUBBLICO_RECENTE")
     return {"economic_status":"PRONTO_LOCALE" if complete else "PARZIALE_LOCALE",
             "economic_sha":previous["sha256"],"snapshot_id":origin_id,
             "snapshot_time":view["ticker_utc"],"source_observation_id":previous["observation_id"],
