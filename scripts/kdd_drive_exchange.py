@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import html
 import json
+from decimal import Decimal
 import os
 from pathlib import Path
 import re
@@ -372,7 +373,7 @@ def _publish_export_file(root, name, raw, *, before_commit=None):
             stage.unlink(missing_ok=True)
 
 
-def export_economic_evidence(evidence, *, clock=None):
+def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None):
     """Same private FolderSync destination and immutable atomic publisher."""
     clock=clock or (lambda:bridge.checked_now(None))
     root=EXCHANGE_ROOT
@@ -382,6 +383,8 @@ def export_economic_evidence(evidence, *, clock=None):
     if len(raw)>bridge.MAX_BYTES:
         raise bridge.BridgeError("Evidenza fuori misura")
     def gate():
+        if evidence.get("schema")==bridge.wallet.FUTURES_EVIDENCE_SCHEMA and bridge.wallet.futures_private_content(evidence["futures"]) and (futures_export_gate is None or futures_export_gate() is not True):
+            raise bridge.BridgeError("Pubblicazione privata Futures non autorizzata")
         view=bridge.wallet.economic_evidence_at_read(evidence,clock(),
                     origin_snapshot_id=evidence["snapshot_origine"])
         if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE") or any(
@@ -397,7 +400,7 @@ def export_economic_evidence(evidence, *, clock=None):
 
 
 def proposal_evidence(proposal):
-    if proposal.get("schema")!=bridge.SCHEMA_ECONOMIC:
+    if proposal.get("schema") not in bridge.EVIDENCE_SCHEMAS:
         return None
     from scripts import kdd27_runtime as runtime
     try:
@@ -1218,7 +1221,28 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
     if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
         return dict(comp,versione_sha256=version)
     horizon=bridge.instant(comp["orizzonte_utc"])
-    if later_snapshot is None and comp.get("modello")=="BOOK_USDC":
+    if later_snapshot is None and comp.get("modello")=="SPOT_FUTURES_V1":
+        from scripts import kdd27_runtime as rt
+        needed={sym for row in comp["scenari"].values() for sym,p in row["posizioni_futures"].items() if Decimal(p["q"])}
+        candidates=rt.review_futures_observations(horizon,moment,origin_id=proposal["snapshot_id"],contracts=needed) if moment>=horizon else []
+        if len({x["sha256"] for x in candidates})>1:raise bridge.BridgeError("Prima evidenza Futures ambigua")
+        later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
+        observed=candidates[0] if candidates else None
+        if observed is not None and (later is None or bridge.instant(observed["osservato_utc"])<=bridge.instant(later["packet"]["rilevazione_kdd_utc"])):
+            result=bridge.review_futures_marks(proposal,comp,observed["quotazioni"],observed["mercati"],
+                observed_utc=observed["osservato_utc"],observation_id=observed["observation_id"],
+                assembled=observed["assembled"],now=moment)
+            result["fonte_osservazione"]={"famiglia":observed["family"],"sha256":observed["sha256"]}
+            selection="PRIMA_EVIDENZA_FUTURES_ARCHIVIATA_DOPO_ORIZZONTE"
+        elif later is not None:
+            bridge.verify_local_origin(later)
+            result=bridge.prospective_review(proposal,origin,later,now=moment,economic_evidence=evidence)
+            selection="PRIMA_FOTOGRAFIA_ARCHIVIATA_DOPO_ORIZZONTE"
+        else:
+            return {"stato":"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE","versione_sha256":version,
+                    "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA",
+                    "limite":"Nessuna nuova acquisizione avviata."}
+    elif later_snapshot is None and comp.get("modello")=="BOOK_USDC":
         required=set(comp["riferimenti_mercato"]) if proposal["schema"]==bridge.SCHEMA_ECONOMIC else None
         observed=(_first_economic_observation(horizon,moment,required_tokens=required)
                   if moment>=horizon else None)
@@ -1245,6 +1269,21 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
             selection="FOTOGRAFIA_ESPLICITA_NON_ENDPOINT_PREDEFINITO"
         result=bridge.prospective_review(proposal,origin,later,now=moment,economic_evidence=evidence)
     later_time=bridge.instant(result["osservato_utc"])
+    if comp.get("modello")=="SPOT_FUTURES_V1":
+        from scripts import kdd27_runtime as rt
+        import kdd_saldi
+        # Observed account economics over the same interval, never assigned
+        # to any counterfactual or added to mark-only capital.
+        try:
+            actual=rt.read_futures_accounting(moment,since=bridge.instant(proposal["creato_utc"]),until=later_time)
+            if actual["stato"]!="NON_ACQUISITO":
+                contracts={sym for row in comp["scenari"].values() for sym in row["posizioni_futures"]}
+                result["contabilita_futures_osservata"]={**actual,
+                    "contratti_presenti_nella_proposta":{sym:values for sym,values in actual["totali"]["per_contratto"].items() if sym in contracts},
+                    "attribuzione_proposta":"NON_ATTESTATA",
+                    "raccordo_kdd03":kdd_saldi.futures_movement_context(actual)}
+        except (ValueError,OSError,KeyError,TypeError,ArithmeticError,rt.sqlite3.Error,rt.zlib.error):
+            result["contabilita_futures_osservata"]={"stato":"NON_VERIFICABILE","attribuzione_proposta":"NON_ATTESTATA"}
     result["selezione_fotografia"]=selection
     if "orizzonte_utc" in result:
         result["ritardo_orizzonte_secondi"]=(later_time-bridge.instant(result["orizzonte_utc"])).total_seconds()
@@ -1286,7 +1325,13 @@ def review_html(version):
                      esc(row["valore_eur"] if row["valore_eur"] is not None else "non calcolabile")+
                      " · differenza dal mantenimento EUR: "+
                      esc(row["differenza_vs_mantenimento_eur"] if row["differenza_vs_mantenimento_eur"] is not None else "non calcolabile")+
-                     "</p></article>")
+                     "</p>"+("<p>Delta mark Futures USD: "+esc(row.get("pnl_mark_futures_usd"))+" · nessuna esecuzione attribuita</p>" if "pnl_mark_futures_usd" in row else "")+"</article>")
+    actual=result.get("contabilita_futures_osservata")
+    if actual:
+        parts.append("<h2>Contabilità Futures osservata (non attribuita alla proposta)</h2><p>"+esc(actual["stato"])+"</p>")
+        for currency,row in actual.get("totali",{}).get("per_valuta",{}).items():
+            parts.append("<p>"+esc(currency)+" · delta saldo "+esc(row["delta_saldo"])+" · delta economico "+esc(row["delta_economico"])+" · componenti "+esc(row["componenti"])+"</p>")
+        parts.append("<p>Esecuzioni osservate: "+esc(len(actual.get("esecuzioni",[])))+" · liquidazioni osservate: "+esc(actual.get("liquidazioni_osservate","NON_ATTESTATO"))+"</p>")
     parts.append("<p>"+esc(result.get("limite","Nessun confronto quantitativo attestato."))+
                  " Nessuna operazione o risultato effettivo attestato.</p></body></html>")
     return "".join(parts)
@@ -1708,7 +1753,15 @@ function kddEvidence(){
  const origin=document.getElementById("kdd-evidence-origin").value.trim();
  const tokens=document.getElementById("kdd-evidence-tokens").value.trim().toUpperCase().split(/[ ,]+/).filter(Boolean);
  if(!origin||!tokens.length)return;
- kddSend("/gpt/evidenze",JSON.stringify({snapshot_origine:origin,tokens:tokens}),"application/json");
+ const contracts=document.getElementById("kdd-evidence-contracts").value.trim().toUpperCase().split(/[ ,]+/).filter(Boolean);
+ const mode=document.getElementById("kdd-wallet-mode").value;
+ const body={snapshot_origine:origin,tokens:tokens};
+ if(contracts.length){
+  body.futures_contracts=contracts;body.wallet_mode=mode||null;
+  body.futures_private=document.getElementById("kdd-futures-private").checked;
+  body.futures_export=document.getElementById("kdd-futures-export").checked;
+ }
+ kddSend("/gpt/evidenze",JSON.stringify(body),"application/json");
 }
 function kddDecision(sha){
  const stato=document.getElementById("kdd-decision-state").value;
@@ -1765,6 +1818,14 @@ inclusi quelli da usare per finanziamento. Il saldo e le quotazioni del patrimon
 sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier.</p>
 <input id="kdd-evidence-origin" maxlength="64" placeholder="Snapshot ID dalla chat" value='""" + esc(evidence_origin) + """'>
 <input id="kdd-evidence-tokens" maxlength="840" placeholder="Asset, separati da spazi" value='""" + esc(evidence_tokens) + """'>
+<details><summary>Confronto anche Futures (autorizzazione distinta)</summary>
+<input id="kdd-evidence-contracts" maxlength="1800" placeholder="Simboli esatti PF_ o FF_">
+<label>Tipo di wallet verificato personalmente su Kraken
+<select id="kdd-wallet-mode"><option value="">Non attestato</option><option value="SEPARATO">Separato</option><option value="UNIFIED">Unified</option></select></label>
+<p>Osservazione pubblica anche senza conto. I due consensi seguenti valgono soltanto per questa richiesta, indipendentemente dal trial.</p>
+<label><input type="checkbox" id="kdd-futures-private">Autorizzo la lettura privata Futures per questa richiesta</label>
+<label><input type="checkbox" id="kdd-futures-export">Autorizzo separatamente il trasferimento delle evidenze private Futures per questa richiesta</label>
+<p>Se il trasferimento non è autorizzato, le evidenze private restano locali. Nessun job periodico o ordine.</p></details>
 <button onclick="kddEvidence()">Acquisisci evidenze mirate</button>
 <p><a href="/dossier/stato">Stato richieste</a></p></section>
 <section><h2>2 · Ricezione della proposta da Drive</h2><p>FolderSync
@@ -1799,13 +1860,17 @@ def handle(action, raw):
         from scripts import kdd27_runtime as runtime
         if len(raw)>4096:raise bridge.BridgeError("Richiesta troppo lunga")
         obj=bridge.strict_json(raw)
-        if not isinstance(obj,dict) or set(obj)!={"snapshot_origine","tokens"}:
+        if not isinstance(obj,dict) or set(obj) not in ({"snapshot_origine","tokens"},{"snapshot_origine","tokens","futures_contracts","wallet_mode","futures_private","futures_export"}):
             raise bridge.BridgeError("Richiesta economica non valida")
         origin=obj["snapshot_origine"]
         if not isinstance(origin,str) or not bridge.HEX.fullmatch(origin):
             raise bridge.BridgeError("Identità origine non valida")
         _find_origins({origin})
-        req=runtime.Store().enqueue_economic(origin,obj["tokens"])
+        store=runtime.Store()
+        options={}
+        if "futures_contracts" in obj:
+            options={k:obj[k] for k in ("futures_contracts","wallet_mode","futures_private","futures_export")}
+        req=store.enqueue_economic(origin,obj["tokens"],**options)
         return "Richiesta economica accodata: "+req["request_id"]
     if action == "ricevi":
         return "Ricezione NON approvata; versione ricevuta o già nota: " + receive(raw)

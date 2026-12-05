@@ -29,7 +29,9 @@ SCHEMA_BUNDLE = "kdd_private_handoff_v001"
 SCHEMA_PROPOSAL = "kdd_portfolio_proposal_v001"
 SCHEMA_PROSPECTIVE = "kdd_portfolio_proposal_v002"
 SCHEMA_ECONOMIC = "kdd_portfolio_proposal_v003"
-PROSPECTIVE_SCHEMAS = (SCHEMA_PROSPECTIVE, SCHEMA_ECONOMIC)
+SCHEMA_FUTURES = "kdd_portfolio_proposal_v004"
+EVIDENCE_SCHEMAS = (SCHEMA_ECONOMIC, SCHEMA_FUTURES)
+PROSPECTIVE_SCHEMAS = (SCHEMA_PROSPECTIVE, *EVIDENCE_SCHEMAS)
 PRIVATE_ROOT = Path.home() / ".local" / "state" / "kraken-decision-desk" / "bridge"
 OUTBOX = "outgoing"
 INBOX = "incoming"
@@ -1222,6 +1224,27 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                            "riesame su fotografia successiva con prospective_review. "
                            "La scelta dell'autore e il GO di pubblicazione sono separati."},
             "nessun_ordine": True, "istruzioni_nei_file": "DATI_NON_AUTORIZZAZIONI"}
+    if isinstance(pkt.get("futures_v001"),dict):
+        import kdd_futures_economics as fe
+        import kraken_futures_readonly as fr
+        f=pkt["futures_v001"]
+        if f.get("schema")!="kdd_futures_dossier_v001":
+            raise BridgeError("Schema Futures non riconosciuto")
+        account=fr.at_read(f.get("conto"),moment)
+        markets=fe.markets_at_read(f.get("mercati"),moment)
+        fx=None;cash_values={}
+        try:
+            marks=wallet.review_marks(pkt.get("quotazioni_riesame"),now=moment,snapshot_utc=pkt["rilevazione_kdd_utc"])
+            fx=marks["fx"].get("USD",{}).get("eur")
+            for c,bal in (section.get("liquidita_spot") or {}).items():
+                if bal.get("saldo") is not None and c in marks["fx"]:
+                    cash_values[c]=str(Decimal(bal["saldo"])*Decimal(marks["fx"][c]["eur"]))
+        except (ValueError,TypeError,KeyError,ArithmeticError):
+            pass
+        spot_values={r["token"]:r.get("valore_eur") if market_status["stato"]=="RECENTE" and bal_status["stato"]=="RECENTE" else None for r in rows}
+        result["futures_alla_lettura"]={"conto":account,"mercati":markets,
+            "quadro":fe.portfolio_view(spot_values,account,markets,usd_to_eur=fx,
+                  cash_values_eur=cash_values if bal_status["stato"]=="RECENTE" else None)}
     if economic_evidence is not None:
         view = _economic_view(bundle, economic_evidence, moment)
         current_positions = [{"indice": i, "token": t, "quantita_spot": _shown(r["q"]),
@@ -1241,6 +1264,19 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
         result["contratto_proposta"]["schema_raccomandato"] = SCHEMA_ECONOMIC
         result["contratto_proposta"]["campi"] = sorted(PROPOSAL_FIELDS|{"confronto_prospettico","evidenze_sha256"})
         result["contratto_proposta"]["confronto_prospettico"]["mantenimento"] = "Patrimonio Spot delle evidenze mirate, non del dossier"
+        if economic_evidence.get("schema")==wallet.FUTURES_EVIDENCE_SCHEMA:
+            result["evidenze_mirate_alla_lettura"]["futures"]=view["futures"]
+            result["contratto_proposta"]["schema_raccomandato"]=SCHEMA_FUTURES
+            result["contratto_proposta"]["confronto_prospettico"]={
+                "stato":"SIMULAZIONE_SPOT_FUTURES","orizzonte_utc":"ISO 8601 UTC",
+                "scenari":{"principale":{"operazioni":"operazioni Spot v003",
+                    "operazioni_futures":[{"contratto":"simbolo esatto osservato","delta_base":"quantita firmata",
+                        "fee_rate":"frazione ipotetica","mode":"cross oppure isolated","leva":"numero oppure null"}],
+                    "trasferimento_usdc":"quantita ipotetica, zero Unified"},
+                    "alternativa":"stesso contratto; nessuna operazione per attesa"},
+                "percorsi_relativi":{"asset":"lista fattori positivi a passi equidistanti; tutti i sottostanti e asset fisici"},
+                "mantenimento":"calcolato dal medesimo patrimonio riconciliato",
+                "limite":"Se conto/topologia non verificati, soltanto variazioni ipotetiche pubbliche: nessun saldo, margine disponibile o patrimonio complessivo attribuito."}
     return result
 
 
@@ -1270,7 +1306,7 @@ def proposal_shape(proposal):
     schema=proposal.get("schema")
     return ((schema==SCHEMA_PROPOSAL and set(proposal)==PROPOSAL_FIELDS)
             or (schema==SCHEMA_PROSPECTIVE and set(proposal)==PROPOSAL_FIELDS|{"confronto_prospettico"})
-            or (schema==SCHEMA_ECONOMIC and set(proposal)==PROPOSAL_FIELDS|{"confronto_prospettico","evidenze_sha256"}
+            or (schema in EVIDENCE_SCHEMAS and set(proposal)==PROPOSAL_FIELDS|{"confronto_prospettico","evidenze_sha256"}
                 and isinstance(proposal["evidenze_sha256"],str) and HEX.fullmatch(proposal["evidenze_sha256"])))
 
 
@@ -1342,16 +1378,27 @@ def _economic_view(bundle, evidence, moment):
 def _bound_evidence(proposal, bundle, evidence, moment):
     if evidence is None or digest(evidence) != proposal.get("evidenze_sha256"):
         raise BridgeError("Impronta delle evidenze economiche discordante")
+    expected=wallet.FUTURES_EVIDENCE_SCHEMA if proposal.get("schema")==SCHEMA_FUTURES else wallet.ECONOMIC_EVIDENCE_SCHEMA
+    if evidence.get("schema")!=expected:raise BridgeError("Versione evidenze economiche discordante")
     return _economic_view(bundle, evidence, moment)
 
 
 def require_current_evidence(proposal, bundle, evidence=None, *, now=None):
     """Gate for NEW publication/decision only, never for historical replay."""
-    if proposal.get("schema") != SCHEMA_ECONOMIC:
+    if proposal.get("schema") not in EVIDENCE_SCHEMAS:
         return
     moment = checked_now(now)
     view = _bound_evidence(proposal,bundle,evidence,moment)
     spec = proposal["confronto_prospettico"]
+    if proposal.get("schema")==SCHEMA_FUTURES:
+        if spec.get("stato")!="SIMULAZIONE_SPOT_FUTURES" or instant(spec["orizzonte_utc"])<=moment:
+            raise BridgeError("Confronto Futures non attuale")
+        # Revalidate only actual dependencies; no assertion of eligibility.
+        current=_futures_dependencies(view,spec)
+        original=_bound_evidence(proposal,bundle,evidence,instant(proposal["creato_utc"]))
+        if original["futures"]["quadro"].get("stato")=="CONDIZIONALE_TOPOLOGIA_ATTESTATA" and current["quadro"].get("stato")!="CONDIZIONALE_TOPOLOGIA_ATTESTATA":
+            raise BridgeError("Conto Futures scaduto o non riconciliato")
+        return
     if spec.get("stato") != "SIMULAZIONE_USDC":
         return
     if view["stato"] != "RECENTE" or instant(spec["orizzonte_utc"]) <= moment:
@@ -1371,7 +1418,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
         raise BridgeError("Contratto scenari USDC non valido")
     horizon=instant(spec["orizzonte_utc"])
     if horizon<=created:raise BridgeError("Orizzonte prospettico non valido")
-    if proposal.get("schema")==SCHEMA_ECONOMIC:
+    if proposal.get("schema") in EVIDENCE_SCHEMAS:
         view=_bound_evidence(proposal,bundle,economic_evidence,created)
         if view["stato"]!="RECENTE":
             raise BridgeError("Evidenze mirate non recenti")
@@ -1567,7 +1614,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
             "limite":"Capitale Spot originario, liquidita per valuta, fee e book ipotetici su percorsi osservati. "
                      "Costo totale a mark EUR comprende spread/slippage e fee; non ricavo effettivo, non fill, "
                      "non accesso conto. Futures separati."}
-    if proposal.get("schema")==SCHEMA_ECONOMIC:
+    if proposal.get("schema") in EVIDENCE_SCHEMAS:
         result.update(evidenze_sha256=proposal["evidenze_sha256"],
                       saldo_utc=view["saldo_utc"],ticker_utc=view["ticker_utc"],
                       limite="Capitale Spot delle evidenze mirate, fee e book ipotetici su percorsi osservati. "
@@ -1627,6 +1674,143 @@ def review_economic_observation(proposal,comp,raw,*,observed_utc,observation_id,
             "limite":comp["limite"]+" Nessun P/L effettivo o utilita economica dimostrati."}
 
 
+
+def _futures_dependencies(view,spec):
+    if set(spec)!={"stato","orizzonte_utc","scenari","percorsi_relativi"}:
+        raise BridgeError("Contratto confronto Spot/Futures")
+    f=view.get("futures",{})
+    if view.get("stato")!="RECENTE" or not f:
+        raise BridgeError("Evidenze Spot/Futures non recenti")
+    scenarios=spec["scenari"]
+    if not isinstance(scenarios,dict) or not {"principale","alternativa"}<=set(scenarios) or "mantenimento" in scenarios:
+        raise BridgeError("Scenari Futures assenti")
+    needed=set(f["quadro"].get("posizioni",{})); needed_books=set();spot_books=set()
+    for row in scenarios.values():
+        if not isinstance(row,dict) or set(row)!={"operazioni","operazioni_futures","trasferimento_usdc"} or not isinstance(row["operazioni_futures"],list) or not isinstance(row["operazioni"],list):
+            raise BridgeError("Scenario Spot/Futures non valido")
+        _scenario_number(row["trasferimento_usdc"])
+        for op in row["operazioni"]:
+            if not isinstance(op,dict) or not isinstance(op.get("token"),str):raise BridgeError("Operazione Spot non valida")
+            spot_books.add(op["token"])
+        seen=set()
+        for op in row["operazioni_futures"]:
+            if not isinstance(op,dict) or set(op)!={"contratto","delta_base","fee_rate","mode","leva"} or not isinstance(op["contratto"],str) or op["contratto"] in seen or op["mode"] not in ("cross","isolated"):
+                raise BridgeError("Operazione Futures non valida")
+            seen.add(op["contratto"]); needed.add(op["contratto"])
+            delta=_scenario_number(op["delta_base"],signed=True); fee=_scenario_number(op["fee_rate"])
+            if fee>=1:raise BridgeError("Fee Futures fuori contratto")
+            if op["leva"] is not None and _scenario_number(op["leva"])<=0:raise BridgeError("Leva non positiva")
+            if delta:needed_books.add(op["contratto"])
+    markets={v["contratto"]:v for v in f["mercati"]["righe"]
+             if v["catalogo_stato"]=="RECENTE" and v["ticker_stato"]=="RECENTE"}
+    if not needed<=set(markets) or not needed_books<=set(f["books"]) or not spot_books<=set(view["books"]):
+        raise BridgeError("Fonti effettivamente utilizzate mancanti o scadute")
+    for sym in needed:
+        r=markets[sym]
+        if r["tipo"]=="FIXED" and (not r.get("scadenza_utc") or instant(r["scadenza_utc"])<=instant(spec["orizzonte_utc"])):
+            raise BridgeError("Orizzonte oltre scadenza contratto")
+    return f
+
+def _futures_comparison(proposal,bundle,context,spec,created,*,economic_evidence):
+    import kdd_futures_economics as fe
+    view=_bound_evidence(proposal,bundle,economic_evidence,created)
+    f=_futures_dependencies(view,spec)
+    horizon=instant(spec["orizzonte_utc"])
+    if horizon<=created:raise BridgeError("Orizzonte Futures non valido")
+    spot={"stato":"SIMULAZIONE_USDC","orizzonte_utc":spec["orizzonte_utc"],
+          "scenari":{k:{"operazioni":v["operazioni"]} for k,v in spec["scenari"].items()}}
+    base=_economic_comparison(proposal,bundle,context,spot,created,economic_evidence=economic_evidence)
+    scenarios={k:{"operazioni":v["operazioni_futures"],"trasferimento_usdc":v["trasferimento_usdc"]} for k,v in spec["scenari"].items()}
+    paths=spec["percorsi_relativi"]
+    if not isinstance(paths,dict) or not 1<=len(paths)<=160 or any(not isinstance(k,str) or not isinstance(v,list) or not 1<=len(v)<=100 for k,v in paths.items()):
+        raise BridgeError("Percorso di scenario non valido")
+    for values in paths.values():
+        for v in values:
+            if _scenario_number(v)<=0:raise BridgeError("Fattore prezzo non positivo")
+    try:
+        calculator=fe.compare_integrated if f["quadro"].get("stato")=="CONDIZIONALE_TOPOLOGIA_ATTESTATA" else fe.compare_public
+        comp=calculator(f["quadro"],base,f["mercati"],f["books"],scenarios,
+            horizon_hours=Decimal(str((horizon-created).total_seconds()))/Decimal(3600),
+            paths=paths,fx_usdc=view["marks"]["fx"]["USDC"]["eur"])
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise BridgeError("Confronto Spot/Futures non calcolabile: "+str(exc)) from exc
+    if "storico_contabile" in f:
+        comp["storico_contabile_origine"]=f["storico_contabile"]
+        comp["riconciliazione_saldi_log"]=f["quadro"].get("riconciliazione_saldi_log")
+        comp["riconciliazione_movimenti_kdd03"]=f.get("raccordo_kdd03")
+    return comp
+
+def review_futures_marks(proposal,comp,raw,market_raw,*,observed_utc,observation_id,assembled,now):
+    """Mark-only counterfactual, independently clocked Spot and Futures.
+    No later private holdings, no assumed realized funding, no proof of survival."""
+    import kdd_futures_economics as fe
+    observed=instant(observed_utc); assembled=instant(assembled)
+    if not observed<=assembled<=checked_now(now):raise BridgeError("Cronologia riesame Futures")
+    spot_mark=review_economic_observation(proposal,comp,raw,observed_utc=observed_utc,
+                                         observation_id=observation_id,now=now)
+    try:marks=wallet.review_marks(raw,now=instant(raw["rilevazione_utc"]),snapshot_utc=raw["rilevazione_utc"])
+    except (ValueError,TypeError,KeyError,ArithmeticError):marks={"fx":{},"righe":{}}
+    fm=fe.markets_at_read(market_raw,assembled)
+    recent={r["contratto"]:r for r in fm["righe"] if r["ticker_stato"]=="RECENTE" and r["catalogo_stato"]=="RECENTE"
+            and instant(r["ticker"]["ticker_server_utc"])>=observed}
+    rec=comp["riconciliazione"]
+    public_only=rec is None
+    fx=marks["fx"].get("USD",{}).get("eur")
+    rows={};missing=set(spot_mark["asset_non_comparabili"])
+    nonspot=Decimal(0); missing_phys=[]
+    for token,q in (rec or {}).get("fisico_non_spot_quantita",{}).items():
+        qty=Decimal(q)
+        if not qty:continue
+        rate=marks["fx"].get(token,{}).get("eur")
+        if rate is None:
+            candidates={Decimal(str(x["prezzo_quote"]))*Decimal(str(x["eur_per_quote"]))
+                        for x in marks["righe"].values() if fe.alias(x["token"])==token}
+            if len(candidates)==1:rate=next(iter(candidates))
+        if rate is None:missing_phys.append(token)
+        else:nonspot+=qty*Decimal(rate)
+    for name,row in comp["scenari"].items():
+        pnl=Decimal(0); absent=list(missing_phys)
+        for sym,p in row["posizioni_futures"].items():
+            q=Decimal(p["q"])
+            if not q:continue
+            m=recent.get(sym)
+            if m is None:absent.append(sym);continue
+            pnl+=q*(Decimal(m["ticker"]["mark_usd"])-Decimal(p["mark"]))
+        if fx is None:absent.append("USD/EUR")
+        spot_value=spot_mark["scenari"][name]["valore_eur"]
+        missing.update(absent)
+        total=None
+        if not public_only and not absent and spot_value is not None and row["stato_futures"]=="SIMULAZIONE_CONDIZIONALE":
+            accrued=Decimal(rec["portfolio_flex_usd"])-Decimal(rec["saldo_flex_usd"])
+            total=Decimal(spot_value)+nonspot+(accrued+pnl-Decimal(row["costi_futures_usd"]))*Decimal(fx)
+        rows[name]={"valore_spot_eur":spot_value,
+                    "pnl_mark_futures_usd":None if absent else str(pnl),
+                    "pnl_mark_futures_eur":None if absent else str(pnl*Decimal(fx)),
+                    "patrimonio_effettivo_eur":None,"valore_eur":None if total is None else str(total),
+                    "delta_vs_iniziale_eur":None if total is None else str(total-Decimal(comp["capitale_iniziale_eur"])),
+                    "differenza_vs_mantenimento_eur":None,
+                    "asset_non_comparabili":absent+spot_mark["scenari"][name]["asset_non_comparabili"],
+                    "funding_realizzato":"NON_ATTESTATO","liquidazione_intermedia":"NON_ATTESTATA"}
+    hold=rows["mantenimento"]["valore_eur"]
+    for row in rows.values():
+        if hold is not None and row["valore_eur"] is not None:
+            row["differenza_vs_mantenimento_eur"]=str(Decimal(row["valore_eur"])-Decimal(hold))
+    return {**spot_mark,"modello":"SPOT_FUTURES_V1","scenari":rows,
+            "stato":"COPERTURA_INCOMPLETA" if missing else "RIESAME_MARK_PUBBLICO" if public_only else "RIESAME_MARK_CONDIZIONALE",
+            "asset_non_comparabili":sorted(missing),"esecuzione":"NON_ATTESTATA",
+            "orari_futures":{k:v["ticker"]["ticker_server_utc"] for k,v in recent.items()},
+            "limite":"Valore ipotetico mark-only, condizionato alla sopravvivenza delle posizioni. Funding successivo, liquidazioni intermedie e fill non attestati; nessun P&L effettivo attribuito."}
+
+
+def _review_futures(proposal,comp,later,*,now):
+    pkt=later["packet"]; generated=instant(pkt["generato_utc"])
+    context=read_context(later,now=generated)
+    raw=pkt.get("quotazioni_riesame")
+    observed=raw.get("osservato_utc",pkt["rilevazione_kdd_utc"]) if isinstance(raw,dict) else pkt["rilevazione_kdd_utc"]
+    return review_futures_marks(proposal,comp,raw,(pkt.get("futures_v001") or {}).get("mercati"),
+        observed_utc=observed,observation_id=context["snapshot_id"],assembled=generated,now=now)
+
+
 def prospective_comparison(proposal,bundle,*,context=None,economic_evidence=None):
     """Freeze three equal-capital counterfactuals at indicative EUR marks.
 
@@ -1644,18 +1828,21 @@ def prospective_comparison(proposal,bundle,*,context=None,economic_evidence=None
     if (proposal["snapshot_id"]!=context["snapshot_id"] or
             proposal["snapshot_utc"]!=context["snapshot_utc"]):
         raise BridgeError("Fotografia confronto discordante")
-    if proposal["schema"]==SCHEMA_ECONOMIC:
+    if proposal["schema"] in EVIDENCE_SCHEMAS:
         _bound_evidence(proposal,bundle,economic_evidence,created)
     spec=proposal["confronto_prospettico"]
     if not isinstance(spec,dict):raise BridgeError("Confronto non strutturato")
     if set(spec)=={"stato","motivo"} and spec["stato"]=="NON_CALCOLABILE":
         if not text(spec["motivo"]).strip():raise BridgeError("Lacuna non motivata")
         return {"stato":"NON_CALCOLABILE","motivo":spec["motivo"]}
+    if proposal["schema"]==SCHEMA_FUTURES:
+        if spec.get("stato")!="SIMULAZIONE_SPOT_FUTURES":raise BridgeError("Contratto prospettico Futures")
+        return _futures_comparison(proposal,bundle,context,spec,created,economic_evidence=economic_evidence)
     if spec.get("stato")=="SIMULAZIONE_USDC":
         return _economic_comparison(proposal,bundle,context,spec,created,economic_evidence=economic_evidence)
     # Historical compatibility only. A new complete market packet must
     # never silently bypass the integrated USDC economics.
-    if proposal["schema"]==SCHEMA_ECONOMIC or bundle["packet"].get("quotazioni_riesame") is not None:
+    if proposal["schema"] in EVIDENCE_SCHEMAS or bundle["packet"].get("quotazioni_riesame") is not None:
         raise BridgeError("Usare il contratto integrato SIMULAZIONE_USDC")
     if set(spec)!={"stato","orizzonte_utc","cash_eur_iniziale","principale","alternativa"} or spec["stato"]!="SIMULAZIONE":
         raise BridgeError("Contratto confronto non valido")
@@ -1721,6 +1908,8 @@ def prospective_review(proposal,origin,later,*,now=None,economic_evidence=None):
     generated=instant(later["packet"]["generato_utc"])
     if not created<later_time<=generated<=moment:
         raise BridgeError("Fotografia successiva non verificabile")
+    if comp.get("modello")=="SPOT_FUTURES_V1":
+        return _review_futures(proposal,comp,later,now=moment)
     if comp.get("modello")=="BOOK_USDC":
         if (later.get("schema")!=SCHEMA_BUNDLE or digest(later["packet"])!=later.get("packet_sha256")
                 or instant(later["preparato_utc"])!=generated):
@@ -1771,12 +1960,22 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
         return "<p>Confronto quantitativo prospettico non predefinito nella versione storica.</p>"
     if view["stato"]=="NON_CALCOLABILE":
         return "<p>Confronto quantitativo non calcolabile: "+esc(view["motivo"])+"</p>"
+    public_only=view.get("modello")=="SPOT_FUTURES_V1" and view.get("riconciliazione") is None
     parts=["<details class='kdd-prospective'><summary>Confronto prospettico · solo prova</summary>",
-           "<p>Capitale comune EUR "+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
+           "<p>"+("Capitale esclusivamente Spot EUR " if public_only else "Capitale comune EUR ")+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
     for name,row in view["scenari"].items():
         parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
                      +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
                      +"<p>Quantità simulate: "+esc(", ".join(t+" "+v for t,v in row["quantita"].items()))+"</p>")
+        if view.get("modello")=="SPOT_FUTURES_V1":
+            parts.append("<p>Futures: "+esc(row["stato_futures"])+" · patrimonio simulato EUR "+esc(row["patrimonio_finale_eur"])+
+                " · IM cross "+esc(row["im_cross_usd"])+" · MM cross "+esc(row["mm_cross_usd"])+
+                " · IM isolated "+esc(row["im_isolated_usd"])+" · MM isolated "+esc(row["mm_isolated_usd"])+
+                " · funding USD "+esc(row["funding_futures_usd"])+" · costi USD "+esc(row["costi_futures_usd"])+"</p>")
+            if public_only:
+                parts.append("<p>Incremento ipotetico Futures USD "+esc(row["delta_ipotetico_futures_usd"])+" · IM teorico lordo "+esc(row["im_teorico_lordo_usd"])+" · MM teorico lordo "+esc(row["mm_teorico_lordo_usd"])+" · conto non attestato</p>")
+            for sym,pos in row["posizioni_futures"].items():
+                parts.append("<p>"+esc(sym)+" · quantità firmata "+esc(pos["q"])+" · "+esc(pos["mode"])+"</p>")
         if "liquidita_per_valuta" in row:
             parts.append("<p>Liquidità per valuta: "+esc(", ".join(t+" "+v for t,v in row["liquidita_per_valuta"].items()))+
                          " · fee ipotetiche EUR "+esc(row["fee_ipotetiche_eur"])+"</p>")
@@ -1785,6 +1984,9 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
                 sim=operation["simulazione"]
                 parts.append("<p>"+esc(sim["lato"]+" "+operation["token"]+" · "+sim["input_richiesto"]+" "+sim["valuta_input"]
                     +" → "+sim["output_netto_ipotetico"]+" "+sim["valuta_output"]+" · "+", ".join(operation["percorso"]["mercati_sottostanti"]))+"</p>")
+    history=view.get("storico_contabile_origine")
+    if history:
+        parts.append("<h3>Storico contabile osservato, non aggiunto al patrimonio</h3><p>"+esc(history["stato"])+" · "+esc(history["totali"]["per_valuta"])+"</p>")
     parts.append("<p>"+esc(view["limite"])+"</p></details>")
     return "".join(parts)
 
@@ -1811,7 +2013,7 @@ def validate_proposal(proposal, bundle, *, now=None, economic_evidence=None):
     if not CODE.fullmatch(str(proposal.get("proposta_id", ""))):
         raise BridgeError("Identificativo proposta non valido")
     rows = proposal.get("posizioni")
-    if proposal["schema"]==SCHEMA_ECONOMIC:
+    if proposal["schema"] in EVIDENCE_SCHEMAS:
         economic = _bound_evidence(proposal,bundle,economic_evidence,created)
         originals = [{"token":t,"stato_identita":"VALIDA"} for t in sorted(economic["base"])]
     else:

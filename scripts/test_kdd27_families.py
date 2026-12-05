@@ -78,7 +78,7 @@ class FamilyJobTests(unittest.TestCase):
         results=self.store.run_due(lambda name,uid,due:{
             "payload":{"family":name},"observed_at":core.iso(now),
             "metrics":{"source_calls":0}},now)
-        self.assertEqual(len(results),len(families.SPECS))
+        self.assertEqual(len(results),len(families.TRIAL_PERIODS))
         by_family={x["family"]:x["missed"] for x in results}
         self.assertGreater(by_family["wallet_spot"],by_family["scanner"])
         self.assertGreater(by_family["scanner"],by_family["primary_events"])

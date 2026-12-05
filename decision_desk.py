@@ -974,7 +974,7 @@ def render(report):
 <h2>4 · Fonti e limiti</h2><details><summary>Apri titoli di Fed, BCE e Consiglio UE</summary><p>Raccolta automatica di titoli, nessuna interpretazione causale.</p><ul>{feed or '<li>Nessun feed acquisito.</li>'}</ul></details><details><summary>Apri limiti tecnici e avvertenze</summary><ul>{warnings}</ul></details><p class="muted">Strumento sperimentale per supporto alle decisioni. Nessuna previsione o consulenza personalizzata automatica.</p></body></html>'''
 
 def prepara_dossier_aggiornamento(data, *, asset_pairs=None, wallet_override=None,
-                                  previous_dossier_override=None):
+                                  previous_dossier_override=None, futures_account_observation=None):
     """Produce un dossier sullo stesso snapshot Kraken. API pubbliche soltanto.
 
     Se una fonte secondaria fallisce non scambia dati vecchi per aggiornati:
@@ -992,7 +992,9 @@ def prepara_dossier_aggiornamento(data, *, asset_pairs=None, wallet_override=Non
                 **({'portfolio_override': wallet_override} if wallet_override is not None else {}),
                 **({'previous_dossier_override': previous_dossier_override}
                    if previous_dossier_override is not None else {}),
-                **({'asset_pairs': asset_pairs} if asset_pairs is not None else {}))
+                **({'asset_pairs': asset_pairs} if asset_pairs is not None else {}),
+                **({'futures_account_observation': futures_account_observation}
+                   if futures_account_observation is not None else {}))
         if dossier['kraken_istantanea_utc']!=data['rilevazione_utc']:
             raise ValueError("Dossier riferito ad altro snapshot")
         rows=dossier.get('candidati',[])

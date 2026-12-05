@@ -616,5 +616,204 @@ class FuturesFlowTests(unittest.TestCase):
             flow._bars("liquidation-volume",raw,end)
 
 
+
+class FuturesAccountEconomicsTests(unittest.TestCase):
+    def setUp(self):
+        import kraken_futures_readonly as fr
+        import kdd_futures_economics as fe
+        self.fr, self.fe = fr, fe
+        self.now=dt.datetime(2026,12,5,12,tzinfo=dt.timezone.utc)
+        self.wallet={"type":"multiCollateralMarginAccount","currencies":{"USD":{"quantity":"1000","value":"1000","collateral":"1000","available":"800"}},"portfolioValue":"1000","marginEquity":"1000","maintenanceMargin":"50","initialMargin":"100","availableMargin":"900"}
+        self.positions=[{"symbol":"PF_XBTUSD","side":"short","size":"0.1","price":"10000","unrealizedPnl":"0","unrealizedFunding":"2","pnlCurrency":"USD"}]
+        self.raw={"accounts":{"flex":self.wallet},"openpositions":self.positions,"openorders":[],"leveragepreferences":[{"symbol":"PF_XBTUSD","marginMode":"cross","maxLeverage":"5"}],"pnlpreferences":[]}
+    def fetch(self,e,p):
+        return {"result":"success","serverTime":self.now.isoformat(),self.fr.FIELDS[e]:self.raw[e]}
+    def observed(self):
+        return self.fr.capture(authorized=True,fetch=self.fetch,clock=lambda:self.now)
+    def catalog(self):
+        common={"type":"flexible_futures","quote":"USD","base":"XBT","pair":"XBT:USD","tradfi":False,"contractSize":1,"tickSize":0.1,"tradeable":True}
+        symbols=["PF_XBTUSD","FF_XBTUSD_270326"]
+        return self.fe.contract_catalog({"instruments":[{**common,"symbol":symbols[0]},{**common,"symbol":symbols[1],"lastTradingTime":"2027-03-26T12:00:00Z"},{**common,"symbol":"PF_SPXUSD","tradfi":True}]},{"tickers":[{"symbol":k,"pair":"XBT:USD","suspended":False,"markPrice":10000,"indexPrice":9999,"lastTime":self.now.isoformat(),"fundingRate":1} for k in symbols]},observed_catalog=self.now,observed_ticker=self.now)
+    def test_denial_and_allowlist(self):
+        with patch.object(self.fr,"read_credentials",side_effect=AssertionError("private")),patch.object(self.fr,"query_only",side_effect=AssertionError("private")):
+            self.assertEqual(self.fr.capture()["stato"],"NON_ACQUISITO")
+            self.assertEqual(self.fr.capture_history()["stato"],"NON_ACQUISITO")
+        with self.assertRaises(ValueError):self.fr.query_only("sendorder",{})
+        with self.assertRaises(ValueError):self.fr.query_only("leveragepreferences",{},params={"maxLeverage":20})
+    def test_account_observation_and_expiry(self):
+        raw=self.observed()
+        view=self.fr.at_read(raw,self.now)
+        self.assertEqual(view["stato"],"RECENTE")
+        self.assertEqual(view["posizioni"][0]["direzione"],"short")
+        self.assertEqual(view["posizioni"][0]["modalita_margine_preferenza"],"cross")
+        self.assertIsNone(view["posizioni"][0]["prezzo_liquidazione_osservato"])
+        self.assertEqual(self.fr.at_read(raw,self.now+dt.timedelta(seconds=901))["stato"],"STORICO")
+        self.raw["openpositions"]=[]
+        self.assertEqual(self.fr.at_read(self.observed(),self.now)["posizioni_stato"],"NESSUNA_POSIZIONE")
+        self.assertEqual(self.fr.at_read(None,self.now)["stato"],"NON_ACQUISITO")
+        self.assertEqual(self.fr.at_read({**raw,"fonti":None},self.now)["stato"],"NON_VERIFICATO")
+    def test_account_inactive_and_partial(self):
+        raw=self.fr.capture(authorized=True,fetch=lambda e,p:{"error":"accountInactive"} if e=="accounts" else self.fetch(e,p),clock=lambda:self.now)
+        self.assertEqual(self.fr.at_read(raw,self.now)["stato"],"NON_ABILITATO")
+        def broken(e,p):
+            if e=="openpositions":raise OSError("fixture")
+            return self.fetch(e,p)
+        raw=self.fr.capture(authorized=True,fetch=broken,clock=lambda:self.now)
+        self.assertEqual(self.fr.at_read(raw,self.now)["stato"],"PARZIALE")
+        self.assertNotIn("posizioni_stato",self.fr.at_read(raw,self.now))
+    def test_contract_identity_and_portfolio(self):
+        markets=self.fe.markets_at_read(self.catalog(),self.now)
+        self.assertEqual(len(markets["righe"]),2)
+        self.assertEqual({r["tipo"] for r in markets["righe"]},{"FIXED","PERPETUAL"})
+        self.assertTrue(all(r["accesso_individuale"]=="NON_ATTESTATO" for r in markets["righe"]))
+        account=self.fr.at_read(self.observed(),self.now)
+        cash={"EUR":"1000","USD":"0","USDC":"0","EURC":"0"}
+        kwargs={"usd_to_eur":"1","cash_values_eur":cash}
+        self.assertIsNone(self.fe.portfolio_view({"BTC":"1000"},account,markets,**kwargs)["patrimonio"]["totale_eur"])
+        sep=self.fe.portfolio_view({"BTC":"1000"},account,markets,topology={"tipo":"SEPARATO","fonte":"fixture"},**kwargs)
+        uni=self.fe.portfolio_view({"BTC":"1000"},account,markets,topology={"tipo":"UNIFIED","fonte":"fixture","sovrapposizione_eur":"1000"},**kwargs)
+        from decimal import Decimal
+        self.assertEqual(Decimal(sep["patrimonio"]["totale_eur"]),3000)
+        self.assertEqual(Decimal(uni["patrimonio"]["totale_eur"]),2000)
+        self.assertEqual(Decimal(sep["esposizione"]["netta_eur_per_asset"]["BTC"]),0)
+    def test_dossier_packet_consumer_private_fixture(self):
+        from scripts import kdd_wallet_packet_g0 as wallet, kdd_bridge_g2 as bridge
+        with patch.dict("sys.modules", {"kdd_wallet_packet_g0": wallet}):
+            from scripts import test_kdd_wallet_packet_g0 as fixture_mod
+        fixture=fixture_mod.WalletPacketG0Tests("test_wallet_first_all_assets_even_if_quote_missing")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.now=fixture_mod.T
+        fixture._analytic_fixture()
+        fixture.dossier["futures_v001"]={"schema":"kdd_futures_dossier_v001","mercati":self.catalog(),"conto":self.observed()}
+        fixture.dump()
+        pkt=wallet.build(fixture.root,now=self.now)
+        bundle={"schema":bridge.SCHEMA_BUNDLE,"packet":pkt,"packet_sha256":bridge.digest(pkt),"preparato_utc":self.now.isoformat(timespec="seconds")}
+        wire=json.loads(json.dumps(bundle))
+        view=bridge.read_context(wire,now=self.now)["futures_alla_lettura"]
+        self.assertEqual(view["conto"]["stato"],"RECENTE")
+        self.assertEqual(view["quadro"]["esposizione"]["posizioni_futures"][0]["direzione"],"short")
+        self.assertIsNone(view["quadro"]["patrimonio"]["totale_eur"])
+        expired=bridge.read_context(wire,now=self.now+dt.timedelta(seconds=901))["futures_alla_lettura"]
+        self.assertEqual(expired["conto"]["stato"],"STORICO")
+    def test_long_short_and_book(self):
+        from decimal import Decimal
+        self.assertEqual(Decimal(self.fe.linear_position("2",100,110)["pnl_teorico_usd"]),20)
+        self.assertEqual(Decimal(self.fe.linear_position("-2",100,110)["pnl_teorico_usd"]),-20)
+        b={"asks":[[101,1],[102,2]],"bids":[[99,1],[98,2]]}
+        self.assertEqual(Decimal(self.fe.walk_book(b,2,mark=100)["costo_vs_mark"]),3)
+        self.assertEqual(Decimal(self.fe.walk_book(b,-2,mark=100)["costo_vs_mark"]),3)
+        self.assertEqual(self.fe.walk_book(b,4,mark=100)["stato"],"PROFONDITA_INSUFFICIENTE")
+        self.assertEqual(Decimal(self.fe.margin_requirements(1000,1000,"A")["im_usd"]),100)
+        with self.assertRaises(ValueError):self.fe.margin_requirements(1000,1000,None)
+    def test_comparison_and_breach(self):
+        from decimal import Decimal
+        kw=dict(origin_eur=2000,spot_exposure=1000,available_eur=1000,futures_signed_base=0,mark_usd=100,
+            usd_to_eur=1,price_path_usd=[110],book={"asks":[[100,100]],"bids":[[100,100]]},
+            fee_rate=0,funding_hourly=1,horizon_hours=1,margin_class="A",collateral_usd=1000,
+            collateral_change_usd=0,margin_mode="cross",other_maintenance_usd=0,other_initial_usd=0)
+        result=self.fe.compare_scenarios(**kw,scenarios={"mantieni":{},"riduci":{"delta_spot_eur":-500},"short":{"delta_futures_base":-5},"long":{"delta_futures_base":5}})
+        rows={r["nome"]:r for r in result["scenari"]}
+        self.assertEqual({r["capitale_originario_eur"] for r in rows.values()},{"2000"})
+        self.assertEqual(Decimal(rows["riduci"]["esposizione_netta_iniziale_eur"]),Decimal(rows["short"]["esposizione_netta_iniziale_eur"]))
+        self.assertEqual(Decimal(rows["short"]["funding_netto_usd"]),5)
+        self.assertEqual(Decimal(rows["long"]["funding_netto_usd"]),-5)
+        self.assertNotEqual(rows["riduci"]["patrimonio_finale_eur"],rows["short"]["patrimonio_finale_eur"])
+        kw.update(collateral_usd=100,price_path_usd=[1])
+        r=self.fe.compare_scenarios(**kw,scenarios={"long":{"delta_futures_base":10}})["scenari"][0]
+        self.assertEqual(r["stato"],"INSUFFICIENZA_MARGINE_SIMULATA")
+        self.assertIsNone(r["patrimonio_finale_eur"])
+    def test_ticker_clock_and_distinct_other_margins(self):
+        raw=self.catalog()
+        first=raw["righe"][0]["ticker"]
+        self.assertEqual(first["ultimo_trade_utc"],self.now.isoformat())
+        first["acquisito_utc"]=(self.now+dt.timedelta(seconds=30)).isoformat()
+        view=self.fe.markets_at_read(raw,self.now+dt.timedelta(seconds=901))
+        self.assertEqual(view["righe"][0]["ticker_stato"],"STORICO")
+        kw=dict(origin_eur=2000,spot_exposure=1000,available_eur=1000,futures_signed_base=0,
+            mark_usd=100,usd_to_eur=1,price_path_usd=[100],book={"asks":[[100,100]],"bids":[[100,100]]},
+            fee_rate=0,funding_hourly=0,horizon_hours=1,margin_class="A",collateral_usd=150,
+            collateral_change_usd=0,margin_mode="cross",other_maintenance_usd=20,
+            scenarios={"long":{"delta_futures_base":10}})
+        self.assertEqual(self.fe.compare_scenarios(**kw)["scenari"][0]["stato"],"RISCHIO_NON_CALCOLABILE")
+        self.assertEqual(self.fe.compare_scenarios(**kw,other_initial_usd=80)["scenari"][0]["stato"],"MARGINE_INIZIALE_INSUFFICIENTE")
+
+
+    def test_multi_contract_reconciled_comparison(self):
+        from fractions import Fraction
+        from decimal import Decimal
+        self.wallet.update(balanceValue="1000",collateralValue="1000",initialMarginWithOrders="100")
+        self.raw["openpositions"]=[]
+        account=self.fr.at_read(self.observed(),self.now)
+        markets=self.fe.markets_at_read(self.catalog(),self.now)
+        # Add second underlying by exact documented contract symbol.
+        import copy
+        sol=copy.deepcopy(markets["righe"][0]);sol.update(contratto="PF_SOLUSD",base="SOL",sottostante="SOL",max_position_size="100000")
+        sol["ticker"]["mark_usd"]="100";sol["ticker"]["funding_assoluto_orario"]="0.01"
+        markets["righe"].append(sol)
+        view={"stato":"RECENTE","base":{"BTC":{"q":Fraction(1,10),"p":Fraction(10000)}},
+              "cash":{"USD":{"saldo":"0"},"USDC":{"saldo":"1000"},"EUR":{"saldo":"0"},"EURC":{"saldo":"0"}},
+              "marks":{"fx":{"USD":{"eur":"1"},"USDC":{"eur":"1"},"EUR":{"eur":"1"},"EURC":{"eur":"1"}},"righe":{}}}
+        rec=self.fe.reconcile_assets(view,account,markets,{"tipo":"SEPARATO","fonte":"ATTESTAZIONE_AUTORE"})
+        self.assertEqual(Decimal(rec["patrimonio_eur"]),3000)
+        with self.assertRaises(ValueError):
+            self.fe.reconcile_assets(view,account,markets,{"tipo":"UNIFIED","fonte":"ATTESTAZIONE_AUTORE"})
+        row={"allocazione_eur":{"BTC":"1000"},"liquidita_eur":{"USDC":"1000","USD":"0","EUR":"0","EURC":"0"},
+             "valore_iniziale_post_costi_eur":"2000","disponibile_per_valuta":{"USDC":"1000"}}
+        spot={"capitale_iniziale_eur":"2000","scenari":{"principale":row,"alternativa":row,"mantenimento":row}}
+        specs={"principale":{"operazioni":[{"contratto":"PF_XBTUSD","delta_base":"-0.05","fee_rate":"0","mode":"cross","leva":None},
+                    {"contratto":"PF_SOLUSD","delta_base":"2","fee_rate":"0","mode":"cross","leva":None}],"trasferimento_usdc":"100"},
+               "alternativa":{"operazioni":[],"trasferimento_usdc":"0"}}
+        books={"PF_XBTUSD":{"bids":[[10000,1]],"asks":[[10000,1]]},"PF_SOLUSD":{"bids":[[100,100]],"asks":[[100,100]]}}
+        result=self.fe.compare_integrated(rec,spot,markets,books,specs,horizon_hours=1,paths={"BTC":["1.1"],"SOL":["1.2"]},fx_usdc=1)
+        p=result["scenari"]["principale"]
+        self.assertEqual(Decimal(p["capitale_originario_eur"]),3000)
+        self.assertEqual(Decimal(p["im_cross_usd"]),70)
+        self.assertEqual(Decimal(p["mm_cross_usd"]),35)
+        self.assertEqual(Decimal(p["esposizione_netta_eur"]["BTC"]),500)
+        self.assertEqual(Decimal(p["esposizione_netta_eur"]["SOL"]),200)
+        self.assertEqual(Decimal(p["usdc_residuo"]),900)
+        self.assertEqual(Decimal(p["patrimonio_finale_eur"]),Decimal("3090.03"))
+        # Observed residual requirements are not freed by counterfactual trades.
+        residual={**rec,"im_osservato_usd":"990","mm_osservato_usd":"40",
+                  "im_ordini_riservato_usd":"0"}
+        res=self.fe.compare_integrated(residual,spot,markets,books,specs,horizon_hours=1,
+                                       paths={"BTC":["1.1"],"SOL":["1.2"]},fx_usdc=1)
+        self.assertEqual(Decimal(res["scenari"]["principale"]["im_residuo_non_attribuito_usd"]),990)
+        self.assertEqual(Decimal(res["scenari"]["principale"]["mm_residuo_non_attribuito_usd"]),40)
+        # Shared assets are counted once, at the Spot valuation; provider
+        # equity remains distinct even when the two marks differ.
+        import copy
+        unified=copy.deepcopy(account)
+        flex=next(w for w in unified["wallet"] if w["tipo"]=="multiCollateralMarginAccount")
+        flex["saldi"]=[{"asset":"BTC","quantity":"0.1","value":"999","collateral":"989.01"},
+                       {"asset":"USDC","quantity":"1000","value":"1000","collateral":"995"}]
+        flex["valori"].update(balanceValue="1999",portfolioValue="2049",collateralValue="1984.01",
+                             marginEquity="2034.01",initialMargin="0",maintenanceMargin="0",initialMarginWithOrders="0")
+        uni=self.fe.reconcile_assets(view,unified,markets,{"tipo":"UNIFIED","fonte":"ATTESTAZIONE_AUTORE"})
+        self.assertEqual(Decimal(uni["patrimonio_eur"]),2050)
+        self.assertEqual(Decimal(uni["sovrapposizione_eur"]),2000)
+        zero={"principale":{"operazioni":[],"trasferimento_usdc":"0"},
+              "alternativa":{"operazioni":[],"trasferimento_usdc":"0"}}
+        ur=self.fe.compare_integrated(uni,spot,markets,{},zero,horizon_hours=1,
+                                      paths={"BTC":["1"],"SOL":["1"]},fx_usdc=1)
+        self.assertEqual(Decimal(ur["scenari"]["mantenimento"]["equity_margine_usd"]),Decimal("2034.01"))
+        self.assertEqual(Decimal(ur["scenari"]["mantenimento"]["patrimonio_finale_eur"]),2050)
+
+    def test_distinct_monitor_permission(self):
+        from scripts import kdd27_runtime as rt, kdd27_service as svc
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            store=rt.Store(d)
+            out=rt.real_family_worker(store,"futures_account","fixture",self.now,allow_private=True,
+                overrides={"futures_private_fetch":lambda *a: self.fail("private query")})
+            self.assertEqual(out["payload"]["motivo"],"FUTURES_PRIVATE_NON_AUTORIZZATO")
+            with self.assertRaises(ValueError):
+                svc.configure_trial(store,self.now+dt.timedelta(days=1),now=self.now,allow_private=True,futures_period=600)
+            svc.configure_trial(store,self.now+dt.timedelta(days=1),now=self.now,allow_private=True)
+            self.assertFalse(svc.policy(store,self.now)["futures_private_allowed"])
+            with store.connection() as c:
+                self.assertEqual(c.execute("select count(*) from jobs where name like 'futures_account%'").fetchone()[0],0)
+
 if __name__ == "__main__":
     unittest.main()

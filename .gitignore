@@ -40,6 +40,8 @@
 !/grafico_4h.py
 !/kdd_saldi.py
 !/kraken_readonly.py
+!/kraken_futures_readonly.py
+!/kdd_futures_economics.py
 !/mercati_spot.py
 !/piano_gpt.py
 !/ricerca_setup.py

@@ -100,7 +100,7 @@ def review_observations(horizon, now, *, root=None, required_tokens=None):
             if family=="ECONOMIC_EVIDENCE":
                 public=obj["pubblico"]
                 if (obj.get("request_id")!=run_id or public["ticker_utc"]!=observed_at
-                        or obj.get("schema")!="kdd_economic_evidence_v001"):
+                        or obj.get("schema") not in ("kdd_economic_evidence_v001","kdd_economic_evidence_v002")):
                     raise ValueError("Identità osservazione economica")
                 # A selective acquisition for unrelated assets is not a
                 # pertinent observation of this frozen counterfactual basket.
@@ -147,6 +147,60 @@ def review_observations(horizon, now, *, root=None, required_tokens=None):
             elif actual==best_time:best.append(row)
     return best
 
+
+
+def read_futures_accounting(now, *, since=None, until=None, root=None):
+    """Read immutable previously captured history from the same observation store."""
+    import kraken_futures_readonly as fr
+    now=instant(now)
+    root=Path(root) if root is not None else private_root()
+    path=root/"monitor.sqlite3"
+    samples=[]
+    if not path.exists():return fr.accounting_history(samples,now,since=since,until=until)
+    if path.is_symlink() or not path.is_file():raise ValueError("Archivio monitor non verificabile")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        sql=("SELECT observation_id,run_id,family,observed_at,received_at,sha256,payload_z,payload_bytes FROM observations "
+             "WHERE family IN ('futures_account_history','futures_account') AND state='OSSERVATO' ORDER BY observed_at,observation_id")
+        for uid,rid,family,stamp,received,digest,compressed,size in c.execute(sql):
+            if instant(dt.datetime.fromisoformat(received))>now:continue
+            raw=zlib.decompress(compressed)
+            if len(raw)!=size or sha(raw)!=digest or uid!=sha(encode([rid,family,stamp,digest])):
+                raise ValueError("Corruzione storico Futures")
+            payload=json.loads(raw)
+            if encode(payload)!=raw:raise ValueError("Storico non canonico")
+            samples.append({"payload":payload,"received_at":received,"sha256":digest})
+    return fr.accounting_history(samples,now,since=since,until=until)
+
+
+def review_futures_observations(horizon,now,*,origin_id,contracts,root=None):
+    """Earliest relevant targeted v002 after horizon, no new acquisition.
+    Validate immutable storage through the existing reader; scope, not success,
+    determines selection so missing prices do not allow looking forward."""
+    horizon=instant(horizon);now=instant(now)
+    root=Path(root) if root is not None else private_root()
+    path=root/"monitor.sqlite3"
+    if not path.exists():return []
+    if path.is_symlink() or not path.is_file():raise ValueError("Archivio monitor non verificabile")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        ids=[x[0] for x in c.execute("SELECT run_id FROM observations WHERE family='ECONOMIC_EVIDENCE' AND state='OSSERVATO' AND observed_at>=? AND observed_at<? ORDER BY observed_at,observation_id",
+                (horizon.isoformat(timespec="seconds"),(now+dt.timedelta(seconds=1)).isoformat(timespec="seconds")))]
+    result=[]
+    for rid in ids:
+        item=read_economic_evidence(request_id=rid,root=root)
+        if item is None:raise ValueError("Evidenza archiviata assente")
+        e=item["payload"]
+        if e.get("schema")!="kdd_economic_evidence_v002" or e.get("snapshot_origine")!=origin_id:continue
+        f=e["futures"];public=e["pubblico"]
+        if not set(contracts)<=set(f["roster"]):continue
+        stamp=instant(dt.datetime.fromisoformat(public["ticker_utc"]))
+        assembled=instant(dt.datetime.fromisoformat(f["osservato_utc"]))
+        if not horizon<=stamp<=assembled<=now:continue
+        result.append({"observation_id":item["observation_id"],"sha256":item["sha256"],
+                       "family":"ECONOMIC_EVIDENCE","osservato_utc":stamp.isoformat(),
+                       "assembled":assembled.isoformat(),"quotazioni":public["marks"],"mercati":f["mercati"]})
+    if not result:return []
+    first=min(x["osservato_utc"] for x in result)
+    return [x for x in result if x["osservato_utc"]==first]
 
 
 class Store:
@@ -275,6 +329,7 @@ class Store:
         with self.connection() as c:
             c.execute("BEGIN IMMEDIATE")
             for name,spec in SPECS.items():
+                if profile not in spec["intervals"]:continue
                 period=spec["intervals"][profile]
                 epoch=timestamp-timestamp%period
                 old=c.execute("SELECT name FROM jobs WHERE name=?",(name,)).fetchone()
@@ -553,7 +608,7 @@ class Store:
             c.commit()
         return {"request_id": request_id, "status": "IN_ATTESA", "reused_id": False}
 
-    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None):
+    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None, *, futures_contracts=None, wallet_mode=None, futures_private=False, futures_export=False):
         """Explicit request on the same queue and runner lock as the dossier."""
         from scripts import kdd_wallet_packet_g0 as wallet
         request_id = request_id or uuid.uuid4().hex
@@ -564,7 +619,20 @@ class Store:
         requested=list(dict.fromkeys(wallet.canonical_wallet_alias(wallet.safe_symbol(t)) for t in tokens))
         if not requested:
             raise ValueError("Nessun asset richiesto")
-        payload=encode({"snapshot_origine":origin_snapshot_id,"tokens":requested}).decode()
+        spec={"snapshot_origine":origin_snapshot_id,"tokens":requested}
+        if type(futures_private) is not bool or type(futures_export) is not bool:
+            raise ValueError("Consensi Futures non validi")
+        if futures_contracts is not None:
+            import kdd_futures_flow as flow
+            if wallet_mode not in (None,"SEPARATO","UNIFIED") or (wallet_mode is not None and not futures_private):
+                raise ValueError("Topologia non attestata o consenso assente")
+            if futures_export and not futures_private:
+                raise ValueError("Consenso trasferimento privato senza acquisizione")
+            spec.update(futures_contracts=flow.requested_contracts(futures_contracts),wallet_mode=wallet_mode,
+                        futures_private=futures_private,futures_export=futures_export)
+        elif wallet_mode is not None or futures_private or futures_export:
+            raise ValueError("Consensi senza richiesta Futures")
+        payload=encode(spec).decode()
         with self.connection() as c:
             c.execute("BEGIN IMMEDIATE")
             row=c.execute("SELECT status,request_kind,request_json FROM dossier_requests WHERE request_id=?",
@@ -641,7 +709,10 @@ class Store:
                     if not isinstance(produced, dict):
                         raise ValueError("Invalid dossier producer result")
                     if row[1]=="ECONOMIC":
-                        if not all(produced.get(k) for k in ("economic_sha","snapshot_id","snapshot_time","source_observation_id","handoff_file")):
+                        private_local=produced.get("publication_state")=="PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO"
+                        if (not all(produced.get(k) for k in ("economic_sha","snapshot_id","snapshot_time","source_observation_id"))
+                                or not private_local and not produced.get("handoff_file")
+                                or private_local and produced.get("handoff_file") is not None):
                             raise ValueError("Provenienza economica incompleta")
                         state=produced.get("economic_status","PARZIALE_LOCALE")
                         if state not in ("PRONTO_LOCALE","PARZIALE_LOCALE"):
@@ -695,7 +766,7 @@ class Store:
         return results
 
 
-def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=None, allow_private=False):
+def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=None, allow_private=False, allow_futures_private=False):
     """Execute ONE existing source producer in its own due window."""
     from scripts import kdd27_families as families
     from scripts.kdd27_telemetry import Telemetry
@@ -704,12 +775,15 @@ def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=No
         return real_monitor_worker(name,run_id,due)
     paused=store.active_pauses()
     blocked={p:paused[p] for p in families.FAMILY_PROVIDERS[name] if p in paused}
-    if blocked and name in ("wallet_spot","market_catalog","scanner","portfolio_4tf","spot_book","spot_trades","binance_catalog","binance_spot","futures_public","decision_review"):
+    if blocked and name in ("wallet_spot","market_catalog","scanner","portfolio_4tf","spot_book","spot_trades","binance_catalog","binance_spot","futures_public","decision_review","futures_account","futures_account_history"):
         return {"payload":{"family":name,"stato":"RINVIATO_PROVIDER",
                            "provider_ripresa_utc":blocked},
                 "observed_at":iso(),"state":"RINVIATO_BUDGET",
                 "metrics":{"source_calls":0,"total":{"calls":0,"bytes":0,"errors":0},"provider_paused":blocked},
                 "cursor":None}
+    if families.SPECS[name].get("private_futures") and allow_futures_private is not True:
+        return {"payload":{"family":name,"stato":"NON_ACQUISITO","motivo":"FUTURES_PRIVATE_NON_AUTORIZZATO"},
+                "observed_at":iso(),"state":"NON_ACQUISITO","metrics":{"total":{"calls":0,"bytes":0,"errors":0}}}
     ceiling=families.SPECS[name]["producer_budget_calls"]
     if max_calls is not None:
         ceiling=min(ceiling,max_calls)
@@ -722,7 +796,7 @@ def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=No
     meter=Telemetry(max_calls=ceiling,paused=paused)
     try:
         with meter:
-            result=families.collect(store,name,overrides=dict(overrides or {},max_calls=ceiling))
+            result=families.collect(store,name,overrides=dict(overrides or {},max_calls=ceiling,allow_futures_private=allow_futures_private))
     except (Exception,SystemExit) as exc:
         result={"payload":{"family":name,"stato":"NON_ACQUISITO","motivo":type(exc).__name__},
                 "observed_at":iso(),"state":"NON_ACQUISITO","metrics":{}}
@@ -813,7 +887,26 @@ def read_economic_evidence(*, digest=None, request_id=None, root=None):
     return {"payload":value,"sha256":stored,"observation_id":uid}
 
 
-def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None):
+def local_economic_context(store, request_id, *, now=None):
+    """Existing private archive consumer, never creates a Drive copy or starts a job."""
+    from scripts import kdd_drive_exchange as exchange
+    from scripts import kdd_bridge_g2 as bridge
+    rows=store.dossier_status(request_id)
+    if len(rows)!=1 or rows[0].get("request_kind")!="ECONOMIC":return None
+    row=rows[0]
+    item=read_economic_evidence(request_id=request_id,root=store.root)
+    if item is None:return None
+    if row.get("economic_sha")!=item["sha256"]:raise ValueError("Richiesta e archivio economico discordanti")
+    evidence=item["payload"];oid=evidence["snapshot_origine"]
+    origin=exchange._find_origins({oid})[oid]
+    return {"schema":"kdd_local_economic_context_v001","request_id":request_id,
+            "publication_state":row.get("publication_state"),"evidenze_sha256":item["sha256"],
+            "contesto_kdd":bridge.read_context(origin,now=instant(now),economic_evidence=evidence),
+            "limite":"Consultazione locale di osservazioni archiviate; nessuna nuova acquisizione o esportazione."}
+
+
+def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None,
+                            futures_fetch=None, futures_request=None):
     import dossier_trade
     from scripts import kdd_drive_exchange as exchange
     from scripts import kdd_wallet_packet_g0 as wallet
@@ -825,6 +918,15 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
     origin_id=spec["snapshot_origine"]
     origin=exchange._find_origins({origin_id})[origin_id]
     previous=read_economic_evidence(request_id=request_id,root=store.root)
+    future_requested="futures_contracts" in spec
+    # Consent is bound to this immutable, explicit request; never derived from
+    # a trial or inherited from a prior request. Legacy queued requests fail closed.
+    if future_requested and ("futures_private" not in spec or "futures_export" not in spec):
+        raise ValueError("FUTURES_CONSENSI_NON_ATTESTATI")
+    def futures_go():
+        return future_requested and spec.get("futures_private") is True
+    def export_go():
+        return futures_go() and spec.get("futures_export") is True
     if previous is None:
         paused=store.active_pauses(clock()).get("kraken")
         if paused:raise BudgetDeferred("KRAKEN_HTTP_429",retry_at=paused)
@@ -833,15 +935,44 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
             kraken_client=kraken_client,clock=clock,pause=pause)
         if exchange.bridge.instant(evidence["saldo"]["osservato_utc"])<exchange.bridge.instant(origin["packet"]["generato_utc"]):
             raise ValueError("Acquisizione precedente all'origine")
+        if future_requested:
+            import kraken_futures_readonly as private_futures
+            import kdd_futures_flow as flow
+            account=private_futures.capture(authorized=futures_go(),fetch=futures_fetch,clock=clock,authorization=futures_go)
+            old=(store.latest("futures_public",observed_only=True) or {}).get("payload")
+            prior=(store.latest("ECONOMIC_EVIDENCE",observed_only=True) or {}).get("payload",{}).get("futures",{})
+            evidence={**evidence,"schema":wallet.FUTURES_EVIDENCE_SCHEMA,
+                "futures":flow.collect_targeted(spec["futures_contracts"],account,
+                    {"tipo":spec["wallet_mode"],"fonte":"ATTESTAZIONE_AUTORE"} if spec["wallet_mode"] else None,
+                    previous=old,previous_books=prior.get("books"),request=futures_request,clock=clock)}
+            if futures_go():
+                # Freeze historical evidence only with this request's private consent;
+                # no account-log or fills network acquisition is performed here.
+                try:history=read_futures_accounting(clock(),root=store.root)
+                except (ValueError,OSError,KeyError,TypeError,ArithmeticError,sqlite3.Error,zlib.error):
+                    history=private_futures.accounting_history([],clock())
+                    history.update(stato="NON_VERIFICABILE",lacune=["STORICO_ARCHIVIATO_NON_VERIFICABILE"])
+                if history["stato"]!="NON_ACQUISITO":
+                    import kdd_saldi
+                    evidence["futures"]["storico_contabile"]=history
+                    evidence["futures"]["raccordo_kdd03"]=kdd_saldi.futures_movement_context(history)
         previous=store.record_economic_evidence(request_id,evidence)
     else:
         evidence=previous["payload"]
     view=wallet.economic_evidence_at_read(evidence,clock(),origin_snapshot_id=origin_id)
     if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE"):
         raise ValueError("Evidenza scaduta: nuova richiesta necessaria")
-    name=exchange.export_economic_evidence(evidence,clock=clock)
+    if future_requested and futures_go() and not export_go():
+        return {"economic_status":"PARZIALE_LOCALE","economic_sha":previous["sha256"],
+                "snapshot_id":origin_id,"snapshot_time":view["ticker_utc"],
+                "source_observation_id":previous["observation_id"],"handoff_file":None,
+                "publication_state":"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO"}
+    name=exchange.export_economic_evidence(evidence,clock=clock,
+            **({"futures_export_gate":export_go} if future_requested else {}))
     complete=(view["stato"]=="RECENTE" and all(s in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK")
                                                for s in view["stati_book"].values()))
+    if future_requested:
+        complete=complete and view.get("futures",{}).get("stato") in ("RECENTE","PUBBLICO_RECENTE")
     return {"economic_status":"PRONTO_LOCALE" if complete else "PARZIALE_LOCALE",
             "economic_sha":previous["sha256"],"snapshot_id":origin_id,
             "snapshot_time":view["ticker_utc"],"source_observation_id":previous["observation_id"],
@@ -937,6 +1068,16 @@ def _real_dossier_producer(store, request_id, now):
     # Optional historical seeds count only if actually passed to the producer.
     required_at_freeze={row["family"] for row in frozen["manifest"]["families"]
                         if row["stato"]=="RECENTE" and row["family"]=="market_catalog"}
+    futures_account_input=inputs.get("futures_account") or {}
+    futures_observation=None
+    if futures_account_input.get("stato")=="RECENTE":
+        from scripts import kdd27_service
+        kdd27_service.schema(store)
+        futures_policy=kdd27_service.policy(store,consumed_at) or {}
+        if futures_policy.get("futures_export_allowed") is True:
+            futures_observation=futures_account_input.get("osservazione")
+            if isinstance(futures_observation,dict):
+                required_at_freeze.add("futures_account")
     used_families=set(required_at_freeze)
     used_roles={}
     catalog=inputs.get("market_catalog") or {}
@@ -966,6 +1107,9 @@ def _real_dossier_producer(store, request_id, now):
             used_roles[name]="SEME_STORICO_RIVALIDATO_DAL_PRODUTTORE"
     newer_sample("fundamentals",economic,"evidenze_economiche")
     newer_sample("network_defi",network,"evidenze_rete_defi")
+    if "futures_account" in required_at_freeze:
+        used_ids.append(futures_account_input["observation_id"])
+        used_roles["futures_account"]="CONTO_FUTURES_PRIVATO_AUTORIZZATO"
     cached_artifact=frozen_archive.recent_artifact(store,frozen,instant(),CACHE_SECONDS)
     reused_from=None
     if cached_artifact:
@@ -973,12 +1117,13 @@ def _real_dossier_producer(store, request_id, now):
         contract=cached_status.get("periodic_inputs_used")
         pinned={r["family"]:r for r in frozen["manifest"]["families"]}
         if (not isinstance(contract,dict) or
-                any(name not in ("market_catalog","fundamentals","network_defi")
+                any(name not in ("market_catalog","fundamentals","network_defi","futures_account")
                     or not isinstance(row,dict) or name not in pinned
                     or row.get("observation_id")!=pinned[name].get("observation_id")
                     or row.get("sha256")!=pinned[name].get("sha256")
                     for name,row in contract.items()) or
-                not required_at_freeze.issubset(contract)):
+                not required_at_freeze.issubset(contract)
+                or ("futures_account" in contract and futures_observation is None)):
             cached_artifact=None
     if cached_artifact:
         dossier=cached_artifact["dossier"]
@@ -1007,6 +1152,8 @@ def _real_dossier_producer(store, request_id, now):
                  "previous_dossier_override":previous_dossier}
         if asset_pairs is not None:
             options["asset_pairs"]=asset_pairs
+        if futures_observation is not None:
+            options["futures_account_observation"]=futures_observation
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
         quality["observations_consumed"]=used_ids
@@ -1106,6 +1253,10 @@ def _real_dossier_producer(store, request_id, now):
                         or metadata["dimensione_byte"]!=len(dossier_raw)):
                     raise bridge.BridgeError("KDD27_BYTE_PUBLICAZIONE_DIVERGENTI")
                 tick=instant()
+                if "futures_account" in used_families:
+                    from scripts import kdd27_service
+                    if (kdd27_service.policy(store,tick) or {}).get("futures_export_allowed") is not True:
+                        raise bridge.BridgeError("KDD28_EXPORT_PRIVATO_NON_AUTORIZZATO_AL_COMMIT")
                 source_age=(tick-instant_source).total_seconds()
                 if not 0<=source_age<=SNAPSHOT_MAX_AGE_SECONDS:
                     raise bridge.BridgeError("KDD27_FOTOGRAFIA_SCADUTA_AL_COMMIT")

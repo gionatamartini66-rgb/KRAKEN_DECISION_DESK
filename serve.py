@@ -462,7 +462,7 @@ def decision_home():
         blocks.append("</details>")
 
     historical_start = len(blocks)
-    economic_proposal=bool(proposal and proposal.get("schema")==exchange.bridge.SCHEMA_ECONOMIC)
+    economic_proposal=bool(proposal and proposal.get("schema") in exchange.bridge.EVIDENCE_SCHEMAS)
     proposal_economic_evidence=None
     if proposal is None:
         blocks.append("<article><h3>Proposta GPT · " + esc(proposal_state) +
@@ -536,7 +536,7 @@ def decision_home():
             try:
                 proposal_economic_evidence=exchange.proposal_evidence(proposal)
                 exchange.bridge.require_current_evidence(proposal,proposal_bundle,proposal_economic_evidence,now=now)
-                proposal_current=proposal["confronto_prospettico"]["stato"]=="SIMULAZIONE_USDC"
+                proposal_current=proposal["confronto_prospettico"]["stato"] in ("SIMULAZIONE_USDC","SIMULAZIONE_SPOT_FUTURES")
                 if proposal_current:
                     blocks.append("<p>Evidenze mirate: saldo "+esc(proposal_economic_evidence["saldo"]["osservato_utc"])+
                                   " · ticker "+esc(proposal_economic_evidence["pubblico"]["ticker_utc"])+"</p>")
@@ -569,15 +569,19 @@ def decision_home():
     proposal_featured=(proposal_current and proposal_base_recent
                        and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE")
     current_article="".join(blocks[historical_start:]) if proposal_featured else ""
+    public_futures=False
     if proposal_featured:
+        if proposal.get("schema")==exchange.bridge.SCHEMA_FUTURES:
+            view=exchange.bridge.prospective_comparison(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
+            public_futures=view.get("riconciliazione") is None
         current_article+=exchange.bridge.prospective_html(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
     historical_proposals = ("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
     del blocks[historical_start:]
     if proposal_featured:
         # Keep the actual original article only here; the late GPT section
         # below links to it without another copy of the scenario.
-        blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"
-            "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>"+current_article+"</section>")
+        blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"+
+            ("<p><strong>Analisi pubblica Futures condizionale · SOLO PROVA</strong></p>" if public_futures else "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>")+current_article+"</section>")
     elif economic_proposal and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
         blocks.insert(1,"<section id='kdd-pending-document' aria-label='Proposta ricevuta da riesaminare'>"
             "<p><strong>Proposta GPT ricevuta · DA AGGIORNARE</strong></p>"
@@ -873,10 +877,10 @@ def with_controls(page: str, result: str = "") -> str:
             dossier_info += (' · Pubblicazione: ' +
                              html.escape(last_request.get('publication_state')
                                          or 'NON_VERIFICATA'))
-            if last_request.get("dossier_sha"):
+            if last_request.get("dossier_sha") or last_request.get("economic_sha"):
+                label="Apri evidenza economica locale" if last_request.get("economic_sha") else "Apri dossier storico conservato"
                 dossier_info += (" · <a href='/dossier/archivio?request_id=" +
-                    urllib.parse.quote(last_request["request_id"],safe="") +
-                    "'>Apri dossier storico conservato</a>")
+                    urllib.parse.quote(last_request["request_id"],safe="") + "'>"+label+"</a>")
             if last_request.get('quality_json'):
                 import json as _json
                 try:
@@ -1604,7 +1608,10 @@ class Handler(BaseHTTPRequestHandler):
                     r"[A-Za-z0-9._-]{1,80}",requested[0]):
                     self.send_error(400,"Identificativo dossier non valido")
                     return
-                artifact=frozen.artifact_for_request(k27.Store(),requested[0])
+                store=k27.Store()
+                rows=store.dossier_status(requested[0])
+                artifact=(k27.local_economic_context(store,requested[0]) if rows and rows[0].get("request_kind")=="ECONOMIC"
+                          else frozen.artifact_for_request(store,requested[0]))
                 if artifact is None:
                     self.send_error(404,"Dossier non disponibile")
                     return

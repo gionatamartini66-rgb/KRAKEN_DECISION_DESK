@@ -1170,7 +1170,7 @@ def economic_evidence(source, wallet, four, candidates, now, *,
             "limite": "Risoluzione pubblica incrociata, non prova chain/contract, unlock, acquisti o ordini"}
 
 def collect(source=None, *, asset_pairs=None, portfolio_override=None,
-            previous_dossier_override=None):
+            previous_dossier_override=None, futures_account_observation=None):
     """Prepara il dossier sullo snapshot appena acquisito, senza iniziare un'analisi GPT."""
     now=desk.NOW()
     if source is None:
@@ -1385,6 +1385,9 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             "parziali":sum(x["stato"]!="COMPLETO" for x in cand_4tf["candidati"])},
         "fonti_esterne":external,
         "contesto_derivati_btc":derivatives,
+        "futures_v001":{"schema":"kdd_futures_dossier_v001",
+                         "mercati":(derivatives.get("mercati") or {}).get("contratti_v001"),
+                         "conto":futures_account_observation},
         "contesto_macro_news":"Ricerca GPT separata: non inferire macro dai soli RSS",
         "portafoglio_quantita_fonte":fonte,
         "portafoglio_aggiornato_da_api_private":saldo['portafoglio_aggiornato_da_api_private'],
