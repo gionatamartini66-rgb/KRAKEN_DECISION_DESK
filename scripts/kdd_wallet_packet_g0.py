@@ -2153,6 +2153,9 @@ def build(root: Path, now: dt.datetime | None = None) -> dict:
     movements=movements_at_read(movement_summary(portfolio,root,now=now),positions,cash,balance_date,now)
     mark_data=snapshot.get("quotazioni_riesame")
     optional={}
+    futures=dossier.get("futures_v001")
+    if dossier_fresh and isinstance(futures,dict) and futures.get("schema")=="kdd_futures_dossier_v001":
+        optional["futures_v001"]=futures
     if mark_data is not None:
         try:
             review_marks(mark_data,snapshot_utc=snapshot["rilevazione_utc"])

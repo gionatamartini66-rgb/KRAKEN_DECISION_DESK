@@ -59,6 +59,12 @@ SPECS = OrderedDict((name,dict(
 # When both jobs are due, scan before 4TF. Scanner is optional input:
 # absence or expiry never prevents observing the existing holdings.
 SPECS["portfolio_4tf"]["optional_ordering_dependencies"]=("scanner",)
+# No A/B/C interval by default: only explicit later Futures authorization and period.
+SPECS["futures_account"] = dict(name="futures_account", intervals={}, ttl_s=900,
+    producer_budget_calls=5, dependencies=(), approved=False, private_futures=True)
+SPECS["futures_account_history"] = dict(name="futures_account_history", intervals={}, ttl_s=86400,
+    producer_budget_calls=2, dependencies=(), approved=False, private_futures=True)
+FAMILY_PROVIDERS.update(futures_account=("kraken",), futures_account_history=("kraken",))
 
 
 class MissingSource(RuntimeError):
@@ -404,6 +410,22 @@ def collect(store, family, now=None, *, overrides=None):
         result["catalogo_osservato_utc"]=store.latest("binance_catalog",observed_only=True)["observed_at"]
         if not any(r.get("status")=="OK" for r in result.get("tokens",[])):
             result["stato"]="NON_DISPONIBILE"
+    elif family in ("futures_account","futures_account_history"):
+        import kraken_futures_readonly as private_futures
+        if overrides.get("allow_futures_private") is not True:
+            result={"stato":"NON_ACQUISITO","motivo":"FUTURES_PRIVATE_NON_AUTORIZZATO"}
+        elif family=="futures_account":
+            result=private_futures.capture(authorized=True,fetch=overrides.get("futures_private_fetch"),
+                                           clock=overrides.get("futures_clock"))
+        else:
+            old=store.get_cursor(family) or {}
+            result=private_futures.capture_history(authorized=True,fetch=overrides.get("futures_private_fetch"),
+                    clock=overrides.get("futures_clock"), after_id=old.get("last_log_id"))
+            cursor={"last_log_id":result.get("last_log_id",old.get("last_log_id"))}
+        result["stato_fonte"]=result.get("stato")
+        if result.get("stato") not in ("OSSERVATO","PARZIALE","NON_ABILITATO"):
+            result["stato"]="NON_ACQUISITO"
+        now=desk.NOW()
     elif family=="futures_public":
         import kdd_futures_flow
         wallet=store.latest("wallet_spot",observed_only=True)

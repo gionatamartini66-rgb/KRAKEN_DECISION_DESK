@@ -529,6 +529,8 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
     except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
         result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
         return result
+    from kdd_futures_economics import contract_catalog
+    result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time)
     if include_catalog:
         result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
         result["catalog_riusato"]=reused

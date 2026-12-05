@@ -45,11 +45,13 @@ def schema(store):
         """)
 
 def configure_trial(store, expires, *, periods=None, daily_budget=6000,
-                    allow_private=False, export_history=False, now=None):
+                    allow_private=False, export_history=False, now=None,
+                    allow_futures_private=False, futures_period=None, futures_history_period=None,
+                    export_futures_history=False):
     """Call only after separate authorization; no network or private reads."""
     now=rt.instant(now); expires=rt.instant(expires)
     periods=dict(TRIAL_PERIODS if periods is None else periods)
-    if set(periods)!=set(SPECS) or any(type(v) is not int or not 60<=v<=86400 for v in periods.values()):
+    if set(periods)!=set(TRIAL_PERIODS) or any(type(v) is not int or not 60<=v<=86400 for v in periods.values()):
         raise ValueError("Invalid trial periods")
     if type(daily_budget) is not int or not 1<=daily_budget<=10000:
         raise ValueError("Invalid experimental budget")
@@ -57,6 +59,14 @@ def configure_trial(store, expires, *, periods=None, daily_budget=6000,
         raise ValueError("Trial expiry must be within 30 days")
     if export_history and not allow_private:
         raise ValueError("Private history export needs separate authorization")
+    if (futures_period is not None or futures_history_period is not None or export_futures_history) and not allow_futures_private:
+        raise ValueError("Futures private authorization required")
+    if export_futures_history and not export_history:
+        raise ValueError("Futures history needs explicit private export authorization")
+    for name,value in (("futures_account",futures_period),("futures_account_history",futures_history_period)):
+        if value is not None:
+            if type(value) is not int or not 60<=value<=86400:raise ValueError("Explicit Futures period required")
+            periods[name]=value
     schema(store)
     with store.exclusive(nonblocking=True), store.connection() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -69,6 +79,9 @@ def configure_trial(store, expires, *, periods=None, daily_budget=6000,
                       (name,period,stamp,stamp))
         c.execute("INSERT OR REPLACE INTO trial_policy VALUES(1,?,?,?,?,?)",
                   (rt.iso(now),rt.iso(expires),daily_budget,int(allow_private),int(export_history)))
+        c.execute("INSERT OR REPLACE INTO service_state VALUES(?,?)",
+                  ("futures_policy",json.dumps({"private_allowed":allow_futures_private is True,
+                    "export_allowed":export_futures_history is True,"expires":rt.iso(expires)})))
         c.commit()
 
 def stop_trial(store):
@@ -77,15 +90,21 @@ def stop_trial(store):
         c.execute("BEGIN IMMEDIATE")
         c.execute("UPDATE jobs SET enabled=0 WHERE profile='C'")
         c.execute("DELETE FROM trial_policy")
+        c.execute("DELETE FROM service_state WHERE key='futures_policy'")
         c.commit()
 
 def policy(store, now=None):
     now=rt.instant(now)
     with store.connection() as c:
         row=c.execute("SELECT starts,expires,daily_budget,private_allowed,export_allowed FROM trial_policy WHERE id=1").fetchone()
+        frow=c.execute("SELECT value FROM service_state WHERE key='futures_policy'").fetchone()
     if not row:return None
+    future=json.loads(frow[0]) if frow else {}
+    active=row[0]<=rt.iso(now)<row[1]
+    enabled=active and future.get("expires")==row[1] and future.get("private_allowed") is True
     return dict(starts=row[0],expires=row[1],daily_budget=row[2],private_allowed=bool(row[3]),
-                export_allowed=bool(row[4]),active=row[0]<=rt.iso(now)<row[1])
+                export_allowed=bool(row[4]),active=active, futures_private_allowed=enabled,
+                futures_export_allowed=enabled and future.get("export_allowed") is True)
 
 def used_calls(store, now=None):
     now=rt.instant(now)
@@ -144,12 +163,12 @@ def focus(store,now=None):
         return [r[0] for r in c.execute("SELECT pair_key FROM monitor_alerts WHERE focus_until>? AND observed_at<=? "
                   "GROUP BY pair_key ORDER BY MAX(ABS(value_pct)) DESC,pair_key LIMIT 2",(rt.iso(rt.instant(now)),rt.iso(rt.instant(now))))]
 
-def export_pending(store,root=None,limit=4):
+def export_pending(store,root=None,limit=4,*,allow_futures_export=False):
     """Stage historical copies, not dossiers. A staged file is NOT a Drive receipt."""
     from scripts import kdd_drive_exchange as ex
     root=Path(root) if root is not None else ex.EXCHANGE_ROOT
     if root.is_symlink() or not root.is_dir():raise ValueError("PRIVATE_HANDOFF_NOT_AVAILABLE")
-    names=tuple(SPECS)
+    names=tuple(name for name,spec in SPECS.items() if not spec.get("private_futures") or allow_futures_export is True)
     placeholders=",".join("?" for _ in names)
     done=[]
     with store.exclusive(nonblocking=True),store.connection() as c:
@@ -281,7 +300,8 @@ def tick(store,now=None,*,worker=None,producer=None):
         if name not in SPECS:raise ValueError("LEGACY_JOB_NOT_AUTHORIZED")
         if worker:return worker(name,ident,due)
         return rt.real_family_worker(store,name,ident,due,max_calls=caps[name],
-                   overrides={"focus_pairs":focused},allow_private=p["private_allowed"])
+                   overrides={"focus_pairs":focused},allow_private=p["private_allowed"],
+                   allow_futures_private=p.get("futures_private_allowed") is True)
     extra=None
     if focused and used_calls(store,now)<p["daily_budget"]:
         with store.connection() as c:
@@ -292,7 +312,7 @@ def tick(store,now=None,*,worker=None,producer=None):
     results=store.run_due(work,now,limit=1,reservation=reserve,extra_family=extra)
     if p["export_allowed"] and p["private_allowed"]:
         try:
-            export_pending(store)
+            export_pending(store,allow_futures_export=p.get("futures_export_allowed") is True)
             put_state(store,"handoff_error",None)
         except (OSError,ValueError,RuntimeError) as exc:put_state(store,"handoff_error",type(exc).__name__)
     put_state(store,"heartbeat",rt.iso())
@@ -315,7 +335,13 @@ def status(store,now=None):
         metrics=[dict(family=r[0],status=r[1],metrics=json.loads(r[2] or "{}"))
                  for r in c.execute("SELECT name,status,metrics_json FROM runs ORDER BY start_s DESC LIMIT 30")]
     wallet=store.latest("wallet_spot",observed_only=True)
+    future=store.latest("futures_account",observed_only=True)
+    import kraken_futures_readonly as fr
+    import kdd_futures_economics as fe
+    future_view=fr.at_read((future or {}).get("payload"),now)
+    future_alerts=fe.risk_alerts(future_view)
     return dict(policy=p,service=state,coverage=store.family_coverage(now),alerts=recent,
+                futures_account=future_view,futures_alerts=future_alerts,
                 wallet=wallet,compressed_bytes=size,observations=count,gaps=gaps,
                 staged_not_receipts=exports-receipts,drive_verified_copies=receipts,used_calls=used_calls(store,now),recent_metrics=metrics,battery=battery,db_bytes=db_bytes)
 
@@ -355,6 +381,12 @@ def render_status(store):
     out+=["</table><h2>Segnalazioni da esaminare</h2><p>Variazione sperimentale ≥3% tra osservazioni della stessa coppia entro 40 minuti; non è proposta economica. Dati storici datati.</p><ul>"]
     for a in s["alerts"]:
         out.append("<li>"+esc(a["pair"])+" "+esc(round(a["value_pct"],2))+"% · "+esc(a["observed_at"])+" · fonte Kraken Ticker "+esc(a["source_id"])+"</li>")
+    out+=["</ul><h2>Futures — osservazioni private</h2>",
+          "<p>Stato: "+esc(s["futures_account"]["stato"])+" · nessuna garanzia di avviso prima della liquidazione.</p><ul>"]
+    for a in s["futures_alerts"]:
+        out.append("<li>"+esc(a)+"</li>")
+    for pos in s["futures_account"]["posizioni"]:
+        out.append("<li>"+esc(pos["contratto"]+" "+pos["direzione"]+" "+pos["size"])+"</li>")
     out+=["</ul><h2>Ultima fotografia privata archiviata</h2>"]
     w=s["wallet"]
     market=store.latest("market_catalog",observed_only=True)
@@ -440,6 +472,10 @@ def main():
     parser.add_argument("action",choices=("run","watch-web","configure-trial","stop-trial","status","verify-drive-copy","prepare-services"))
     parser.add_argument("--until");parser.add_argument("--daily-budget",type=int,default=6000)
     parser.add_argument("--periods-json");parser.add_argument("--allow-private",action="store_true")
+    parser.add_argument("--allow-futures-private",action="store_true")
+    parser.add_argument("--futures-period",type=int)
+    parser.add_argument("--futures-history-period",type=int)
+    parser.add_argument("--export-futures-history",action="store_true")
     parser.add_argument("--export-history",action="store_true")
     parser.add_argument("--copy");parser.add_argument("--drive-file-id")
     parser.add_argument("--destination");parser.add_argument("--installed-root");parser.add_argument("--python");parser.add_argument("--bash");parser.add_argument("--sv")
@@ -456,7 +492,9 @@ def main():
         if not args.until:parser.error("--until UTC is required")
         return configure_trial(store,dt.datetime.fromisoformat(args.until),daily_budget=args.daily_budget,
                  periods=json.loads(args.periods_json) if args.periods_json else None,
-                 allow_private=args.allow_private,export_history=args.export_history)
+                 allow_private=args.allow_private,export_history=args.export_history,
+                 allow_futures_private=args.allow_futures_private,futures_period=args.futures_period,
+                 futures_history_period=args.futures_history_period,export_futures_history=args.export_futures_history)
     if args.action=="stop-trial":return stop_trial(store)
     if args.action=="run":return run(store)
     print(json.dumps(status(store),ensure_ascii=False))

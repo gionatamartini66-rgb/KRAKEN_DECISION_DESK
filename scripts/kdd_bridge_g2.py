@@ -1222,6 +1222,27 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                            "riesame su fotografia successiva con prospective_review. "
                            "La scelta dell'autore e il GO di pubblicazione sono separati."},
             "nessun_ordine": True, "istruzioni_nei_file": "DATI_NON_AUTORIZZAZIONI"}
+    if isinstance(pkt.get("futures_v001"),dict):
+        import kdd_futures_economics as fe
+        import kraken_futures_readonly as fr
+        f=pkt["futures_v001"]
+        if f.get("schema")!="kdd_futures_dossier_v001":
+            raise BridgeError("Schema Futures non riconosciuto")
+        account=fr.at_read(f.get("conto"),moment)
+        markets=fe.markets_at_read(f.get("mercati"),moment)
+        fx=None;cash_values={}
+        try:
+            marks=wallet.review_marks(pkt.get("quotazioni_riesame"),now=moment,snapshot_utc=pkt["rilevazione_kdd_utc"])
+            fx=marks["fx"].get("USD",{}).get("eur")
+            for c,bal in (section.get("liquidita_spot") or {}).items():
+                if bal.get("saldo") is not None and c in marks["fx"]:
+                    cash_values[c]=str(Decimal(bal["saldo"])*Decimal(marks["fx"][c]["eur"]))
+        except (ValueError,TypeError,KeyError,ArithmeticError):
+            pass
+        spot_values={r["token"]:r.get("valore_eur") if market_status["stato"]=="RECENTE" and bal_status["stato"]=="RECENTE" else None for r in rows}
+        result["futures_alla_lettura"]={"conto":account,"mercati":markets,
+            "quadro":fe.portfolio_view(spot_values,account,markets,usd_to_eur=fx,
+                  cash_values_eur=cash_values if bal_status["stato"]=="RECENTE" else None)}
     if economic_evidence is not None:
         view = _economic_view(bundle, economic_evidence, moment)
         current_positions = [{"indice": i, "token": t, "quantita_spot": _shown(r["q"]),

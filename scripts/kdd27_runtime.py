@@ -275,6 +275,7 @@ class Store:
         with self.connection() as c:
             c.execute("BEGIN IMMEDIATE")
             for name,spec in SPECS.items():
+                if profile not in spec["intervals"]:continue
                 period=spec["intervals"][profile]
                 epoch=timestamp-timestamp%period
                 old=c.execute("SELECT name FROM jobs WHERE name=?",(name,)).fetchone()
@@ -695,7 +696,7 @@ class Store:
         return results
 
 
-def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=None, allow_private=False):
+def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=None, allow_private=False, allow_futures_private=False):
     """Execute ONE existing source producer in its own due window."""
     from scripts import kdd27_families as families
     from scripts.kdd27_telemetry import Telemetry
@@ -704,12 +705,15 @@ def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=No
         return real_monitor_worker(name,run_id,due)
     paused=store.active_pauses()
     blocked={p:paused[p] for p in families.FAMILY_PROVIDERS[name] if p in paused}
-    if blocked and name in ("wallet_spot","market_catalog","scanner","portfolio_4tf","spot_book","spot_trades","binance_catalog","binance_spot","futures_public","decision_review"):
+    if blocked and name in ("wallet_spot","market_catalog","scanner","portfolio_4tf","spot_book","spot_trades","binance_catalog","binance_spot","futures_public","decision_review","futures_account","futures_account_history"):
         return {"payload":{"family":name,"stato":"RINVIATO_PROVIDER",
                            "provider_ripresa_utc":blocked},
                 "observed_at":iso(),"state":"RINVIATO_BUDGET",
                 "metrics":{"source_calls":0,"total":{"calls":0,"bytes":0,"errors":0},"provider_paused":blocked},
                 "cursor":None}
+    if families.SPECS[name].get("private_futures") and allow_futures_private is not True:
+        return {"payload":{"family":name,"stato":"NON_ACQUISITO","motivo":"FUTURES_PRIVATE_NON_AUTORIZZATO"},
+                "observed_at":iso(),"state":"NON_ACQUISITO","metrics":{"total":{"calls":0,"bytes":0,"errors":0}}}
     ceiling=families.SPECS[name]["producer_budget_calls"]
     if max_calls is not None:
         ceiling=min(ceiling,max_calls)
@@ -722,7 +726,7 @@ def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=No
     meter=Telemetry(max_calls=ceiling,paused=paused)
     try:
         with meter:
-            result=families.collect(store,name,overrides=dict(overrides or {},max_calls=ceiling))
+            result=families.collect(store,name,overrides=dict(overrides or {},max_calls=ceiling,allow_futures_private=allow_futures_private))
     except (Exception,SystemExit) as exc:
         result={"payload":{"family":name,"stato":"NON_ACQUISITO","motivo":type(exc).__name__},
                 "observed_at":iso(),"state":"NON_ACQUISITO","metrics":{}}
@@ -937,6 +941,16 @@ def _real_dossier_producer(store, request_id, now):
     # Optional historical seeds count only if actually passed to the producer.
     required_at_freeze={row["family"] for row in frozen["manifest"]["families"]
                         if row["stato"]=="RECENTE" and row["family"]=="market_catalog"}
+    futures_account_input=inputs.get("futures_account") or {}
+    futures_observation=None
+    if futures_account_input.get("stato")=="RECENTE":
+        from scripts import kdd27_service
+        kdd27_service.schema(store)
+        futures_policy=kdd27_service.policy(store,consumed_at) or {}
+        if futures_policy.get("futures_export_allowed") is True:
+            futures_observation=futures_account_input.get("osservazione")
+            if isinstance(futures_observation,dict):
+                required_at_freeze.add("futures_account")
     used_families=set(required_at_freeze)
     used_roles={}
     catalog=inputs.get("market_catalog") or {}
@@ -966,6 +980,9 @@ def _real_dossier_producer(store, request_id, now):
             used_roles[name]="SEME_STORICO_RIVALIDATO_DAL_PRODUTTORE"
     newer_sample("fundamentals",economic,"evidenze_economiche")
     newer_sample("network_defi",network,"evidenze_rete_defi")
+    if "futures_account" in required_at_freeze:
+        used_ids.append(futures_account_input["observation_id"])
+        used_roles["futures_account"]="CONTO_FUTURES_PRIVATO_AUTORIZZATO"
     cached_artifact=frozen_archive.recent_artifact(store,frozen,instant(),CACHE_SECONDS)
     reused_from=None
     if cached_artifact:
@@ -973,12 +990,13 @@ def _real_dossier_producer(store, request_id, now):
         contract=cached_status.get("periodic_inputs_used")
         pinned={r["family"]:r for r in frozen["manifest"]["families"]}
         if (not isinstance(contract,dict) or
-                any(name not in ("market_catalog","fundamentals","network_defi")
+                any(name not in ("market_catalog","fundamentals","network_defi","futures_account")
                     or not isinstance(row,dict) or name not in pinned
                     or row.get("observation_id")!=pinned[name].get("observation_id")
                     or row.get("sha256")!=pinned[name].get("sha256")
                     for name,row in contract.items()) or
-                not required_at_freeze.issubset(contract)):
+                not required_at_freeze.issubset(contract)
+                or ("futures_account" in contract and futures_observation is None)):
             cached_artifact=None
     if cached_artifact:
         dossier=cached_artifact["dossier"]
@@ -1007,6 +1025,8 @@ def _real_dossier_producer(store, request_id, now):
                  "previous_dossier_override":previous_dossier}
         if asset_pairs is not None:
             options["asset_pairs"]=asset_pairs
+        if futures_observation is not None:
+            options["futures_account_observation"]=futures_observation
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
         quality["observations_consumed"]=used_ids
@@ -1106,6 +1126,10 @@ def _real_dossier_producer(store, request_id, now):
                         or metadata["dimensione_byte"]!=len(dossier_raw)):
                     raise bridge.BridgeError("KDD27_BYTE_PUBLICAZIONE_DIVERGENTI")
                 tick=instant()
+                if "futures_account" in used_families:
+                    from scripts import kdd27_service
+                    if (kdd27_service.policy(store,tick) or {}).get("futures_export_allowed") is not True:
+                        raise bridge.BridgeError("KDD28_EXPORT_PRIVATO_NON_AUTORIZZATO_AL_COMMIT")
                 source_age=(tick-instant_source).total_seconds()
                 if not 0<=source_age<=SNAPSHOT_MAX_AGE_SECONDS:
                     raise bridge.BridgeError("KDD27_FOTOGRAFIA_SCADUTA_AL_COMMIT")
