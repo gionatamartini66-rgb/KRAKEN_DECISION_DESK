@@ -363,6 +363,7 @@ def accounting_history(samples, now, *, since=None, until=None):
     now=moment(now); lo=moment(since) if since is not None else None; hi=moment(until) if until is not None else now
     if hi>now or lo is not None and lo>=hi:raise ValueError("finestra contabile non valida")
     logs={};fills={};sources=[];scopes=set();gaps=[];has_log=False
+    scoped_ids=set();unscoped_ids=[]
     def insert(target,key,row):
         if key in target and target[key]!=row:raise ValueError("ID storico conflittuale")
         target[key]=row
@@ -379,7 +380,11 @@ def accounting_history(samples, now, *, since=None, until=None):
             if not isinstance(part.get("dati"),list):raise ValueError("storico non strutturato")
             if endpoint=="account-log":
                 has_log=True
-                if part.get("account_uid"):scopes.add(part["account_uid"])
+                if part.get("account_uid"):
+                    scopes.add(part["account_uid"])
+                    scoped_ids.update(row.get("id") for row in part["dati"] if isinstance(row,dict))
+                elif part["dati"]:
+                    unscoped_ids.append({row.get("id") for row in part["dati"] if isinstance(row,dict)})
                 if raw.get("copertura_log")=="GAP_NON_AVANZARE_CURSORE":gaps.append("GAP_ID")
             used=True
             for row in part["dati"]:
@@ -393,6 +398,8 @@ def accounting_history(samples, now, *, since=None, until=None):
                 insert(target,key,row)
         if used:sources.append(sample["sha256"])
     if len(scopes)>1:raise ValueError("account Futures differenti")
+    if scopes and any(not ids & scoped_ids for ids in unscoped_ids):
+        raise ValueError("scope archivio precedente non riconciliato")
     if logs and not scopes:gaps.append("IDENTITA_ACCOUNT_STORICA_NON_ATTESTATA")
     if logs and any(b!=a+1 for a,b in zip(sorted(logs),sorted(logs)[1:])):gaps.append("GAP_ID")
     # Explicit fill/position linkage by execution identifier, never price/time matching.

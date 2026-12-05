@@ -580,7 +580,7 @@ def decision_home():
     if proposal_featured:
         # Keep the actual original article only here; the late GPT section
         # below links to it without another copy of the scenario.
-        blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"
+        blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"+
             ("<p><strong>Analisi pubblica Futures condizionale · SOLO PROVA</strong></p>" if public_futures else "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>")+current_article+"</section>")
     elif economic_proposal and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
         blocks.insert(1,"<section id='kdd-pending-document' aria-label='Proposta ricevuta da riesaminare'>"

@@ -1280,6 +1280,10 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(Decimal(actual["totali"]["per_valuta"]["USD"]["delta_saldo"]),50)
             self.assertEqual(review["scenari"]["principale"]["funding_realizzato"],"NON_ATTESTATO")
             self.assertIn("Contabilità Futures osservata",ex.review_html(digest))
+            with mock.patch.object(rt,"read_futures_accounting",return_value=fr.accounting_history([],now[0])):
+                mark_only=ex.review_archived_proposal(digest,now=now[0])
+                self.assertNotIn("contabilita_futures_osservata",mark_only)
+                self.assertEqual(mark_only["scenari"],review["scenari"])
 
     def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
         import contextlib

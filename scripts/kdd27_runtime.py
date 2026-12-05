@@ -930,7 +930,10 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
             if futures_go():
                 # Freeze historical evidence only with this request's private consent;
                 # no account-log or fills network acquisition is performed here.
-                history=read_futures_accounting(clock(),root=store.root)
+                try:history=read_futures_accounting(clock(),root=store.root)
+                except (ValueError,OSError,KeyError,TypeError,ArithmeticError,sqlite3.Error,zlib.error):
+                    history=private_futures.accounting_history([],clock())
+                    history.update(stato="NON_VERIFICABILE",lacune=["STORICO_ARCHIVIATO_NON_VERIFICABILE"])
                 if history["stato"]!="NON_ACQUISITO":
                     import kdd_saldi
                     evidence["futures"]["storico_contabile"]=history
