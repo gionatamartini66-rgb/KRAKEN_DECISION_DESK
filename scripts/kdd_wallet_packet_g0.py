@@ -809,7 +809,7 @@ def futures_private_content(raw):
     # contain only the exact empty account sentinel, no history or topology.
     import kraken_futures_readonly as fr
     return (not isinstance(raw,dict) or raw.get("conto")!={"schema":fr.SCHEMA,"stato":"NON_ACQUISITO","fonti":{},"nessun_ordine":True}
-            or raw.get("topologia") is not None or "storico_contabile" in raw)
+            or raw.get("topologia") is not None or "storico_contabile" in raw or "raccordo_kdd03" in raw)
 
 
 def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
@@ -833,6 +833,9 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
         try:future["quadro"]=fe.reconcile_assets(result,future["conto"],future["mercati"],future["topologia"])
         except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
             future["quadro"]={"stato":"NON_CALCOLABILE","motivo":str(exc)}
+        if "storico_contabile" in future:
+            future["quadro"]["storico_contabile"]=future["storico_contabile"]
+            future["quadro"]["riconciliazione_movimenti_kdd03"]=future.get("raccordo_kdd03")
         result["futures"]=future
         return result
     if (not isinstance(evidence, dict)

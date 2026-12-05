@@ -400,6 +400,48 @@ def movement_summary(portfolio,root,*,now):
         return dict(blank,stato="REGISTRO_NON_VERIFICABILE")
 
 
+def futures_movement_context(history, *, root=DIR):
+    """KDD-03 raccordo: classify documented internal movements, reconcile
+    exact cross-ledger references only. No raw Spot identifiers leave KDD."""
+    from kraken_futures_readonly import private_id, moment, number
+    from kdd_futures_economics import alias
+    result={"stato":"CAMPIONE_FUTURES_NON_SOMMARE_AL_SALDO","trasferimenti_interni":[],"spot_futures_abbinati":0,
+            "non_abbinati":0,"limite":"Trasferimenti tra segmenti non sono rendimenti o nuovi apporti; saldi e delta restano distinti."}
+    try:
+        ledger=_read_ledger(Path(root)/LEDGER_FILE)
+        spot=[ledger_entry(x) for x in ledger["righe"]]
+        seen=set()
+        for e in history["eventi"]:
+            if e["tipo_riga"]!="SALDO" or e["tipo"] not in ("transfer","cross-exchange transfer"):continue
+            delta=number(e["delta"]);ref=e["booking_sha256"]
+            fee=e["componenti"]["fee"]
+            principal=delta+number(fee) if fee is not None else None
+            if e["tipo"]=="transfer":
+                matches=[x for x in history["eventi"] if x["id"]!=e["id"] and ref and x["booking_sha256"]==ref
+                         and x["tipo"]=="transfer" and x["tipo_riga"]=="SALDO" and x["asset"]==e["asset"]
+                         and x["conto_sha256"]!=e["conto_sha256"] and number(x["delta"])==-delta]
+                matched=len(matches)==1
+                if matched:
+                    pair=tuple(sorted((e["id"],matches[0]["id"])))
+                    if pair in seen:continue
+                    seen.add(pair)
+                state="INTERNO_FUTURES_RICONCILIATO" if matched else "INTERNO_FUTURES_CONTROPARTITA_NON_ATTESTATA"
+            else:
+                subtype="spottofutures" if delta>0 else "spotfromfutures"
+                matches=[x for x in spot if ref and private_id(x["refid"])==ref and x["subtype"]==subtype
+                         and alias(x["asset"])==alias(e["asset"]) and principal is not None
+                         and number(x["amount"])==-principal and abs((moment(x["time"])-moment(e["utc"])).total_seconds())<=300]
+                matched=len(matches)==1
+                state="INTERNO_SPOT_FUTURES_RICONCILIATO" if matched else "INTERNO_SPOT_FUTURES_CONTROPARTITA_NON_ATTESTATA"
+                if matched:result["spot_futures_abbinati"]+=1
+            if not matched:result["non_abbinati"]+=1
+            result["trasferimenti_interni"].append({"asset":e["asset"],"utc":e["utc"],"delta_futures":e["delta"],
+                "stato":state,"impatto_capitale_esterno":"ESCLUSO_MOVIMENTO_INTERNO"})
+        return result
+    except (ValueError,TypeError,KeyError,OSError,ArithmeticError):
+        return {**result,"stato":"RACCORDO_KDD03_NON_VERIFICABILE"}
+
+
 if __name__=="__main__":
     import argparse
     parser=argparse.ArgumentParser(description="Registro locale movimenti Kraken, sola lettura CSV")

@@ -1394,7 +1394,10 @@ def require_current_evidence(proposal, bundle, evidence=None, *, now=None):
         if spec.get("stato")!="SIMULAZIONE_SPOT_FUTURES" or instant(spec["orizzonte_utc"])<=moment:
             raise BridgeError("Confronto Futures non attuale")
         # Revalidate only actual dependencies; no assertion of eligibility.
-        _futures_dependencies(view,spec)
+        current=_futures_dependencies(view,spec)
+        original=_bound_evidence(proposal,bundle,evidence,instant(proposal["creato_utc"]))
+        if original["futures"]["quadro"].get("stato")=="CONDIZIONALE_TOPOLOGIA_ATTESTATA" and current["quadro"].get("stato")!="CONDIZIONALE_TOPOLOGIA_ATTESTATA":
+            raise BridgeError("Conto Futures scaduto o non riconciliato")
         return
     if spec.get("stato") != "SIMULAZIONE_USDC":
         return
@@ -1731,6 +1734,9 @@ def _futures_comparison(proposal,bundle,context,spec,created,*,economic_evidence
             paths=paths,fx_usdc=view["marks"]["fx"]["USDC"]["eur"])
     except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
         raise BridgeError("Confronto Spot/Futures non calcolabile: "+str(exc)) from exc
+    if "storico_contabile" in f:
+        comp["storico_contabile_origine"]=f["storico_contabile"]
+        comp["riconciliazione_movimenti_kdd03"]=f.get("raccordo_kdd03")
     return comp
 
 def review_futures_marks(proposal,comp,raw,market_raw,*,observed_utc,observation_id,assembled,now):

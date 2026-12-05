@@ -149,6 +149,29 @@ def review_observations(horizon, now, *, root=None, required_tokens=None):
 
 
 
+def read_futures_accounting(now, *, since=None, until=None, root=None):
+    """Read immutable previously captured history from the same observation store."""
+    import kraken_futures_readonly as fr
+    now=instant(now)
+    root=Path(root) if root is not None else private_root()
+    path=root/"monitor.sqlite3"
+    samples=[]
+    if not path.exists():return fr.accounting_history(samples,now,since=since,until=until)
+    if path.is_symlink() or not path.is_file():raise ValueError("Archivio monitor non verificabile")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        sql=("SELECT observation_id,run_id,family,observed_at,received_at,sha256,payload_z,payload_bytes FROM observations "
+             "WHERE family IN ('futures_account_history','futures_account') AND state='OSSERVATO' ORDER BY observed_at,observation_id")
+        for uid,rid,family,stamp,received,digest,compressed,size in c.execute(sql):
+            if instant(dt.datetime.fromisoformat(received))>now:continue
+            raw=zlib.decompress(compressed)
+            if len(raw)!=size or sha(raw)!=digest or uid!=sha(encode([rid,family,stamp,digest])):
+                raise ValueError("Corruzione storico Futures")
+            payload=json.loads(raw)
+            if encode(payload)!=raw:raise ValueError("Storico non canonico")
+            samples.append({"payload":payload,"received_at":received,"sha256":digest})
+    return fr.accounting_history(samples,now,since=since,until=until)
+
+
 def review_futures_observations(horizon,now,*,origin_id,contracts,root=None):
     """Earliest relevant targeted v002 after horizon, no new acquisition.
     Validate immutable storage through the existing reader; scope, not success,
@@ -686,7 +709,10 @@ class Store:
                     if not isinstance(produced, dict):
                         raise ValueError("Invalid dossier producer result")
                     if row[1]=="ECONOMIC":
-                        if not all(produced.get(k) for k in ("economic_sha","snapshot_id","snapshot_time","source_observation_id","handoff_file")):
+                        private_local=produced.get("publication_state")=="PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO"
+                        if (not all(produced.get(k) for k in ("economic_sha","snapshot_id","snapshot_time","source_observation_id"))
+                                or not private_local and not produced.get("handoff_file")
+                                or private_local and produced.get("handoff_file") is not None):
                             raise ValueError("Provenienza economica incompleta")
                         state=produced.get("economic_status","PARZIALE_LOCALE")
                         if state not in ("PRONTO_LOCALE","PARZIALE_LOCALE"):
@@ -901,6 +927,14 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
                 "futures":flow.collect_targeted(spec["futures_contracts"],account,
                     {"tipo":spec["wallet_mode"],"fonte":"ATTESTAZIONE_AUTORE"} if spec["wallet_mode"] else None,
                     previous=old,previous_books=prior.get("books"),request=futures_request,clock=clock)}
+            if futures_go():
+                # Freeze historical evidence only with this request's private consent;
+                # no account-log or fills network acquisition is performed here.
+                history=read_futures_accounting(clock(),root=store.root)
+                if history["stato"]!="NON_ACQUISITO":
+                    import kdd_saldi
+                    evidence["futures"]["storico_contabile"]=history
+                    evidence["futures"]["raccordo_kdd03"]=kdd_saldi.futures_movement_context(history)
         previous=store.record_economic_evidence(request_id,evidence)
     else:
         evidence=previous["payload"]

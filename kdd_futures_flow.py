@@ -807,7 +807,7 @@ def targeted_at_read(raw, now):
     import kdd_futures_economics as fe
     from kraken_futures_readonly import at_read
     if (not isinstance(raw,dict) or raw.get("schema")!=TARGETED_SCHEMA or raw.get("nessun_ordine") is not True
-            or set(raw)!={"schema","richiesti","roster","topologia","conto","mercati","books",
+            or set(raw)-{"storico_contabile","raccordo_kdd03"}!={"schema","richiesti","roster","topologia","conto","mercati","books",
                          "richieste_pubbliche","osservato_utc","nessun_ordine"}):
         raise ValueError("contratto evidenze Futures")
     wanted=requested_contracts(raw["richiesti"])
@@ -831,6 +831,12 @@ def targeted_at_read(raw, now):
     marks={v["contratto"] for v in markets["righe"] if v["catalogo_stato"]=="RECENTE" and v["ticker_stato"]=="RECENTE"}
     covered=set(raw["roster"])<=marks and set(wanted)<=set(ready)
     state=("RECENTE" if account["stato"]=="RECENTE" and topology is not None else "PUBBLICO_RECENTE") if covered else "PARZIALE"
-    return {"stato":state,"conto":account,"mercati":markets,"topologia":topology,
+    result={"stato":state,"conto":account,"mercati":markets,"topologia":topology,
             "books":ready,"stati_book":{k:v["stato"] for k,v in states.items()},"richiesti":wanted,
             "roster":raw["roster"],"osservato_utc":raw["osservato_utc"],"nessun_ordine":True}
+    if "storico_contabile" in raw:
+        from kraken_futures_readonly import accounting_at_read
+        result["storico_contabile"]=accounting_at_read(raw["storico_contabile"],now)
+        result["raccordo_kdd03"]=raw.get("raccordo_kdd03")
+    elif "raccordo_kdd03" in raw:raise ValueError("Raccordo KDD03 senza storico")
+    return result

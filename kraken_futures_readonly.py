@@ -130,10 +130,13 @@ def _validate_response(endpoint, raw, received):
         moment(raw["serverTime"]) if raw.get("serverTime") is not None else None)
     if server is not None and server > received + dt.timedelta(seconds=5):
         raise ValueError("orologio server futuro")
-    return {"stato": "OSSERVATO", "fonte": HOST + PATHS[endpoint][0],
+    result={"stato": "OSSERVATO", "fonte": HOST + PATHS[endpoint][0],
             "ricevuto_utc": received.isoformat(),
             "server_utc": server.isoformat() if server is not None else None,
             "dati": json_safe(payload)}
+    if endpoint=="account-log" and isinstance(raw.get("accountUid"),str) and raw["accountUid"]:
+        result["account_uid"]=raw["accountUid"]
+    return result
 
 def capture(*, authorized=False, fetch=None, clock=None, history_params=None, authorization=None):
     """No private request, credential read or file write without separate opt-in.
@@ -309,3 +312,159 @@ def capture_history(*, authorized=False, fetch=None, clock=None, after_id=None):
     out["stato"]="OSSERVATO" if all(v["stato"]=="OSSERVATO" for v in out["fonti"].values()) else "PARZIALE" if any(v["stato"]=="OSSERVATO" for v in out["fonti"].values()) else "NON_DISPONIBILE"
     out["acquisito_utc"]=moment(now()).isoformat()
     return out
+
+
+HISTORY_SCHEMA="kdd_futures_accounting_v001"
+LOG_DOC="https://docs.kraken.com/api-reference/account-history/get-account-log"
+LOG_MEANING="https://support.kraken.com/articles/360057072571-interpreting-the-logs-derivatives"
+FILL_DOC="https://docs.kraken.com/api-reference/historical-data/get-your-fills"
+MONEY_FIELDS=("realized_pnl","realized_funding","fee","liquidation_fee","conversion_fee")
+LIQUIDATION_TYPES={"futures partial liquidation","futures liquidation","covered liquidation","futures unwind bankrupt","futures unwind counterparty","futures_unwind"}
+TRADE_TYPES={"futures trade","futures assignment","futures assignor","futures assignee","settlement",*LIQUIDATION_TYPES}
+ECONOMIC_TYPES=TRADE_TYPES|{"funding rate change","funding rate payment - cashflow","interest payment","interest payment credit","fee credit","transfers fee","kfee applied","futures tax withheld","futures tax refund"}
+TRANSFER_TYPES={"transfer","cross-exchange transfer","subaccount transfer","admin transfer","position transfer"}
+CONTRACT_SYMBOL=re.compile(r"(?:PF|FF|PI|FI|CF|OF)_[A-Z0-9_]+")
+
+def private_id(value):
+    return hashlib.sha256(value.encode()).hexdigest() if isinstance(value,str) and value else None
+
+def _history_totals(events):
+    """Cash rows alone carry monetary deltas. Position and fill rows are
+    evidence of quantity/execution, not a second balance posting."""
+    from collections import defaultdict
+    def bucket():
+        return {"n":0,"delta_saldo":Decimal(0),"delta_economico":Decimal(0),"delta_trasferimenti":Decimal(0),
+                "delta_non_classificato":Decimal(0),"componenti":{k:None for k in MONEY_FIELDS},
+                "componenti_mancanti":{k:0 for k in MONEY_FIELDS},"scostamenti_componenti":0}
+    currencies=defaultdict(bucket);contracts=defaultdict(bucket)
+    for e in events:
+        if e["tipo_riga"]!="SALDO":continue
+        targets=[currencies[e["asset"]]]
+        if e["contratto"]:targets.append(contracts[(e["contratto"],e["asset"])])
+        for b in targets:
+            delta=number(e["delta"]); b["n"]+=1;b["delta_saldo"]+=delta
+            kind=e["tipo"]
+            if kind in ECONOMIC_TYPES:b["delta_economico"]+=delta
+            elif kind in TRANSFER_TYPES:b["delta_trasferimenti"]+=delta
+            else:b["delta_non_classificato"]+=delta
+            for key in MONEY_FIELDS:
+                v=e["componenti"][key]
+                if v is None:b["componenti_mancanti"][key]+=1
+                else:b["componenti"][key]=(b["componenti"][key] or Decimal(0))+number(v)
+            if e["scostamento_componenti"] not in (None,"0"):b["scostamenti_componenti"]+=1
+    return {"per_valuta":{k:json_safe(v) for k,v in sorted(currencies.items())},
+            "per_contratto":{c:{a:json_safe(v) for (cc,a),v in sorted(contracts.items()) if cc==c}
+                             for c in sorted({c for c,a in contracts})}}
+
+def accounting_history(samples, now, *, since=None, until=None):
+    """Consume only previously archived observations. No requests, no cursor
+    change, no claim of completeness or proposal execution. ID conflicts
+    fail closed; source account scopes may not be combined silently."""
+    now=moment(now); lo=moment(since) if since is not None else None; hi=moment(until) if until is not None else now
+    if hi>now or lo is not None and lo>=hi:raise ValueError("finestra contabile non valida")
+    logs={};fills={};sources=[];scopes=set();gaps=[];has_log=False
+    def insert(target,key,row):
+        if key in target and target[key]!=row:raise ValueError("ID storico conflittuale")
+        target[key]=row
+    for sample in samples:
+        raw=sample["payload"]; stamp=moment(sample["received_at"])
+        if stamp>now:continue
+        if raw.get("schema") not in (SCHEMA,"kdd_futures_account_history_v001"):continue
+        used=False
+        for endpoint,target in (("account-log",logs),("fills",fills)):
+            part=raw.get("fonti",{}).get(endpoint)
+            if not isinstance(part,dict) or part.get("stato")!="OSSERVATO":continue
+            if part.get("fonte")!=HOST+PATHS[endpoint][0] or moment(part["ricevuto_utc"])>stamp:
+                raise ValueError("provenienza storico incoerente")
+            if not isinstance(part.get("dati"),list):raise ValueError("storico non strutturato")
+            if endpoint=="account-log":
+                has_log=True
+                if part.get("account_uid"):scopes.add(part["account_uid"])
+                if raw.get("copertura_log")=="GAP_NON_AVANZARE_CURSORE":gaps.append("GAP_ID")
+            used=True
+            for row in part["dati"]:
+                if not isinstance(row,dict):raise ValueError("riga storico")
+                key=row.get("id" if endpoint=="account-log" else "fill_id")
+                if endpoint=="account-log":
+                    if type(key) is not int or key<1:raise ValueError("ID log")
+                elif not isinstance(key,str) or not key:raise ValueError("ID fill")
+                date=moment(row["date" if endpoint=="account-log" else "fillTime"])
+                if date>moment(part["ricevuto_utc"]):raise ValueError("evento storico futuro")
+                insert(target,key,row)
+        if used:sources.append(sample["sha256"])
+    if len(scopes)>1:raise ValueError("account Futures differenti")
+    if logs and not scopes:gaps.append("IDENTITA_ACCOUNT_STORICA_NON_ATTESTATA")
+    if logs and any(b!=a+1 for a,b in zip(sorted(logs),sorted(logs)[1:])):gaps.append("GAP_ID")
+    # Explicit fill/position linkage by execution identifier, never price/time matching.
+    identities={}
+    def link(uid,sym):
+        if not isinstance(uid,str) or not uid:return
+        if uid in identities and identities[uid]!=sym:raise ValueError("esecuzione con contratti discordanti")
+        identities[uid]=sym
+    for uid,row in fills.items():link(uid,symbol(row["symbol"].upper()))
+    for row in logs.values():
+        asset=symbol(row["asset"].upper())
+        if CONTRACT_SYMBOL.fullmatch(asset):link(row.get("execution"),asset)
+    events=[];executions=[];liquidations=set()
+    def in_window(st):return (lo is None or lo<st) and st<=hi
+    for key,row in sorted(logs.items()):
+        st=moment(row["date"])
+        if not in_window(st):continue
+        asset=symbol(row["asset"].upper());kind=str(row["info"]).lower()
+        position=bool(CONTRACT_SYMBOL.fullmatch(asset))
+        contract=asset if position else (symbol(row["contract"].upper()) if isinstance(row.get("contract"),str) and CONTRACT_SYMBOL.fullmatch(row["contract"].upper()) else identities.get(row.get("execution")))
+        old=number(row["old_balance"]);new=number(row["new_balance"]);delta=new-old
+        fields={k:optional(row.get(k)) for k in MONEY_FIELDS}
+        diff=None
+        if not position and kind in ECONOMIC_TYPES and any(v is not None for v in fields.values()):
+            # Null is unreported, never independently imputed as an observed zero.
+            parts={k:number(v) for k,v in fields.items() if v is not None}
+            diff=delta-parts.get("realized_pnl",Decimal(0))-parts.get("realized_funding",Decimal(0))+sum((parts.get(k,Decimal(0)) for k in ("fee","liquidation_fee","conversion_fee")),Decimal(0))
+        event={"id":key,"utc":st.isoformat(),"tipo":kind,"tipo_riga":"POSIZIONE" if position else "SALDO",
+               "asset":asset,"contratto":contract,"delta":str(delta),"saldo_prima":str(old),"saldo_dopo":str(new),
+               "componenti":fields,"scostamento_componenti":None if diff is None else str(diff.normalize()),
+               "booking_sha256":private_id(row.get("booking_uid")),"execution_sha256":private_id(row.get("execution")),
+               "conto_sha256":private_id(row.get("margin_account"))}
+        if position:
+            event["prezzo_trade"]=optional(row.get("trade_price"))
+        events.append(event)
+        if kind in LIQUIDATION_TYPES:
+            liquidations.add((event["execution_sha256"] or event["booking_sha256"] or "log:"+str(key),contract))
+    for uid,row in sorted(fills.items()):
+        st=moment(row["fillTime"])
+        if not in_window(st):continue
+        if row["side"] not in ("buy","sell"):raise ValueError("lato fill")
+        executions.append({"sha256":private_id(uid),"utc":st.isoformat(),"contratto":symbol(row["symbol"].upper()),
+                           "lato":row["side"],"quantita":str(number(row["size"],positive=True)),
+                           "prezzo":str(number(row["price"],positive=True)),"tipo":str(row.get("fillType","NON_ATTESTATO"))})
+    # Two log rows for one execution are not two executions. Preserve the
+    # position row even if /fills sample did not cover it.
+    known={e["sha256"] for e in executions}
+    for e in events:
+        if e["tipo_riga"]=="POSIZIONE" and e["tipo"] in TRADE_TYPES and e["execution_sha256"] and e["execution_sha256"] not in known and number(e["delta"])!=0:
+            executions.append({"sha256":e["execution_sha256"],"utc":e["utc"],"contratto":e["contratto"],
+                               "lato":"buy" if number(e["delta"])>0 else "sell","quantita":str(abs(number(e["delta"]))),
+                               "prezzo":e.get("prezzo_trade"),"tipo":e["tipo"]})
+            known.add(e["execution_sha256"])
+    # Liquidation count keyed by actual execution/booking; unknown contract
+    # on the balance leg must not create another liquidation.
+    liq_ids={uid for uid,_ in liquidations}
+    return {"schema":HISTORY_SCHEMA,"stato":"CAMPIONE_CONTABILE" if events or executions else "NESSUNA_RIGA_OSSERVATA" if sources else "NON_ACQUISITO",
+            "letto_utc":now.isoformat(),"da_utc":lo.isoformat() if lo else None,"fino_utc":hi.isoformat(),
+            "fonti_sha256":sorted(set(sources)),"lacune":sorted(set(gaps+["COMPLETEZZA_STORICA_NON_ATTESTATA"])),
+            "account_log_ossservato":has_log,"eventi":events,"esecuzioni":sorted(executions,key=lambda x:(x["utc"],x["sha256"])),
+            "liquidazioni_osservate":len(liq_ids),"totali":_history_totals(events),
+            "limite":"Importi nelle valute native; delta saldo gia include componenti. Nessun importo aggiunto al patrimonio osservato, nessuna attribuzione a proposta o P/L fiscale."}
+
+def accounting_at_read(raw, now):
+    if not isinstance(raw,dict) or raw.get("schema")!=HISTORY_SCHEMA or moment(raw["letto_utc"])>moment(now):
+        raise ValueError("schema/orario storico contabile")
+    if moment(raw["fino_utc"])>moment(raw["letto_utc"]):raise ValueError("finestra contabile futura")
+    events=raw["eventi"]
+    if not isinstance(events,list) or len({e["id"] for e in events})!=len(events):raise ValueError("ID contabili duplicati")
+    for e in events:
+        if moment(e["utc"])>moment(raw["fino_utc"]) or raw["da_utc"] and moment(e["utc"])<=moment(raw["da_utc"]):
+            raise ValueError("evento fuori finestra")
+        if number(e["saldo_dopo"])-number(e["saldo_prima"])!=number(e["delta"]):raise ValueError("delta contabile incoerente")
+    if _history_totals(events)!=raw["totali"]:raise ValueError("totali contabili incoerenti")
+    return raw

@@ -1269,6 +1269,19 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
             selection="FOTOGRAFIA_ESPLICITA_NON_ENDPOINT_PREDEFINITO"
         result=bridge.prospective_review(proposal,origin,later,now=moment,economic_evidence=evidence)
     later_time=bridge.instant(result["osservato_utc"])
+    if comp.get("modello")=="SPOT_FUTURES_V1":
+        from scripts import kdd27_runtime as rt
+        import kdd_saldi
+        # Observed account economics over the same interval, never assigned
+        # to any counterfactual or added to mark-only capital.
+        try:
+            actual=rt.read_futures_accounting(moment,since=bridge.instant(proposal["creato_utc"]),until=later_time)
+            if actual["stato"]!="NON_ACQUISITO":
+                result["contabilita_futures_osservata"]={**actual,
+                    "attribuzione_proposta":"NON_ATTESTATA",
+                    "raccordo_kdd03":kdd_saldi.futures_movement_context(actual)}
+        except (ValueError,OSError,KeyError,TypeError,ArithmeticError,rt.sqlite3.Error,rt.zlib.error):
+            result["contabilita_futures_osservata"]={"stato":"NON_VERIFICABILE","attribuzione_proposta":"NON_ATTESTATA"}
     result["selezione_fotografia"]=selection
     if "orizzonte_utc" in result:
         result["ritardo_orizzonte_secondi"]=(later_time-bridge.instant(result["orizzonte_utc"])).total_seconds()
@@ -1311,6 +1324,12 @@ def review_html(version):
                      " · differenza dal mantenimento EUR: "+
                      esc(row["differenza_vs_mantenimento_eur"] if row["differenza_vs_mantenimento_eur"] is not None else "non calcolabile")+
                      "</p></article>")
+    actual=result.get("contabilita_futures_osservata")
+    if actual:
+        parts.append("<h2>Contabilità Futures osservata (non attribuita alla proposta)</h2><p>"+esc(actual["stato"])+"</p>")
+        for currency,row in actual.get("totali",{}).get("per_valuta",{}).items():
+            parts.append("<p>"+esc(currency)+" · delta saldo "+esc(row["delta_saldo"])+" · delta economico "+esc(row["delta_economico"])+" · componenti "+esc(row["componenti"])+"</p>")
+        parts.append("<p>Esecuzioni osservate: "+esc(len(actual.get("esecuzioni",[])))+" · liquidazioni osservate: "+esc(actual.get("liquidazioni_osservate","NON_ATTESTATO"))+"</p>")
     parts.append("<p>"+esc(result.get("limite","Nessun confronto quantitativo attestato."))+
                  " Nessuna operazione o risultato effettivo attestato.</p></body></html>")
     return "".join(parts)
