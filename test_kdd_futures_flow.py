@@ -738,6 +738,43 @@ class FuturesAccountEconomicsTests(unittest.TestCase):
         self.assertEqual(self.fe.compare_scenarios(**kw)["scenari"][0]["stato"],"RISCHIO_NON_CALCOLABILE")
         self.assertEqual(self.fe.compare_scenarios(**kw,other_initial_usd=80)["scenari"][0]["stato"],"MARGINE_INIZIALE_INSUFFICIENTE")
 
+
+    def test_multi_contract_reconciled_comparison(self):
+        from fractions import Fraction
+        from decimal import Decimal
+        self.wallet.update(balanceValue="1000",collateralValue="1000",initialMarginWithOrders="100")
+        self.raw["openpositions"]=[]
+        account=self.fr.at_read(self.observed(),self.now)
+        markets=self.fe.markets_at_read(self.catalog(),self.now)
+        # Add second underlying by exact documented contract symbol.
+        import copy
+        sol=copy.deepcopy(markets["righe"][0]);sol.update(contratto="PF_SOLUSD",base="SOL",sottostante="SOL",max_position_size="100000")
+        sol["ticker"]["mark_usd"]="100";sol["ticker"]["funding_assoluto_orario"]="0.01"
+        markets["righe"].append(sol)
+        view={"stato":"RECENTE","base":{"BTC":{"q":Fraction(1,10),"p":Fraction(10000)}},
+              "cash":{"USD":{"saldo":"0"},"USDC":{"saldo":"1000"},"EUR":{"saldo":"0"},"EURC":{"saldo":"0"}},
+              "marks":{"fx":{"USD":{"eur":"1"},"USDC":{"eur":"1"},"EUR":{"eur":"1"},"EURC":{"eur":"1"}},"righe":{}}}
+        rec=self.fe.reconcile_assets(view,account,markets,{"tipo":"SEPARATO","fonte":"ATTESTAZIONE_AUTORE"})
+        self.assertEqual(Decimal(rec["patrimonio_eur"]),3000)
+        with self.assertRaises(ValueError):
+            self.fe.reconcile_assets(view,account,markets,{"tipo":"UNIFIED","fonte":"ATTESTAZIONE_AUTORE"})
+        row={"allocazione_eur":{"BTC":"1000"},"liquidita_eur":{"USDC":"1000","USD":"0","EUR":"0","EURC":"0"},
+             "valore_iniziale_post_costi_eur":"2000","disponibile_per_valuta":{"USDC":"1000"}}
+        spot={"capitale_iniziale_eur":"2000","scenari":{"principale":row,"alternativa":row,"mantenimento":row}}
+        specs={"principale":{"operazioni":[{"contratto":"PF_XBTUSD","delta_base":"-0.05","fee_rate":"0","mode":"cross","leva":None},
+                    {"contratto":"PF_SOLUSD","delta_base":"2","fee_rate":"0","mode":"cross","leva":None}],"trasferimento_usdc":"100"},
+               "alternativa":{"operazioni":[],"trasferimento_usdc":"0"}}
+        books={"PF_XBTUSD":{"bids":[[10000,1]],"asks":[[10000,1]]},"PF_SOLUSD":{"bids":[[100,100]],"asks":[[100,100]]}}
+        result=self.fe.compare_integrated(rec,spot,markets,books,specs,horizon_hours=1,paths={"BTC":["1.1"],"SOL":["1.2"]},fx_usdc=1)
+        p=result["scenari"]["principale"]
+        self.assertEqual(Decimal(p["capitale_originario_eur"]),3000)
+        self.assertEqual(Decimal(p["im_cross_usd"]),70)
+        self.assertEqual(Decimal(p["mm_cross_usd"]),35)
+        self.assertEqual(Decimal(p["esposizione_netta_eur"]["BTC"]),500)
+        self.assertEqual(Decimal(p["esposizione_netta_eur"]["SOL"]),200)
+        self.assertEqual(Decimal(p["usdc_residuo"]),900)
+        self.assertEqual(Decimal(p["patrimonio_finale_eur"]),Decimal("3090.03"))
+
     def test_distinct_monitor_permission(self):
         from scripts import kdd27_runtime as rt, kdd27_service as svc
         import tempfile

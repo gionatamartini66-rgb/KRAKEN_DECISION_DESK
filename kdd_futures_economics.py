@@ -70,7 +70,8 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, a
                    "precisione_quantita":r.get("contractValueTradePrecision"),
                    "max_position_size":s(n(r["maxPositionSize"],positive=True)) if r.get("maxPositionSize") is not None else None,
                    "margin_levels_globali":r.get("marginLevels"), "retail_margin_levels_globali":r.get("retailMarginLevels"),
-                   "classe_see":None, "fonte_classe_see":None, "accesso_individuale":"NON_ATTESTATO",
+                   "classe_see":eea_class(sym), "fonte_classe_see":EEA_SPEC if eea_class(sym) else None,
+                   "classe_see_data":EEA_CLASS_DATE if eea_class(sym) else None, "accesso_individuale":"NON_ATTESTATO",
                    "territorio":"VIETATO_IT" if "IT" in (r.get("countriesBanned") or []) else "NON_ATTESTATO",
                    "stato":"SCADUTO" if r.get("isExpired") is True else "SOSPESO" if r.get("suspended") is True else
                        "PUBBLICATO" if r.get("tradeable") is True else "NON_NEGOZIABILE",
@@ -290,3 +291,297 @@ def risk_alerts(account):
             if avail<=0 and mm>0:alerts.append({"tipo":"MARGINE_DISPONIBILE_NON_POSITIVO","wallet":w["id"],"available_usd":s(avail)})
         except (ValueError,KeyError,ArithmeticError):alerts.append({"tipo":"RISCHIO_NON_CALCOLABILE","wallet":w["id"]})
     return alerts
+
+
+# Documented SEE mapping, snapshot 2026-11-13; no inference from global tiers.
+# A missing symbol remains unclassified; extend from the official table, never
+# by extrapolating from a similar asset. Fixed maturities have their own class.
+EEA_CLASSES = {
+    "PF_XBTUSD":"A", "PF_ETHUSD":"A", "PF_SOLUSD":"A", "PF_BNBUSD":"A",
+    "PF_NEARUSD":"A", "PF_SUIUSD":"A", "PF_XRPUSD":"A", "PF_LINKUSD":"A",
+    "PF_FETUSD":"B", "PF_RENDERUSD":"B", "PF_JUPUSD":"D",
+    "FF_XBTUSD":"A", "FF_ETHUSD":"A", "FF_SOLUSD":"B",
+}
+EEA_CLASS_DATE = "2026-11-13"
+COLLATERAL_SOURCE = "https://support.kraken.com/articles/collateral-currencies-eea"
+COLLATERAL_DATE = "2026-10-30"
+# Haircut fractions, not fees; only the documented EEA currency list.
+HAIRCUT = {k:D(v) for k,v in {
+    "USD":"0","CAD":"0","EUR":"0","GBP":"0","AUD":"0","CHF":"0",
+    "EURC":"0.01","USDC":"0.005","PAXG":"0.03","BTC":"0.01","ETH":"0.01",
+    "ALGO":"0.1","FET":"0.1","ARB":"0.1","AVAX":"0.1","ADA":"0.075",
+    "TIA":"0.1","LINK":"0.1","ATOM":"0.1","CRV":"0.1","DOGE":"0.075",
+    "WIF":"0.2","ENA":"0.1","FARTCOIN":"0.2","FIL":"0.2","INJ":"0.2",
+    "KAS":"0.2","LTC":"0.075","ONDO":"0.1","DOT":"0.075","KSM":"0.2",
+    "MINA":"0.2","PEPE":"0.2","XRP":"0.05","SEI":"0.1","SHIB":"0.2",
+    "SOL":"0.075","SPX":"0.2","GRT":"0.2","TRX":"0.1","UNI":"0.1"}.items()}
+
+def eea_class(contract):
+    if contract in EEA_CLASSES:
+        return EEA_CLASSES[contract]
+    if re.fullmatch(r"FF_(?:XBT|ETH|SOL)USD_[0-9]{6}",contract):
+        return EEA_CLASSES[contract.rsplit("_",1)[0]]
+    return None
+
+def decimal_exact(v):
+    """Accept the exact Fraction used by the existing USDC simulator."""
+    from fractions import Fraction
+    if isinstance(v,Fraction):
+        return D(v.numerator)/D(v.denominator)
+    return n(v)
+
+def reconcile_assets(view, account, markets, topology):
+    """Compute one patrimony, not a sum of notional, equity and collateral.
+
+    Topology is an explicit account attestation attached to the observation;
+    equality of two quantities alone does not establish a unified wallet.
+    In unified mode the entire observed flex balance must match the Spot
+    balance by asset. An ambiguous/partial mapping is a gap, not an estimate.
+    """
+    if view.get("stato")!="RECENTE" or account.get("stato")!="RECENTE":
+        raise ValueError("fotografie Spot/Futures non recenti")
+    if not isinstance(topology,dict) or set(topology)!={"tipo","fonte"} or topology["fonte"]!="ATTESTAZIONE_AUTORE" or topology["tipo"] not in ("SEPARATO","UNIFIED"):
+        raise ValueError("topologia conto non attestata")
+    fx=n(view["marks"]["fx"]["USD"]["eur"],positive=True)
+    spot={}; prices={}; cash={}
+    for token,row in view["base"].items():
+        k=alias(token)
+        if k in spot:raise ValueError("alias Spot duplicato")
+        spot[k]=decimal_exact(row["q"]); prices[k]=decimal_exact(row["p"])
+    for token,row in view["cash"].items():
+        qty=n(row["saldo"],nonnegative=True)
+        if token in spot:raise ValueError("saldo duplicato")
+        cash[token]=qty; spot[token]=qty
+        rate=view["marks"]["fx"].get(token)
+        if rate is None and qty:raise ValueError("cambio non osservato")
+        if rate is not None:prices[token]=n(rate["eur"],positive=True)
+    original=sum((q*prices[k] for k,q in spot.items() if q),D(0))
+    wallets=account["wallet"]
+    flex=[w for w in wallets if w["tipo"]=="multiCollateralMarginAccount"]
+    if len(flex)!=1:raise ValueError("wallet Multi-M univoco non attestato")
+    active=flex[0]; values=active["valori"]
+    portfolio=n(values["portfolioValue"])
+    balance=n(values["balanceValue"])
+    equity=n(values["marginEquity"])
+    collateral=n(values["collateralValue"])
+    im=n(values["initialMargin"],nonnegative=True)
+    mm=n(values["maintenanceMargin"],nonnegative=True)
+    im_orders=n(values["initialMarginWithOrders"],nonnegative=True)
+    if im_orders<im or im<mm:raise ValueError("margini osservati incoerenti")
+    holding=D(0); physical={}; active_assets={}; overlap=D(0)
+    for row in active["saldi"]:
+        k=alias(row["asset"]); q=n(row["quantity"]); value=n(row["value"]); cv=n(row["collateral"])
+        if k in active_assets:raise ValueError("collaterale duplicato")
+        if (q==0 and (value!=0 or cv!=0)) or (q*value<0):raise ValueError("saldo incoerente")
+        if q>0 and not D(0)<=cv<=value:raise ValueError("collaterale incoerente")
+        active_assets[k]={"quantity":s(q),"value_usd":s(value),"collateral_usd":s(cv)}
+        if topology["tipo"]=="UNIFIED":
+            if q<0 or spot.get(k,D(0))!=q:raise ValueError("sovrapposizione Unified non riconciliata")
+            if q:overlap+=q*prices[k]
+        else:
+            physical[k]=physical.get(k,D(0))+value*fx
+    # Provider aggregate is authoritative; do not silently assume missing
+    # currency rows account for an unexplained difference.
+    if abs(sum((n(v["value_usd"]) for v in active_assets.values()),D(0))-balance)>D("0.02"):
+        raise ValueError("balanceValue non riconciliato con saldi")
+    if abs(sum((n(v["collateral_usd"]) for v in active_assets.values()),D(0))-collateral)>D("0.02"):
+        raise ValueError("collateralValue non riconciliato con saldi")
+    for w in wallets:
+        if w is active:continue
+        for row in w["saldi"]:
+            q=n(row["quantity"])
+            if not q:continue
+            if w["tipo"]!="cashAccount":raise ValueError("wallet non Multi-M non valorizzabile")
+            k=alias(row["asset"])
+            if k not in prices:
+                candidates=[n(x["prezzo_quote"],positive=True)*n(x["eur_per_quote"],positive=True)
+                    for x in view["marks"]["righe"].values() if alias(x["token"])==k]
+                if not candidates or len(set(candidates))!=1:raise ValueError("holding senza prezzo univoco")
+                prices[k]=candidates[0]
+            value=q*prices[k];holding+=value;physical[k]=physical.get(k,D(0))+value
+    # In unified mode substitute the provider value for duplicate Spot assets,
+    # retaining the non-overlapping Spot part. No addition of notional or PnL.
+    total=original+portfolio*fx+holding-overlap
+    bysym={x["contratto"]:x for x in markets["righe"]}
+    positions={}
+    for p in account["posizioni"]:
+        sym=p["contratto"]; row=bysym.get(sym)
+        if not row or row.get("ticker_stato")!="RECENTE" or row.get("catalogo_stato")!="RECENTE":
+            raise ValueError("posizione senza mark recente: "+sym)
+        if sym in positions:raise ValueError("posizione duplicata")
+        q=n(p["size"],positive=True)*(1 if p["direzione"]=="long" else -1)
+        # SEE linear size is denominated in base units (1 contract = 1 base).
+        mark=n(row["ticker"]["mark_usd"],positive=True)
+        entry=n(p["prezzo_ingresso"],positive=True)
+        mode=p.get("modalita_margine_preferenza")
+        lev=p.get("leva_massima_posizione") or p.get("leva_massima_preferenza")
+        if mode not in ("cross","isolated"):raise ValueError("modalita margine non attestata")
+        if mode=="isolated" and lev is None:raise ValueError("leva isolated non attestata")
+        positions[sym]={"q":s(q),"entry":s(entry),"mark":s(mark),"mode":mode,
+                        "leverage":lev,"asset":row["sottostante"]}
+    return {"schema":"kdd_futures_reconciled_v001","stato":"CONDIZIONALE_TOPOLOGIA_ATTESTATA",
+            "patrimonio_eur":s(total),"spot_eur":s(original),"futures_portfolio_eur":s(portfolio*fx),
+            "holding_eur":s(holding),"sovrapposizione_eur":s(overlap),"usd_eur":s(fx),
+            "topologia":topology,"posizioni":positions,"collaterale":active_assets,
+            "fisico_non_spot_eur":{k:s(v) for k,v in physical.items()},
+            "equity_margine_usd":s(equity),"collateral_value_usd":s(collateral),
+            "im_osservato_usd":s(im),"mm_osservato_usd":s(mm),
+            "im_ordini_riservato_usd":s(im_orders-im),"ordini":account["ordini"],
+            "fonte_collaterale":COLLATERAL_SOURCE,"nessun_ordine":True}
+
+def _margin_net(rows):
+    """Net cross long/short on the same underlying; isolated never nets."""
+    cross={}; isolated=[]
+    for row in rows:
+        if not row["q"]:continue
+        if row["mode"]=="isolated":isolated.append(row);continue
+        key=row["asset"]
+        bucket=cross.setdefault(key,[[D(0),D(0)],[D(0),D(0)]])
+        side=bucket[0 if row["q"]>0 else 1]
+        side[0]+=row["im"];side[1]+=row["mm"]
+    return (sum((max(v[0][0],v[1][0]) for v in cross.values()),D(0)),
+            sum((max(v[0][1],v[1][1]) for v in cross.values()),D(0)),
+            sum((v["im"] for v in isolated),D(0)),
+            sum((v["mm"] for v in isolated),D(0)))
+
+def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, horizon_hours, paths, fx_usdc):
+    """Same Spot simulator and one original capital for every multi-asset scenario.
+
+    All orders are counterfactual. Funding held constant at an observed rate
+    is an explicit assumption, not realized funding. Risk is assessed at every
+    supplied path step, not guaranteed between points.
+    """
+    if reconciled["stato"]!="CONDIZIONALE_TOPOLOGIA_ATTESTATA":raise ValueError("patrimonio non riconciliato")
+    origin=n(reconciled["patrimonio_eur"],positive=True); fx=n(reconciled["usd_eur"],positive=True)
+    usdc=n(fx_usdc,positive=True); hours=n(horizon_hours,positive=True)
+    if n(spot_comparison["capitale_iniziale_eur"])!=n(reconciled["spot_eur"]):
+        raise ValueError("capitale Spot di altra fotografia")
+    if not isinstance(paths,dict) or not paths:raise ValueError("percorso prezzi assente")
+    factors={alias(k):[n(v,positive=True) for v in vv] for k,vv in paths.items()}
+    lengths={len(v) for v in factors.values()}
+    if len(lengths)!=1 or not next(iter(lengths)):raise ValueError("orizzonti discordanti")
+    steps=next(iter(lengths))
+    current=reconciled["posizioni"]; bysym={r["contratto"]:r for r in markets["righe"]}
+    base_eq=n(reconciled["equity_margine_usd"]); reserve=n(reconciled["im_ordini_riservato_usd"],nonnegative=True)
+    if set(specs)!=set(spot_comparison["scenari"])-{"mantenimento"}:raise ValueError("scenari non raccordati")
+    outputs={}
+    for name,sp in spot_comparison["scenari"].items():
+        spec=specs.get(name,{"operazioni":[],"trasferimento_usdc":"0"})
+        if set(spec)!={"operazioni","trasferimento_usdc"} or not isinstance(spec["operazioni"],list):
+            raise ValueError("scenario Futures non strutturato")
+        transfer=n(spec["trasferimento_usdc"],nonnegative=True)
+        if reconciled["topologia"]["tipo"]=="UNIFIED" and transfer:raise ValueError("trasferimento duplicato Unified")
+        if transfer>n(sp["disponibile_per_valuta"]["USDC"]):raise ValueError("USDC non disponibile")
+        ops={}
+        for op in spec["operazioni"]:
+            if set(op)!={"contratto","delta_base","fee_rate","mode","leva"} or op["contratto"] in ops:raise ValueError("operazione non univoca")
+            ops[op["contratto"]]=op
+        rows=[];cost=D(0);fees=D(0)
+        for sym in sorted(set(current)|set(ops)):
+            market=bysym.get(sym)
+            if (not market or market["ticker_stato"]!="RECENTE" or market["catalogo_stato"]!="RECENTE"
+                    or market["stato"]!="PUBBLICATO" or market["territorio"]=="VIETATO_IT"):
+                raise ValueError("contratto non verificabile: "+sym)
+            cls=eea_class(sym)
+            if cls is None:raise ValueError("classe SEE non attestata: "+sym)
+            mark=n(market["ticker"]["mark_usd"],positive=True); asset=market["sottostante"]
+            if asset not in factors:raise ValueError("stress sottostante mancante: "+asset)
+            old=current.get(sym); q0=n(old["q"]) if old else D(0)
+            op=ops.get(sym); dq=n(op["delta_base"]) if op else D(0); q=q0+dq
+            mode=op["mode"] if op else old["mode"]; lev=op["leva"] if op else old["leverage"]
+            if mode not in ("cross","isolated") or old and mode!=old["mode"]:raise ValueError("cambio modalita non simulabile")
+            if mode=="isolated" and lev is None:raise ValueError("leva isolated mancante")
+            if market["tipo"]=="FIXED" and market.get("scadenza_utc") is None:raise ValueError("scadenza assente")
+            if op and dq:
+                fee=n(op["fee_rate"],nonnegative=True)
+                if fee>=1:raise ValueError("fee non valida")
+                exe=walk_book(books[sym],dq,mark=mark)
+                if exe["stato"]!="STIMA_BOOK":raise ValueError("book insufficiente: "+sym)
+                fill=n(exe["vwap"]); fees+=n(exe["nozionale"])*fee
+                cost+=n(exe["costo_vs_mark"])+n(exe["nozionale"])*fee
+            else:fill=mark
+            if q0*q>0:
+                retained=min(abs(q0),abs(q)); added=abs(q)-retained
+                entry=(retained*n(old["entry"])+added*fill)/abs(q)
+            else:entry=fill
+            if market.get("max_position_size") is not None and abs(q)>n(market["max_position_size"]):
+                raise ValueError("limite posizione superato")
+            rate=D(0) if market["tipo"]=="FIXED" or q==0 else n(market["ticker"]["funding_assoluto_orario"])
+            req=margin_requirements(abs(q)*mark,abs(q)*entry,cls,leverage_limit=lev if mode=="isolated" else None)
+            rows.append({"sym":sym,"asset":asset,"q":q,"q0":q0,"entry":entry,"mark":mark,"mode":mode,
+                         "class":cls,"rate":rate,"im":n(req["im_usd"]),"mm":n(req["mm_usd"])})
+        ci,cm,ii,im=_margin_net(rows)
+        transfer_eur=transfer*usdc
+        # The transfer changes asset destination, not net wealth. Haircut
+        # applies only to the collateral recognized for margin.
+        transfer_margin=transfer_eur/fx*(1-HAIRCUT["USDC"])
+        spot_after=n(sp["valore_iniziale_post_costi_eur"])
+        spot_cost=n(spot_comparison["capitale_iniziale_eur"])-spot_after
+        physical={k:n(v) for k,v in sp["allocazione_eur"].items()}
+        physical.update({k:n(v) for k,v in sp["liquidita_eur"].items()})
+        for k,v in reconciled["fisico_non_spot_eur"].items():physical[k]=physical.get(k,D(0))+n(v)
+        collateral_values={k:n(v["value_usd"]) for k,v in reconciled["collaterale"].items()}
+        collateral_recognized={k:n(v["collateral_usd"]) for k,v in reconciled["collaterale"].items()}
+        equity=base_eq+transfer_margin-cost
+        if reconciled["topologia"]["tipo"]=="UNIFIED":
+            # Use observed weights for existing assets; newly acquired eligible
+            # assets use documented SEE haircut as a conditional estimate.
+            for k in set(collateral_values)|set(physical):
+                if k not in HAIRCUT:continue
+                before=collateral_values.get(k,D(0)); after=physical.get(k,D(0))/fx
+                weight=(collateral_recognized[k]/before if before>0 else 1-HAIRCUT[k])
+                equity+=(after-before)*weight
+                collateral_values[k]=after;collateral_recognized[k]=after*weight
+        else:
+            collateral_values["USDC"]=collateral_values.get("USDC",D(0))+transfer_eur/fx
+            collateral_recognized["USDC"]=collateral_recognized.get("USDC",D(0))+transfer_margin
+        # Existing isolated margin remains dedicated; current PnL cannot be
+        # used twice by the cross pool. Funding is general wallet cash.
+        isolated_current=sum((row["q"]*(row["mark"]-row["entry"]) for row in rows if row["mode"]=="isolated"),D(0))
+        cross_equity=equity-ii-isolated_current
+        breach=None
+        if equity<ci+ii+reserve or cross_equity<ci+reserve:
+            breach="MARGINE_INIZIALE_INSUFFICIENTE"
+        total_after=None; final_funding=None; final_pnl=None
+        net={k:v for k,v in physical.items() if k not in ("EUR","USD","USDC","EURC")}
+        gross={k:abs(v) for k,v in net.items()}
+        for row in rows:
+            v=row["q"]*row["mark"]*fx; a=row["asset"]
+            net[a]=net.get(a,D(0))+v;gross[a]=gross.get(a,D(0))+abs(v)
+        for i in range(steps):
+            if breach:break
+            pnl=D(0);fund=D(0);ipnl=D(0);stress_rows=[]
+            for row in rows:
+                p=row["mark"]*factors[row["asset"]][i]; q=row["q"]
+                change=q*(p-row["mark"]); f=-q*row["rate"]*hours*D(i+1)/D(steps)
+                pnl+=change;fund+=f
+                req=margin_requirements(abs(q)*p,abs(q)*row["entry"],row["class"])
+                rr={**row,"mm":n(req["mm_usd"])}
+                stress_rows.append(rr)
+                if row["mode"]=="isolated":
+                    pos_pnl=q*(p-row["entry"]);ipnl+=pos_pnl
+                    if q and row["im"]+pos_pnl<=rr["mm"]:breach="INSUFFICIENZA_ISOLATED"
+            _,cross_mm,_,iso_mm=_margin_net(stress_rows)
+            collateral_shock=sum((v*(factors[k][i]-1) for k,v in collateral_recognized.items() if k in factors),D(0))
+            eq=equity+pnl+fund+collateral_shock
+            if any(row["q"] for row in rows) and eq<=cross_mm+iso_mm:breach="INSUFFICIENZA_CONTO"
+            elif cross_mm and eq-ii-ipnl<=cross_mm:breach="INSUFFICIENZA_CROSS"
+            if breach:break
+            economic_shock=sum((v*(factors[k][i]-1) for k,v in physical.items() if k in factors),D(0))
+            total_after=origin-spot_cost-cost*fx+economic_shock+(pnl+fund)*fx
+            final_funding=fund;final_pnl=pnl
+        outputs[name]={**sp,"capitale_originario_eur":s(origin),
+            "stato_futures":breach or "SIMULAZIONE_CONDIZIONALE",
+            "patrimonio_finale_eur":None if breach else s(total_after),
+            "funding_futures_usd":None if breach else s(final_funding),"pnl_futures_usd":None if breach else s(final_pnl),
+            "costi_futures_usd":s(cost),"fee_futures_usd":s(fees),
+            "im_cross_usd":s(ci),"mm_cross_usd":s(cm),"im_isolated_usd":s(ii),"mm_isolated_usd":s(im),
+            "im_ordini_riservato_usd":s(reserve),"equity_margine_usd":s(equity),
+            "trasferimento_usdc":s(transfer),"usdc_residuo":s(n(sp["disponibile_per_valuta"]["USDC"])-transfer),
+            "esposizione_netta_eur":{k:s(v) for k,v in net.items()},
+            "esposizione_lorda_eur":{k:s(v) for k,v in gross.items()},
+            "posizioni_futures":{row["sym"]:{k:s(v) if isinstance(v,D) else v for k,v in row.items()} for row in rows}}
+    return {**spot_comparison,"modello":"SPOT_FUTURES_V1","capitale_iniziale_eur":s(origin),
+            "scenari":outputs,"riconciliazione":reconciled,
+            "limite":"Simulazione condizionale a prezzi e funding costante; non esecuzione. FX costante; "
+                     "conversioni automatiche, interessi, margini aggiornati e liquidazione reale non garantiti."}
