@@ -379,8 +379,20 @@ class ExportCommitRaceTests(unittest.TestCase):
         self.assertTrue((journal/"rejected"/(bridge.digest(self.bundle)+".json")).is_file())
         self.assertFalse((journal/exchange._PENDING_EXPORT).exists())
 
-    def test_true_kdd27_freeze_gate_blocks_book_expiry_during_index_commit(self):
-        """Actual B -> exchange -> original bridge, family TTL expires AFTER dossier."""
+    def test_unused_periodic_book_expiry_does_not_block_index_commit(self):
+        self._periodic_expiry_at_commit("spot_book",False)
+
+    def test_consumed_catalogue_expiry_still_blocks_index_commit(self):
+        self._periodic_expiry_at_commit("market_catalog",True)
+
+    def test_unused_periodic_book_already_expired_at_consumption_is_archive_only(self):
+        self._periodic_expiry_at_commit("spot_book",False,expired_before=True)
+
+    def test_consumed_economic_seed_expiry_still_blocks_index_commit(self):
+        self._periodic_expiry_at_commit("fundamentals",True)
+
+    def _periodic_expiry_at_commit(self,family,used,expired_before=False):
+        """Actual B -> original exchange and bridge; TTL crosses during commit."""
         import json
         import sqlite3
         import zlib
@@ -398,30 +410,36 @@ class ExportCommitRaceTests(unittest.TestCase):
         uid="SYNTHETIC_KDD27_TTL"
         store=k27.Store(self.folder/"private_sqlite")
         store.enqueue_dossier(uid,base)
-        book={"bid":100,"ask":101,"synthetic":True}
-        raw=k27.encode(book)
+        sample=({"pairs":{"SYNTHETIC":{}},"tickers":{}} if family=="market_catalog" else
+                {"acquisito_utc":k27.iso(base-dt.timedelta(seconds=86100)),"posizioni":[],"candidati":[]} if family=="fundamentals" else
+                {"bid":100,"ask":101,"synthetic":True})
+        observed_at=base-dt.timedelta(seconds=1500 if family=="market_catalog" else 86100 if family=="fundamentals" else 0)
+        raw=k27.encode(sample)
         digest=k27.sha(raw)
-        oid=k27.sha(k27.encode(["spot_book",k27.iso(base),digest]))
+        oid=k27.sha(k27.encode([family,k27.iso(observed_at),digest]))
         with store.connection() as c:
             c.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
-                      (oid,"fixture","spot_book",k27.iso(base),k27.iso(base),
+                      (oid,"fixture",family,k27.iso(observed_at),k27.iso(base),
                        digest,sqlite3.Binary(zlib.compress(raw)),len(raw),"OSSERVATO"))
         observed=store.record_dossier_snapshot(uid,source,source["rilevazione_utc"])
         frozen=freeze.freeze(store,uid,now=base,source=source,
                              source_observation_id=observed["observation_id"],wallet=wallet)
         self.assertEqual(next(x for x in frozen["manifest"]["families"]
-                              if x["family"]=="spot_book")["stato"],"RECENTE")
+                              if x["family"]==family)["stato"],"RECENTE")
         dossier={"schema":3,"kraken_istantanea_utc":source["rilevazione_utc"],
                  "fotografia_portafoglio_sha256":wallet_sha,"sample":"synthetic"}
         docs={"portafoglio.json":wallet,"ultima_rilevazione.json":source,
               "dossier_multifonte.json":{}}
         def build(snapshot,**kwargs):
             self.assertEqual(snapshot,source)
+            if family=="market_catalog":self.assertEqual(kwargs.get("asset_pairs"),sample["pairs"])
+            else:self.assertNotIn("asset_pairs",kwargs)
+            if family=="fundamentals":self.assertEqual(kwargs["previous_dossier_override"]["evidenze_economiche"],sample)
             docs["dossier_multifonte.json"]=dossier
             return {"stato":"PRONTO_PER_ESAME_GPT_CON_LIMITI",
                     "stato_fonti_mercato":"VERIFICATA",
                     "idoneita_analisi_patrimoniale":"IDONEA"}
-        watch=[base]
+        watch=[base+dt.timedelta(seconds=301) if expired_before else base]
         genuine_instant=k27.instant
         def clock(value=None):
             return watch[0] if value is None else genuine_instant(value)
@@ -439,13 +457,25 @@ class ExportCommitRaceTests(unittest.TestCase):
              mock.patch.object(bridge,"read_context",side_effect=self._read_at(watch)), \
              mock.patch.object(exchange,"_publish_export_file",side_effect=publishing):
             outcome=store.process_queue(k27.real_dossier_producer,now=base,limit=1)
-        self.assertEqual(outcome,[(uid,"PARZIALE_LOCALE")])
+        state="PARZIALE_LOCALE" if used else "PRONTO_LOCALE"
+        self.assertEqual(outcome,[(uid,state)])
         exports=[p.name for p in self.folder.iterdir() if p.is_file()]
-        self.assertFalse(any(index.INDEX.fullmatch(name) for name in exports))
+        self.assertEqual(any(index.INDEX.fullmatch(name) for name in exports),not used)
         row=store.dossier_status(uid)[0]
-        self.assertIn("ExportGateRejected",row["publication_state"])
+        quality=json.loads(row["quality_json"])
+        self.assertEqual(oid in quality["observations_consumed"],used)
+        self.assertEqual(family in quality["periodic_inputs_used"],used)
+        self.assertEqual(family in quality["archive_only_families"],not used)
+        if used:
+            self.assertIn("ExportGateRejected",row["publication_state"])
+            self.assertIn("FONTE_SCADUTA_AL_COMMIT:"+family,quality["lacune"])
+            self.assertEqual(quality["idoneita"],"NON_IDONEA_FONTE_SCADUTA")
+        else:
+            self.assertEqual(row["publication_state"],"PRONTO_PER_FOLDERSYNC")
+            if expired_before:self.assertEqual(quality["periodic_inventory_at_consumption"][family]["stato"],"SCADUTO_AL_CONSUMO")
         self.assertIsNotNone(freeze.get(store,uid))
-        self.assertEqual(store.status()["dossiers"]["PARZIALE_LOCALE"],1)
+        self.assertEqual(store.status()["dossiers"][state],1)
+        self.assertEqual(store.latest(family)["sha256"],digest)
 
     def test_local_publication_index_is_authoritative_without_fallback(self):
         def publish(bundle):

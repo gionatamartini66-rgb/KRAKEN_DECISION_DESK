@@ -378,6 +378,23 @@ def render_status(store):
         for r in scan["payload"].get("shortlist",[]):
             out.append("<li>"+esc(r.get("token"))+" · "+esc(r.get("pair"))+" · "+esc(r.get("categoria"))+"</li>")
         out.append("</ul>")
+    four=store.latest("portfolio_4tf",observed_only=True)
+    if four:
+        data=four["payload"]; selection=data.get("selezione_scanner") or {}
+        out.append("<h2>Quattro timeframe: patrimonio e candidati</h2><p>Campione archiviato UTC: "+esc(four["observed_at"])+
+                   "; selezione scanner UTC: "+esc(selection.get("osservato_utc"))+
+                   ". Stati alla raccolta, non prova di attualità economica. "+
+                   "<a href='/monitor/storico?family=portfolio_4tf'>Storico integrale 4TF</a></p>")
+        out.append("<table><tr><th>Ambito</th><th>Asset / coppia</th><th>15m</th><th>1H</th><th>4H</th><th>1D</th></tr>")
+        for group,label in (("posizioni","Patrimonio"),("candidati","Candidato scanner")):
+            for row in data.get(group,[]):
+                frames=row.get("timeframe",{})
+                out.append("<tr><td>"+esc(label)+"</td><td>"+esc(row.get("token"))+" / "+esc(row.get("coppia"))+"</td>")
+                for tf in ("15m","1H","4H","1D"):
+                    frame=frames.get(tf,{})
+                    out.append("<td>"+esc(frame.get("stato","NON_DISPONIBILE"))+" · "+esc(frame.get("chiusura_utc","N/D"))+"</td>")
+                out.append("</tr>")
+        out.append("</table>")
     for key in ("storage_warning","energy_warning","handoff_error","last_error"):
         if s["service"].get(key):out.append("<p>"+esc(s["service"][key])+"</p>")
     out.append("<p><a href='/monitor/storico'>Stato e dati archiviati JSON</a></p>")

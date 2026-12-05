@@ -393,7 +393,8 @@ class Store:
                 if name in visited or name not in by_name:
                     return
                 visited.add(name)
-                for dep in SPECS.get(name,{}).get("dependencies",()):
+                spec=SPECS.get(name,{})
+                for dep in spec.get("dependencies",())+spec.get("optional_ordering_dependencies",()):
                     visit(dep)
                 ordered.append(by_name[name])
             for name,_,_ in rows:
@@ -930,12 +931,14 @@ def _real_dossier_producer(store, request_id, now):
     # Consume only immutable, TTL-checked family observations selected when
     # this request was frozen. Later scheduler activity cannot change inputs.
     inputs=frozen_archive.family_inputs(store,frozen,consumed_at)
-    # Freeze-time RECENTE is historical, not a TTL extension. Mark every
-    # formerly fresh family that expired before actual consumption.
-    was_recent={row["family"] for row in frozen["manifest"]["families"]
-                if row["stato"]=="RECENTE"}
-    expired_consumed=sorted(fam for fam in was_recent
-                            if inputs.get(fam,{}).get("stato")!="RECENTE")
+    # The manifest is an inventory, not the set of actual dependencies.
+    # Catalog is a necessary input when pinned at freeze; if it expires before
+    # consumption retain the original failure (no silent replacement).
+    # Optional historical seeds count only if actually passed to the producer.
+    required_at_freeze={row["family"] for row in frozen["manifest"]["families"]
+                        if row["stato"]=="RECENTE" and row["family"]=="market_catalog"}
+    used_families=set(required_at_freeze)
+    used_roles={}
     catalog=inputs.get("market_catalog") or {}
     asset_pairs=((catalog.get("osservazione") or {}).get("pairs")
                  if catalog.get("stato")=="RECENTE" else None)
@@ -945,10 +948,11 @@ def _real_dossier_producer(store, request_id, now):
     used_ids=[frozen["source_observation_id"]]
     if catalog.get("stato")=="RECENTE":
         used_ids.append(catalog["observation_id"])
+        used_roles["market_catalog"]="CATALOGO_VERIFICATO"
     # Keep the archived dossier's acquisition sequence authoritative when
     # available. Periodic samples remain a fallback for missing families;
     # they are not allowed to rewind an already advanced dossier cursor.
-    def newer_sample(family,key):
+    def newer_sample(name,family,key):
         if family.get("stato")!="RECENTE":return
         from scripts.kdd27_families import stamped
         sample=family.get("osservazione")
@@ -958,13 +962,32 @@ def _real_dossier_producer(store, request_id, now):
         if isinstance(sample,dict) and (key not in previous_dossier or (new_time and old_time and new_time>old_time)):
             previous_dossier[key]=sample
             used_ids.append(family["observation_id"])
-    newer_sample(economic,"evidenze_economiche")
-    newer_sample(network,"evidenze_rete_defi")
+            used_families.add(name)
+            used_roles[name]="SEME_STORICO_RIVALIDATO_DAL_PRODUTTORE"
+    newer_sample("fundamentals",economic,"evidenze_economiche")
+    newer_sample("network_defi",network,"evidenze_rete_defi")
     cached_artifact=frozen_archive.recent_artifact(store,frozen,instant(),CACHE_SECONDS)
     reused_from=None
     if cached_artifact:
+        cached_status=cached_artifact["status"]
+        contract=cached_status.get("periodic_inputs_used")
+        pinned={r["family"]:r for r in frozen["manifest"]["families"]}
+        if (not isinstance(contract,dict) or
+                any(name not in ("market_catalog","fundamentals","network_defi")
+                    or not isinstance(row,dict) or name not in pinned
+                    or row.get("observation_id")!=pinned[name].get("observation_id")
+                    or row.get("sha256")!=pinned[name].get("sha256")
+                    for name,row in contract.items()) or
+                not required_at_freeze.issubset(contract)):
+            cached_artifact=None
+    if cached_artifact:
         dossier=cached_artifact["dossier"]
         quality=cached_artifact["status"]
+        contract=quality["periodic_inputs_used"]
+        used_families=set(contract)
+        used_ids=[frozen["source_observation_id"]]+[r["observation_id"] for r in contract.values()
+                                                   if r.get("observation_id")]
+        used_roles={name:row["role"] for name,row in contract.items()}
         with store.connection() as c:
             old=c.execute("SELECT request_id FROM dossier_requests WHERE"
                           " dossier_sha=? AND status IN"
@@ -987,12 +1010,18 @@ def _real_dossier_producer(store, request_id, now):
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
         quality["observations_consumed"]=used_ids
+        pinned={r["family"]:r for r in frozen["manifest"]["families"]}
+        quality["periodic_inputs_used"]={name:{"observation_id":pinned[name]["observation_id"],
+                 "sha256":pinned[name]["sha256"],"role":used_roles[name]}
+                 for name in sorted(used_roles)}
         quality["snapshot_id"]=frozen["snapshot_id"]
         dossier=desk.load("dossier_multifonte.json",{})
         if not isinstance(dossier,dict) or not dossier.get("kraken_istantanea_utc"):
             raise ValueError("DOSSIER_NON_PRODOTTO")
         dossier_digest=frozen_archive.persist_artifact(store,frozen,dossier,quality)
 
+    expired_consumed=sorted(fam for fam in used_families
+                            if inputs.get(fam,{}).get("stato")!="RECENTE")
     completeness=(quality.get("stato_fonti_mercato")
                   if isinstance(quality,dict) else "NON_VERIFICABILE")
     eligible=(quality.get("idoneita_analisi_patrimoniale")
@@ -1032,7 +1061,7 @@ def _real_dossier_producer(store, request_id, now):
     publication_checked_at=instant()
     publication_age=(publication_checked_at-instant_source).total_seconds()
     before_publish=frozen_archive.family_inputs(store,frozen,publication_checked_at)
-    expired_before_publish=sorted(fam for fam in was_recent
+    expired_before_publish=sorted(fam for fam in used_families
                                  if before_publish.get(fam,{}).get("stato")!="RECENTE")
     for family in expired_before_publish:
         label="FONTE_SCADUTA_ALLA_PUBBLICAZIONE:"+family
@@ -1046,6 +1075,7 @@ def _real_dossier_producer(store, request_id, now):
                 and dossier_same and not expired_before_publish
                 and not expired_consumed
                 and 0<=publication_age<=SNAPSHOT_MAX_AGE_SECONDS)
+    expired_at_commit=[]
     if can_export:
         try:
             def frozen_export_gate(bundle,dossier_name,dossier_raw,index_name,index_raw):
@@ -1080,9 +1110,10 @@ def _real_dossier_producer(store, request_id, now):
                 if not 0<=source_age<=SNAPSHOT_MAX_AGE_SECONDS:
                     raise bridge.BridgeError("KDD27_FOTOGRAFIA_SCADUTA_AL_COMMIT")
                 current=frozen_archive.family_inputs(store,verified,tick)
-                invalid=[family for family in was_recent
+                invalid=[family for family in used_families
                          if current.get(family,{}).get("stato")!="RECENTE"]
                 if invalid:
+                    expired_at_commit.extend(invalid)
                     raise bridge.BridgeError("KDD27_FONTE_SCADUTA_AL_COMMIT")
                 if (desk.fotografia_portafoglio_sha256(
                        desk.load("portafoglio.json",{}))!=wallet_sha
@@ -1106,8 +1137,9 @@ def _real_dossier_producer(store, request_id, now):
             finished_at=instant()
             end_age=(finished_at-instant_source).total_seconds()
             end_sources=frozen_archive.family_inputs(store,frozen,finished_at)
-            end_expired=sorted(fam for fam in was_recent
+            end_expired=sorted(fam for fam in used_families
                                if end_sources.get(fam,{}).get("stato")!="RECENTE")
+            expired_at_commit.extend(end_expired)
             if stable and 0<=end_age<=SNAPSHOT_MAX_AGE_SECONDS and not end_expired:
                 publication="PRONTO_PER_FOLDERSYNC"
             else:
@@ -1123,6 +1155,7 @@ def _real_dossier_producer(store, request_id, now):
             local_handoff=None
             publication="NON_PREPARATO_"+type(exc).__name__
             missing.append("HANDOFF_NON_PREPARATO:"+type(exc).__name__)
+            missing.extend("FONTE_SCADUTA_AL_COMMIT:"+family for family in sorted(set(expired_at_commit)))
     else:
         publication="NON_PREPARATO_DATI_NON_IDONEI"
         if publication_age>SNAPSHOT_MAX_AGE_SECONDS:
@@ -1133,7 +1166,7 @@ def _real_dossier_producer(store, request_id, now):
                   else "PARZIALE_LOCALE")
     # Source quality is evaluated at THIS request's actual consumption
     # point; a formerly verified producer result cannot extend expired TTLs.
-    valid_at_consumption=(not expired_consumed and not expired_before_publish)
+    valid_at_consumption=(not expired_consumed and not expired_before_publish and not expired_at_commit)
     idoneita_consumer=("NON_IDONEA_FOTOGRAFIA_SCADUTA"
                        if not 0<=publication_age<=SNAPSHOT_MAX_AGE_SECONDS
                        else eligible if valid_at_consumption
@@ -1158,6 +1191,13 @@ def _real_dossier_producer(store, request_id, now):
                        "manifest_origin":frozen["manifest_sha256"],
                        "reused_artifact_from":reused_from,
                        "observations_consumed":used_ids,
+                       "periodic_inputs_used":quality.get("periodic_inputs_used",{}),
+                       "periodic_inputs_required":sorted(required_at_freeze),
+                       "archive_only_families":sorted(r["family"] for r in frozen["manifest"]["families"]
+                           if r.get("observation_id") and r["family"] not in used_families),
+                       "periodic_inventory_at_consumption":{r["family"]:{"stato":inputs.get(r["family"],{}).get("stato"),
+                           "observation_id":r.get("observation_id"),"osservato_utc":r.get("osservato_utc")}
+                           for r in frozen["manifest"]["families"]},
                        "richiesto_utc":iso(requested_at),
                        "consumato_utc":iso(consumed_at),
                        "controllato_pubblicazione_utc":iso(publication_checked_at),

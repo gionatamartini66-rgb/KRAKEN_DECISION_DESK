@@ -254,6 +254,7 @@ class AutonomyTests(unittest.TestCase):
         self.store.run_due(worker,now,reservation=lambda _:0)
         self.assertLess(names.index("market_catalog"),names.index("scanner"))
         self.assertLess(names.index("wallet_spot"),names.index("portfolio_4tf"))
+        self.assertLess(names.index("scanner"),names.index("portfolio_4tf"))
         before=self.store.status()["jobs"]
         self.store.run_due(worker,now+dt.timedelta(seconds=1),limit=1,
                            reservation=lambda _:0,extra_family="spot_book")
@@ -299,3 +300,81 @@ class AutonomyTests(unittest.TestCase):
         for name in ("kdd-monitor","kdd-web"):
             self.assertTrue((dest/name/"down").exists())
             self.assertTrue((dest/name/"run").stat().st_mode & 0o100)
+
+    def test_4tf_shared_queue_progression_churn_and_history(self):
+        from scripts.test_kdd_portfolio_4tf import candles,catalogue
+        import patrimonio_4tf
+        now=dt.datetime(2026,11,1,17,31,tzinfo=dt.timezone.utc)
+        self.insert("wallet_spot",{"wallet":{"posizioni":[{"token":"BTC"}]}},now)
+        self.insert("market_catalog",{"pairs":catalogue(["BTC","ETH","SOL"]),"tickers":{}},now)
+        short=[{"token":"BTC","pair_key":"PAIRBTC"},{"token":"ETH","pair_key":"PAIRETH"},
+               {"token":"SOL","pair_key":"PAIRSOL"},{"token":"ALT","pair_key":"PAIRBTC"}]
+        self.insert("scanner",{"shortlist":short},now)
+        calls=[]
+        def fetch(endpoint,**kw):
+            self.assertEqual(endpoint,"OHLC")
+            calls.append((kw["pair"],kw["interval"]))
+            label={15:"15m",60:"1h",240:"4h",1440:"1d"}[kw["interval"]]
+            return {kw["pair"]:candles(label,now=now),"last":0}
+        def cycle(i,cap):
+            at=now+dt.timedelta(seconds=i)
+            out=families.collect(self.store,"portfolio_4tf",at,overrides={"kraken":fetch,"max_calls":cap})
+            payload=out["payload"]
+            ident=self.insert("portfolio_4tf",payload,at)
+            with self.store.connection() as c:
+                c.execute("INSERT OR REPLACE INTO cursors VALUES(?,?,?)",
+                          ("portfolio_4tf",core.encode(out["cursor"]).decode(),core.iso(at)))
+            return payload,ident
+        with mock.patch.object(patrimonio_4tf.time,"sleep"):
+            for i in range(1,7):
+                payload,ident=cycle(i,2)
+                self.assertEqual(len(payload["posizioni"]),1)
+                self.assertEqual(len(payload["candidati"]),4)
+                self.assertEqual(payload["candidati"][-1]["stato"],"COPPIA_NON_VERIFICATA")
+                self.assertEqual(payload["posizioni"][0]["timeframe"],payload["candidati"][0]["timeframe"])
+            self.assertEqual(len(calls),12)
+            self.assertEqual(len(set(calls)),12)
+            self.assertEqual(payload["copertura_periodica"]["aggiornati"],12)
+            original=payload["candidati"][1]["timeframe"]["1H"]["rilevazione_utc"]
+            # ETH exits; its immutable old sample remains readable.
+            self.insert("scanner",{"shortlist":[short[0],short[2]]},now+dt.timedelta(seconds=7))
+            out,_=cycle(8,2)
+            self.assertNotIn("ETH",[r["token"] for r in out["candidati"]])
+            with self.store.connection() as c:
+                self.assertIsNotNone(c.execute("SELECT 1 FROM observations WHERE observation_id=?",(ident,)).fetchone())
+            # Re-entry while closes are still valid: retrieve exact archived series, no new OHLC.
+            self.insert("scanner",{"shortlist":short[:3]},now+dt.timedelta(seconds=9))
+            out,_=cycle(10,2)
+            self.assertEqual(len(calls),12)
+            self.assertEqual(out["candidati"][1]["timeframe"]["1H"]["rilevazione_utc"],original)
+            self.assertEqual(out["candidati"][1]["stato"],"COMPLETO")
+            from scripts import kdd27_service as svc
+            page=svc.render_status(self.store)
+            self.assertIn("Candidato scanner",page)
+            self.assertIn("ETH",page)
+            self.assertIn("Stati alla raccolta",page)
+
+    def test_4tf_reuses_verified_scanner_hour_without_new_request(self):
+        from scripts.test_kdd_portfolio_4tf import candles,catalogue
+        import patrimonio_4tf,ricerca_setup,mercati_spot,grafico_4h
+        now=dt.datetime(2026,11,1,17,31,tzinfo=dt.timezone.utc)
+        self.insert("wallet_spot",{"wallet":{"posizioni":[{"token":"ETH"}]}},now)
+        self.insert("market_catalog",{"pairs":catalogue(["ETH"]),"tickers":{}},now)
+        calls=[]
+        def fetch(endpoint,**kw):
+            self.assertEqual(endpoint,"OHLC")
+            calls.append((kw["pair"],kw["interval"]))
+            label={15:"15m",60:"1h",240:"4h",1440:"1d"}[kw["interval"]]
+            return {kw["pair"]:candles(label,now=now),"last":0}
+        def scan(markets,conf,f,at,**kwargs):
+            f("OHLC",pair="PAIRETH",interval=60)
+            return [{"token":"ETH","pair_key":"PAIRETH"}],{"ciclo":1},{}
+        with mock.patch.object(ricerca_setup,"scan",side_effect=scan),mock.patch.object(mercati_spot,"assemble",return_value=({},{})),mock.patch.object(patrimonio_4tf.time,"sleep"):
+            s=families.collect(self.store,"scanner",now,overrides={"kraken":fetch})
+            self.assertIn("PAIRETH",s["payload"]["ohlc_1h_verificato"])
+            self.insert("scanner",s["payload"],now)
+            p=families.collect(self.store,"portfolio_4tf",now+dt.timedelta(seconds=1),overrides={"kraken":fetch})["payload"]
+        self.assertEqual(calls.count(("PAIRETH",60)),1)
+        self.assertEqual(len(calls),4)
+        self.assertEqual(p["posizioni"][0]["timeframe"],p["candidati"][0]["timeframe"])
+        self.assertEqual(p["candidati"][0]["timeframe"]["1H"]["rilevazione_utc"],s["payload"]["ohlc_1h_verificato"]["PAIRETH"]["rilevazione_utc"])

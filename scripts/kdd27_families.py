@@ -56,6 +56,11 @@ SPECS = OrderedDict((name,dict(
 )) for name,a,b,ttl,calls,dependencies in _FAMILIES)
 
 
+# When both jobs are due, scan before 4TF. Scanner is optional input:
+# absence or expiry never prevents observing the existing holdings.
+SPECS["portfolio_4tf"]["optional_ordering_dependencies"]=("scanner",)
+
+
 class MissingSource(RuntimeError):
     """Required source absent/stale; never fabricate a zero observation."""
 
@@ -104,6 +109,54 @@ class BoundCalls:
 
 def _clock(now):
     return now.astimezone(UTC)
+
+
+def _periodic_4tf_cache(store,previous,cursor,now,active_keys):
+    """Reuse exact immutable archived frames, even after a candidate leaves.
+    Cursor contains references only; observations remain intact indefinitely.
+    A cached series is never marked current here; the OHLC reader revalidates it.
+    """
+    import json,zlib
+    from scripts import kdd27_runtime as rt
+    refs=dict((cursor or {}).get("frame_refs") or {})
+    if previous:
+        for row in previous["payload"].get("posizioni",[])+previous["payload"].get("candidati",[]):
+            for label,frame in row.get("timeframe",{}).items():
+                if frame.get("stato")!="AGGIORNATO" or not row.get("pair_key"):continue
+                key=row["pair_key"]+"|"+label
+                old=refs.get(key,{})
+                if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc",""))>(old.get("close",""),old.get("observed","")) or key not in refs:
+                    refs[key]={"id":previous["observation_id"],"sha256":previous["sha256"],
+                               "close":frame.get("chiusura_utc"),"observed":frame.get("rilevazione_utc")}
+    refs={key:ref for key,ref in refs.items() if isinstance(ref,dict)
+          and stamped(ref.get("close")) is not None
+          and -120<=(now-stamped(ref["close"])).total_seconds()<=172800}
+    frames={}; loaded={}
+    if previous:
+        loaded[previous["observation_id"]]={(row.get("pair_key"),label):frame
+            for row in previous["payload"].get("posizioni",[])+previous["payload"].get("candidati",[])
+            for label,frame in row.get("timeframe",{}).items() if frame.get("stato")=="AGGIORNATO"}
+    with store.connection() as c:
+        for key,ref in refs.items():
+            pair,label=key.rsplit("|",1)
+            if pair not in active_keys:continue
+            oid=ref["id"]
+            if oid not in loaded:
+                row=c.execute("SELECT family,sha256,payload_z,state FROM observations WHERE observation_id=?",(oid,)).fetchone()
+                if not row or row[0]!="portfolio_4tf" or row[1]!=ref["sha256"] or row[3]!="OSSERVATO":
+                    raise ValueError("4TF_ARCHIVE_REFERENCE_INVALID")
+                raw=zlib.decompress(row[2])
+                if rt.sha(raw)!=row[1]:raise ValueError("4TF_ARCHIVE_DIGEST_INVALID")
+                payload=json.loads(raw);loaded[oid]={}
+                for entry in payload.get("posizioni",[])+payload.get("candidati",[]):
+                    for tf,frame in entry.get("timeframe",{}).items():
+                        if frame.get("stato")=="AGGIORNATO":
+                            loaded[oid][(entry.get("pair_key"),tf)]=frame
+            frame=loaded[oid].get((pair,label))
+            if not frame or frame.get("chiusura_utc")!=ref["close"]:
+                raise ValueError("4TF_ARCHIVE_FRAME_INVALID")
+            frames[(pair,label)]=frame
+    return frames,refs
 
 
 def collect(store, family, now=None, *, overrides=None):
@@ -206,10 +259,32 @@ def collect(store, family, now=None, *, overrides=None):
         if not previous:
             old=store.latest("scanner",observed_only=True)
             previous=(old["payload"].get("ricerca") if old else None)
-        chosen,report,_=ricerca_setup.scan(markets,conf,count,now.timestamp(),
+        import serve,patrimonio_4tf,grafico_4h
+        try: native=serve.spot_catalog(lambda _:catalog["pairs"])
+        except (ValueError,TypeError,RuntimeError,KeyError,OSError):native={}
+        captured={}
+        def scanner_fetch(endpoint,**params):
+            raw=count(endpoint,**params)
+            meta=native.get(params.get("pair"))
+            if endpoint=="OHLC" and params.get("interval")==60 and meta:
+                try:
+                    acquired=now if "kraken" in overrides else desk.NOW()
+                    checked=serve.checked_spot_ohlc(raw,meta)
+                    data=grafico_4h.data_from_kraken_ohlc(checked,"1h",now=acquired,
+                          pair=meta["pair"],token=meta["base"],pair_key=meta["pair_key"])
+                    frame=patrimonio_4tf.analyze_frame(data,acquired)
+                    if frame.get("stato")=="AGGIORNATO":captured[meta["pair_key"]]=frame
+                except (ValueError,TypeError,RuntimeError,KeyError,ArithmeticError,OSError):pass
+            return raw
+        chosen,report,_=ricerca_setup.scan(markets,conf,scanner_fetch,now.timestamp(),
                                   max_requests=min(spec["producer_budget_calls"],overrides.get("max_calls",spec["producer_budget_calls"])),
                                   previous=previous)
+        for row in chosen:
+            meta=native.get(row.get("pair_key"))
+            if meta and multi.canonical_base(meta["base"])==multi.canonical_base(row.get("token")):
+                row.update(pair=meta["pair"],quote=meta["quote"])
         result={"shortlist":chosen,"ricerca":report,
+                "ohlc_1h_verificato":{r["pair_key"]:captured[r["pair_key"]] for r in chosen if r.get("pair_key") in captured},
                 "copertura":report.get("copertura_progressiva_pct"),
                 "universo_ammissibile":report.get("universo_ammissibile")}
         cursor=report
@@ -219,13 +294,38 @@ def collect(store, family, now=None, *, overrides=None):
         portfolio=deps["wallet_spot"]["wallet"]
         previous=store.latest("portfolio_4tf",observed_only=True)
         old=(previous or {}).get("payload")
-        rotation=(store.get_cursor("portfolio_4tf") or {}).get("rotation",0)
+        import serve
+        prior_cursor=store.get_cursor("portfolio_4tf") or {}
+        scanner=store.latest("scanner",observed_only=True)
+        scanner_payload=(scanner or {}).get("payload",{})
+        candidates=scanner_payload.get("shortlist",[])
+        scan_time=stamped((scanner or {}).get("observed_at"))
+        if scan_time is None or (now-scan_time).total_seconds()<-120:
+            candidates=[];scanner_payload={}
+        try: native=serve.spot_catalog(lambda _:catalog["pairs"])
+        except (ValueError,TypeError,RuntimeError,KeyError,OSError):native={}
+        keys={r.get("pair_key") for r in candidates if isinstance(r,dict)}
+        for row in portfolio.get("posizioni",[]):
+            if isinstance(row,dict) and isinstance(row.get("token"),str):
+                meta,_,_=patrimonio_4tf.select_pair(row["token"],native)
+                if meta:keys.add(meta["pair_key"])
+        archived,refs=_periodic_4tf_cache(store,previous,prior_cursor,now,keys)
+        for key,frame in scanner_payload.get("ohlc_1h_verificato",{}).items():
+            before=archived.get((key,"1H"),{})
+            if key in keys and (frame.get("chiusura_utc",""),frame.get("rilevazione_utc",""))>(before.get("chiusura_utc",""),before.get("rilevazione_utc","")):
+                archived[(key,"1H")]=frame
         result=patrimonio_4tf.collect(
-            portfolio, {"rilevazione_utc":now.isoformat()},
-            asset_pairs=catalog["pairs"],fetch=count,
-            now=now,max_queries=min(spec["producer_budget_calls"],overrides.get("max_calls",spec["producer_budget_calls"])),previous=old,
-            rotation=rotation,periodic=True,frame_rotation=(store.get_cursor("portfolio_4tf") or {}).get("frame_rotation",0))
-        cursor={"rotation":result.get("prossima_rotazione",0),"frame_rotation":result.get("prossimo_frame",0)}
+            portfolio, {"rilevazione_utc":catalog.get("ticker_osservato_utc",now.isoformat())},
+            asset_pairs=catalog["pairs"],fetch=count,now=now,max_queries=count.ceiling,
+            previous=old,periodic=True,candidates=candidates,
+            pending=prior_cursor.get("pending"),archived_frames=archived,
+            observed_clock=None if "kraken" in overrides else desk.NOW)
+        result["selezione_scanner"]={"observation_id":(scanner or {}).get("observation_id"),
+            "osservato_utc":(scanner or {}).get("observed_at"),
+            "stato":"NON_DISPONIBILE" if not scan_time else ("RECENTE" if 0<=(now-scan_time).total_seconds()<=SPECS["scanner"]["ttl_s"] else "SELEZIONE_STORICA"),
+            "limite":"Identità da esaminare; nessuna attestazione di opportunità attuale"}
+        cursor={"pending":result.get("prossima_coda",[]),"frame_refs":refs}
+        if "kraken" not in overrides:now=desk.NOW()
     elif family in ("spot_book","spot_trades"):
         import serve,patrimonio_4tf,flusso_spot
         cat=deps["market_catalog"]["pairs"]
