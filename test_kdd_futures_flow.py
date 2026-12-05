@@ -711,7 +711,7 @@ class FuturesAccountEconomicsTests(unittest.TestCase):
         kw=dict(origin_eur=2000,spot_exposure=1000,available_eur=1000,futures_signed_base=0,mark_usd=100,
             usd_to_eur=1,price_path_usd=[110],book={"asks":[[100,100]],"bids":[[100,100]]},
             fee_rate=0,funding_hourly=1,horizon_hours=1,margin_class="A",collateral_usd=1000,
-            collateral_change_usd=0,margin_mode="cross",other_maintenance_usd=0)
+            collateral_change_usd=0,margin_mode="cross",other_maintenance_usd=0,other_initial_usd=0)
         result=self.fe.compare_scenarios(**kw,scenarios={"mantieni":{},"riduci":{"delta_spot_eur":-500},"short":{"delta_futures_base":-5},"long":{"delta_futures_base":5}})
         rows={r["nome"]:r for r in result["scenari"]}
         self.assertEqual({r["capitale_originario_eur"] for r in rows.values()},{"2000"})
@@ -723,6 +723,21 @@ class FuturesAccountEconomicsTests(unittest.TestCase):
         r=self.fe.compare_scenarios(**kw,scenarios={"long":{"delta_futures_base":10}})["scenari"][0]
         self.assertEqual(r["stato"],"INSUFFICIENZA_MARGINE_SIMULATA")
         self.assertIsNone(r["patrimonio_finale_eur"])
+    def test_ticker_clock_and_distinct_other_margins(self):
+        raw=self.catalog()
+        first=raw["righe"][0]["ticker"]
+        self.assertEqual(first["ultimo_trade_utc"],self.now.isoformat())
+        first["acquisito_utc"]=(self.now+dt.timedelta(seconds=30)).isoformat()
+        view=self.fe.markets_at_read(raw,self.now+dt.timedelta(seconds=901))
+        self.assertEqual(view["righe"][0]["ticker_stato"],"STORICO")
+        kw=dict(origin_eur=2000,spot_exposure=1000,available_eur=1000,futures_signed_base=0,
+            mark_usd=100,usd_to_eur=1,price_path_usd=[100],book={"asks":[[100,100]],"bids":[[100,100]]},
+            fee_rate=0,funding_hourly=0,horizon_hours=1,margin_class="A",collateral_usd=150,
+            collateral_change_usd=0,margin_mode="cross",other_maintenance_usd=20,
+            scenarios={"long":{"delta_futures_base":10}})
+        self.assertEqual(self.fe.compare_scenarios(**kw)["scenari"][0]["stato"],"RISCHIO_NON_CALCOLABILE")
+        self.assertEqual(self.fe.compare_scenarios(**kw,other_initial_usd=80)["scenari"][0]["stato"],"MARGINE_INIZIALE_INSUFFICIENTE")
+
     def test_distinct_monitor_permission(self):
         from scripts import kdd27_runtime as rt, kdd27_service as svc
         import tempfile

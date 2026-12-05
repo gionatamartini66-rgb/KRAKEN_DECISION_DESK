@@ -521,7 +521,8 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
             catalogue=call("instruments")
             cat_time=_server_time(catalogue,_moment(clock()))
         tickers=call("tickers")
-        tick_time=_server_time(tickers,_moment(clock()))
+        tick_received=_moment(clock())
+        tick_time=_server_time(tickers,tick_received)
         if not _fresh(cat_time,_moment(clock())):
             raise ValueError("catalogo scaduto")
         if not isinstance(catalogue.get("instruments"),list) or not isinstance(tickers.get("tickers"),list):
@@ -530,7 +531,7 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
         result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
         return result
     from kdd_futures_economics import contract_catalog
-    result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time)
+    result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time,acquired_ticker=tick_received)
     if include_catalog:
         result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
         result["catalog_riusato"]=reused

@@ -29,10 +29,13 @@ def _stamp(value, now, ttl=900):
     age = (moment(now)-moment(value)).total_seconds()
     return "RECENTE" if -5 <= age <= ttl else "STORICO" if age > ttl else "NON_VERIFICATO"
 
-def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker):
+def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, acquired_ticker=None):
     """Same public responses as KDD-16/#97; identity per contract, not per token.
     Does not assert personal eligibility or turn international margin levels into EEA rules.
     """
+    received = moment(acquired_ticker if acquired_ticker is not None else observed_ticker)
+    if moment(observed_ticker) > received + dt.timedelta(seconds=5):
+        raise ValueError("ticker successivo alla ricezione")
     raw = catalogue.get("instruments", [])
     ticker_rows = tickers.get("tickers", [])
     counts = Counter(r.get("symbol") for r in raw if isinstance(r,dict))
@@ -79,6 +82,8 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker):
                 if last>moment(observed_ticker): raise ValueError("ticker futuro")
                 row["ticker"]={"mark_usd":s(n(t["markPrice"],positive=True)),
                     "index_usd":s(n(t["indexPrice"],positive=True)), "osservato_utc":moment(observed_ticker).isoformat(),
+                    "ticker_server_utc":moment(observed_ticker).isoformat(),
+                    "ultimo_trade_utc":last.isoformat(), "acquisito_utc":received.isoformat(),
                     "funding_assoluto_orario":s(n(t["fundingRate"])) if kind=="PERPETUAL" and t.get("fundingRate") is not None else None,
                     "funding_previsto_assoluto_orario":s(n(t["fundingRatePrediction"])) if kind=="PERPETUAL" and t.get("fundingRatePrediction") is not None else None,
                     "funding_relativo_orario":s(n(t["relativeFundingRate"])) if kind=="PERPETUAL" and t.get("relativeFundingRate") is not None else None}
@@ -101,7 +106,13 @@ def markets_at_read(source, now):
             cat=_stamp(r["catalogo_utc"],now)
             tick=r.get("ticker")
             ts=_stamp(tick["osservato_utc"],now) if tick else "NON_ACQUISITO"
-            if tick: n(tick["mark_usd"],positive=True); n(tick["index_usd"],positive=True)
+            if tick:
+                n(tick["mark_usd"],positive=True); n(tick["index_usd"],positive=True)
+                if "ticker_server_utc" in tick:
+                    server=moment(tick["ticker_server_utc"]); received=moment(tick["acquisito_utc"])
+                    if (server!=moment(tick["osservato_utc"]) or moment(tick["ultimo_trade_utc"])>server
+                            or server>received+dt.timedelta(seconds=5) or received>moment(now)+dt.timedelta(seconds=5)):
+                        raise ValueError("orologi ticker incoerenti")
             n(r["contract_size"],positive=True)
             rows.append({**r,"catalogo_stato":cat,"ticker_stato":ts})
         except (ValueError,KeyError,TypeError,ArithmeticError):
@@ -198,7 +209,7 @@ def portfolio_view(spot_values_eur, account, markets, *, usd_to_eur=None, topolo
 def compare_scenarios(*, origin_eur, spot_exposure, available_eur, futures_signed_base, mark_usd,
                       usd_to_eur, price_path_usd, scenarios, book, fee_rate, funding_hourly,
                       horizon_hours, margin_class, collateral_usd, collateral_change_usd,
-                      margin_mode, isolated_margin_usd=None, other_maintenance_usd=None):
+                      margin_mode, isolated_margin_usd=None, other_maintenance_usd=None, other_initial_usd=None):
     """Single-contract deterministic comparison on same origin, conditional assumptions.
     Price path is explicit (no inference of fill or realized P&L).
     Does not extrapolate past margin insufficiency; liquidation outcome stays unknown.
@@ -232,11 +243,12 @@ def compare_scenarios(*, origin_eur, spot_exposure, available_eur, futures_signe
         eq=collateral+transfer/fx-cost
         isolated=n(isolated_margin_usd,nonnegative=True) if isolated_margin_usd is not None else None
         other=n(other_maintenance_usd,nonnegative=True) if other_maintenance_usd is not None else None
-        # Reject aggregate margin guesses with an incomplete other-position picture.
-        if other is None or (margin_mode=="isolated" and isolated is None):
+        # A known zero maintenance alone is insufficient to attest open-order IM.
+        other_im=n(other_initial_usd,nonnegative=True) if other_initial_usd is not None else None
+        if other is None or other_im is None or other_im<other or (margin_mode=="isolated" and isolated is None):
             results.append({"nome":name,"stato":"RISCHIO_NON_CALCOLABILE"}); continue
         cap=eq if margin_mode=="cross" else min(eq,isolated+transfer/fx-cost)
-        if cap < initial or eq < initial+other:
+        if cap < initial or eq < initial+other_im:
             results.append({"nome":name,"stato":"MARGINE_INIZIALE_INSUFFICIENTE"}); continue
         breach=None
         for i,p in enumerate(path,1):
@@ -250,7 +262,8 @@ def compare_scenarios(*, origin_eur, spot_exposure, available_eur, futures_signe
                 breach=i; break
         base={"nome":name,"capitale_originario_eur":s(origin),"delta_spot_eur":s(ds),"quantita_futures_base":s(q),
               "esposizione_netta_iniziale_eur":s(spot+ds+q*mark*fx),"esposizione_lorda_iniziale_eur":s(spot+ds+abs(q)*mark*fx),
-              "margine_iniziale_usd":s(initial),"capitale_spot_residuo_eur":s(cash-ds-spot_cost-transfer),
+              "margine_iniziale_usd":s(initial),"margine_iniziale_altre_usd":s(other_im),
+              "margine_mantenimento_altre_usd":s(other),"capitale_spot_residuo_eur":s(cash-ds-spot_cost-transfer),
               "collaterale_trasferito_eur":s(transfer),"costi_spot_eur":s(spot_cost),"commissione_futures_usd":s(trading_fee),
               "slippage_vs_mark_usd":s(slippage),"leva_nozionale_su_margine":s(abs(q)*mark/initial) if initial else None}
         if breach is not None:
