@@ -1241,6 +1241,10 @@ class EconomicCircuitTests(unittest.TestCase):
             local.process_queue(lambda s,rid,unused: rt._real_economic_producer(s,rid,**kwargs),now=now[0])
             self.assertEqual(local.dossier_status(lid)[0]["publication_state"],"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO")
             self.assertIsNone(local.dossier_status(lid)[0]["handoff_file"])
+            local_view=rt.local_economic_context(local,lid,now=now[0])
+            self.assertEqual(local_view["publication_state"],"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO")
+            self.assertEqual(local_view["contesto_kdd"]["evidenze_mirate_alla_lettura"]["futures"]["conto"]["stato"],"RECENTE")
+            json.dumps(local_view,allow_nan=False)
             with self.assertRaises(bridge.BridgeError):
                 ex.export_economic_evidence(rt.read_economic_evidence(request_id=lid,root=local.root)["payload"],clock=lambda:now[0])
             with local.connection() as c:

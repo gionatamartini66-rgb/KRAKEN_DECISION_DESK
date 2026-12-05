@@ -887,6 +887,24 @@ def read_economic_evidence(*, digest=None, request_id=None, root=None):
     return {"payload":value,"sha256":stored,"observation_id":uid}
 
 
+def local_economic_context(store, request_id, *, now=None):
+    """Existing private archive consumer, never creates a Drive copy or starts a job."""
+    from scripts import kdd_drive_exchange as exchange
+    from scripts import kdd_bridge_g2 as bridge
+    rows=store.dossier_status(request_id)
+    if len(rows)!=1 or rows[0].get("request_kind")!="ECONOMIC":return None
+    row=rows[0]
+    item=read_economic_evidence(request_id=request_id,root=store.root)
+    if item is None:return None
+    if row.get("economic_sha")!=item["sha256"]:raise ValueError("Richiesta e archivio economico discordanti")
+    evidence=item["payload"];oid=evidence["snapshot_origine"]
+    origin=exchange._find_origins({oid})[oid]
+    return {"schema":"kdd_local_economic_context_v001","request_id":request_id,
+            "publication_state":row.get("publication_state"),"evidenze_sha256":item["sha256"],
+            "contesto_kdd":bridge.read_context(origin,now=instant(now),economic_evidence=evidence),
+            "limite":"Consultazione locale di osservazioni archiviate; nessuna nuova acquisizione o esportazione."}
+
+
 def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None,
                             futures_fetch=None, futures_request=None):
     import dossier_trade

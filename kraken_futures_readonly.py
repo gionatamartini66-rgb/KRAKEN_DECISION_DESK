@@ -412,7 +412,7 @@ def accounting_history(samples, now, *, since=None, until=None):
     for row in logs.values():
         asset=symbol(row["asset"].upper())
         if CONTRACT_SYMBOL.fullmatch(asset):link(row.get("execution"),asset)
-    events=[];executions=[];liquidations=set()
+    events=[];executions=[];liquidations=set();liquidation_unlinked=0
     def in_window(st):return (lo is None or lo<st) and st<=hi
     for key,row in sorted(logs.items()):
         st=moment(row["date"])
@@ -436,7 +436,9 @@ def accounting_history(samples, now, *, since=None, until=None):
             event["prezzo_trade"]=optional(row.get("trade_price"))
         events.append(event)
         if kind in LIQUIDATION_TYPES:
-            liquidations.add((event["execution_sha256"] or event["booking_sha256"] or "log:"+str(key),contract))
+            ident=event["execution_sha256"] or event["booking_sha256"]
+            if ident:liquidations.add((ident,contract))
+            else:liquidation_unlinked+=1
     for uid,row in sorted(fills.items()):
         st=moment(row["fillTime"])
         if not in_window(st):continue
@@ -456,11 +458,12 @@ def accounting_history(samples, now, *, since=None, until=None):
     # Liquidation count keyed by actual execution/booking; unknown contract
     # on the balance leg must not create another liquidation.
     liq_ids={uid for uid,_ in liquidations}
+    if liquidation_unlinked:gaps.append("LIQUIDAZIONI_SENZA_ID_UNIVOCO")
     return {"schema":HISTORY_SCHEMA,"stato":"CAMPIONE_CONTABILE" if events or executions else "NESSUNA_RIGA_OSSERVATA" if sources else "NON_ACQUISITO",
             "letto_utc":now.isoformat(),"da_utc":lo.isoformat() if lo else None,"fino_utc":hi.isoformat(),
             "fonti_sha256":sorted(set(sources)),"lacune":sorted(set(gaps+["COMPLETEZZA_STORICA_NON_ATTESTATA"])),
             "account_log_osservato":has_log,"eventi":events,"esecuzioni":sorted(executions,key=lambda x:(x["utc"],x["sha256"])),
-            "liquidazioni_osservate":len(liq_ids),"totali":_history_totals(events),
+            "liquidazioni_osservate":len(liq_ids),"righe_liquidazione_senza_id":liquidation_unlinked,"totali":_history_totals(events),
             "limite":"Importi nelle valute native; delta saldo gia include componenti. Nessun importo aggiunto al patrimonio osservato, nessuna attribuzione a proposta o P/L fiscale."}
 
 def accounting_at_read(raw, now):

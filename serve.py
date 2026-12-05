@@ -877,10 +877,10 @@ def with_controls(page: str, result: str = "") -> str:
             dossier_info += (' · Pubblicazione: ' +
                              html.escape(last_request.get('publication_state')
                                          or 'NON_VERIFICATA'))
-            if last_request.get("dossier_sha"):
+            if last_request.get("dossier_sha") or last_request.get("economic_sha"):
+                label="Apri evidenza economica locale" if last_request.get("economic_sha") else "Apri dossier storico conservato"
                 dossier_info += (" · <a href='/dossier/archivio?request_id=" +
-                    urllib.parse.quote(last_request["request_id"],safe="") +
-                    "'>Apri dossier storico conservato</a>")
+                    urllib.parse.quote(last_request["request_id"],safe="") + "'>"+label+"</a>")
             if last_request.get('quality_json'):
                 import json as _json
                 try:
@@ -1608,7 +1608,10 @@ class Handler(BaseHTTPRequestHandler):
                     r"[A-Za-z0-9._-]{1,80}",requested[0]):
                     self.send_error(400,"Identificativo dossier non valido")
                     return
-                artifact=frozen.artifact_for_request(k27.Store(),requested[0])
+                store=k27.Store()
+                rows=store.dossier_status(requested[0])
+                artifact=(k27.local_economic_context(store,requested[0]) if rows and rows[0].get("request_kind")=="ECONOMIC"
+                          else frozen.artifact_for_request(store,requested[0]))
                 if artifact is None:
                     self.send_error(404,"Dossier non disponibile")
                     return
