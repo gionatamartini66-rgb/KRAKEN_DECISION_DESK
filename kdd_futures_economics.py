@@ -391,6 +391,7 @@ def reconcile_assets(view, account, markets, topology):
         for row in w["saldi"]:
             q=n(row["quantity"])
             if not q:continue
+            if topology["tipo"]=="UNIFIED":raise ValueError("wallet aggiuntivo Unified non riconciliato")
             if w["tipo"]!="cashAccount":raise ValueError("wallet non Multi-M non valorizzabile")
             k=alias(row["asset"])
             if k not in prices:
@@ -401,7 +402,7 @@ def reconcile_assets(view, account, markets, topology):
             value=q*prices[k];holding+=value;physical[k]=physical.get(k,D(0))+value
     # In unified mode substitute the provider value for duplicate Spot assets,
     # retaining the non-overlapping Spot part. No addition of notional or PnL.
-    total=original+portfolio*fx+holding-overlap
+    total=original+portfolio*fx+holding-(balance*fx if topology["tipo"]=="UNIFIED" else D(0))
     bysym={x["contratto"]:x for x in markets["righe"]}
     positions={}
     for p in account["posizioni"]:
@@ -422,6 +423,8 @@ def reconcile_assets(view, account, markets, topology):
     return {"schema":"kdd_futures_reconciled_v001","stato":"CONDIZIONALE_TOPOLOGIA_ATTESTATA",
             "patrimonio_eur":s(total),"spot_eur":s(original),"futures_portfolio_eur":s(portfolio*fx),
             "holding_eur":s(holding),"sovrapposizione_eur":s(overlap),"usd_eur":s(fx),
+            "spot_per_asset_eur":{k:s(q*prices[k]) for k,q in spot.items() if q},
+            "saldo_flex_usd":s(balance),
             "topologia":topology,"posizioni":positions,"collaterale":active_assets,
             "fisico_non_spot_eur":{k:s(v) for k,v in physical.items()},
             "equity_margine_usd":s(equity),"collateral_value_usd":s(collateral),
@@ -519,6 +522,7 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
         spot_cost=n(spot_comparison["capitale_iniziale_eur"])-spot_after
         physical={k:n(v) for k,v in sp["allocazione_eur"].items()}
         physical.update({k:n(v) for k,v in sp["liquidita_eur"].items()})
+        spot_physical=dict(physical)
         for k,v in reconciled["fisico_non_spot_eur"].items():physical[k]=physical.get(k,D(0))+n(v)
         collateral_values={k:n(v["value_usd"]) for k,v in reconciled["collaterale"].items()}
         collateral_recognized={k:n(v["collateral_usd"]) for k,v in reconciled["collaterale"].items()}
@@ -528,9 +532,13 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
             # assets use documented SEE haircut as a conditional estimate.
             for k in set(collateral_values)|set(physical):
                 if k not in HAIRCUT:continue
-                before=collateral_values.get(k,D(0)); after=physical.get(k,D(0))/fx
+                before=collateral_values.get(k,D(0))
+                delta=(spot_physical.get(k,D(0))-n(reconciled["spot_per_asset_eur"].get(k,"0")))/fx
+                if before==0 and delta<0:continue
                 weight=(collateral_recognized[k]/before if before>0 else 1-HAIRCUT[k])
-                equity+=(after-before)*weight
+                after=before+delta
+                if after<0:raise ValueError("collaterale residuo non verificabile: "+k)
+                equity+=delta*weight
                 collateral_values[k]=after;collateral_recognized[k]=after*weight
         else:
             collateral_values["USDC"]=collateral_values.get("USDC",D(0))+transfer_eur/fx

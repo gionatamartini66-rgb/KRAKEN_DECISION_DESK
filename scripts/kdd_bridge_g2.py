@@ -1737,10 +1737,11 @@ def _review_futures(proposal,comp,later,*,now):
     import kdd_futures_economics as fe
     from fractions import Fraction
     pkt=later["packet"]; observed=instant(pkt["rilevazione_kdd_utc"])
-    context=read_context(later,now=observed)
-    marks=wallet.review_marks(pkt.get("quotazioni_riesame"),now=observed,snapshot_utc=pkt["rilevazione_kdd_utc"])
+    generated=instant(pkt["generato_utc"])
+    context=read_context(later,now=generated)
+    marks=wallet.review_marks(pkt.get("quotazioni_riesame"),now=generated,snapshot_utc=pkt["rilevazione_kdd_utc"])
     fv=(pkt.get("futures_v001") or {})
-    fm=fe.markets_at_read(fv.get("mercati"),observed)
+    fm=fe.markets_at_read(fv.get("mercati"),generated)
     recent={r["contratto"]:r for r in fm["righe"] if r["ticker_stato"]=="RECENTE" and r["catalogo_stato"]=="RECENTE"}
     spot_mark=review_economic_observation(proposal,comp,pkt["quotazioni_riesame"],
         observed_utc=marks["osservato_utc"],observation_id=context["snapshot_id"],now=now)

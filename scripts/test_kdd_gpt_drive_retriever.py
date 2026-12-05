@@ -1078,6 +1078,103 @@ class EconomicCircuitTests(unittest.TestCase):
         self.sync=self.fixture.sync
         self._persist_bundle=self.fixture._persist_bundle
 
+    def test_kdd28_targeted_v004_real_archive_and_expiry(self):
+        import contextlib
+        from scripts import kdd27_runtime as rt, kdd27_service as service
+        from scripts import kdd_drive_exchange as ex, kdd_bridge_g2 as bridge
+        from scripts import test_kdd_bridge_g2 as fixtures
+        from scripts import kdd_gpt_drive_retriever as retriever
+        import kraken_futures_readonly as fr
+        origin=self.original.bundle
+        self._persist_bundle(origin)
+        oid=origin["packet_sha256"]
+        now=[fixtures.T+dt.timedelta(hours=2)]
+        root=self.original.home/"futures-monitor"
+        real_instant=rt.instant; real_checked=bridge.checked_now
+        pairnames={"ADAUSDC":"ADA/USDC","ETHEUR":"ETH/EUR","SOLUSDC":"SOL/USDC",
+                   "USDCEUR":"USDC/EUR","USDEUR":"USD/EUR","USDCUSD":"USDC/USD"}
+        pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in pairnames.items()}
+        prices={"ADAUSDC":"10","ETHEUR":"20","SOLUSDC":"4",
+                "USDCEUR":"0.9","USDEUR":"0.9","USDCUSD":"1"}
+        calls=[]
+        def upstream(endpoint,**kw):
+            calls.append(endpoint)
+            if endpoint=="AssetPairs":return pairs
+            if endpoint=="Ticker":
+                return {k:{"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]} for k,v in prices.items()}
+            if endpoint!="Depth":raise AssertionError(endpoint)
+            k=kw["pair"]
+            return {k:{"bids":[[prices[k],"10000"]],"asks":[[prices[k],"10000"]]}}
+        def balance(*args,**kwargs):
+            calls.append("BalanceEx")
+            return {"ADA":{"balance":"100","hold_trade":"5"},"XETH":{"balance":"50"},"USDC":{"balance":"200"}}
+        def private(endpoint,params):
+            calls.append(endpoint)
+            cash={"type":"multiCollateralMarginAccount","balanceValue":"1000","portfolioValue":"1000",
+                  "collateralValue":"1000","marginEquity":"1000","initialMargin":"0",
+                  "initialMarginWithOrders":"0","maintenanceMargin":"0",
+                  "currencies":{"USD":{"quantity":"1000","value":"1000","collateral":"1000","available":"1000"}}}
+            return {"result":"success","serverTime":now[0].isoformat(),fr.FIELDS[endpoint]:{"flex":cash} if endpoint=="accounts" else []}
+        def public(url,timeout):
+            calls.append(url)
+            data={"result":"success","serverTime":now[0].isoformat()}
+            syms={"PF_XBTUSD":"XBT","PF_SOLUSD":"SOL"}
+            if url.endswith("/instruments"):
+                data["instruments"]=[{"symbol":k,"base":v,"pair":v+":USD","quote":"USD","type":"flexible_futures",
+                    "tradfi":False,"contractSize":1,"tickSize":0.1,"tradeable":True} for k,v in syms.items()]
+            elif url.endswith("/tickers"):
+                data["tickers"]=[{"symbol":k,"pair":v+":USD","suspended":False,"lastTime":now[0].isoformat(),
+                    "markPrice":100,"indexPrice":100,"fundingRate":0,"fundingRatePrediction":0,"relativeFundingRate":0} for k,v in syms.items()]
+            elif "orderbook?symbol=" in url:
+                data["orderBook"]={"bids":[[100,100]],"asks":[[100,100]]}
+            else:raise AssertionError(url)
+            return json.dumps(data).encode()
+        with contextlib.ExitStack() as stack:
+            for obj,k,val in ((rt,"private_root",lambda:root),
+                              (rt,"instant",lambda n=None:real_instant(now[0] if n is None else n)),
+                              (bridge,"checked_now",lambda n=None:real_checked(now[0] if n is None else n))):
+                stack.enter_context(mock.patch.object(obj,k,val))
+            store=rt.Store()
+            rid=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO")["request_id"]
+            kwargs=dict(balance_fetch=balance,kraken_client=upstream,clock=lambda:now[0],pause=lambda _:None,
+                        futures_fetch=private,futures_request=public)
+            with self.assertRaisesRegex(ValueError,"FUTURES_PRIVATE_EXPORT_NON_AUTORIZZATO"):
+                rt._real_economic_producer(store,rid,**kwargs)
+            self.assertEqual(calls,[])
+            service.configure_trial(store,now[0]+dt.timedelta(days=1),allow_private=True,export_history=True,
+                                    allow_futures_private=True,export_futures_history=True,now=now[0])
+            result=rt._real_economic_producer(store,rid,**kwargs)
+            self.assertEqual(result["economic_status"],"PRONTO_LOCALE")
+            raw=(self.sync/result["handoff_file"]).read_bytes()
+            reader=FakeDrive(pages_from([file_metadata(result["handoff_file"],rid,raw,when=now[0])]),{rid:raw})
+            got=retriever.kdd_get_economic_evidence(reader,FOLDER,origin,rid,
+                expected_origin_sha=bridge.digest(origin),clock=lambda:now[0])
+            self.assertEqual(got["stato"],"EVIDENZA_RECUPERATA",got.get("codice"))
+            evidence=got["evidenza"]
+            p=copy.deepcopy(self.original.plan)
+            p.update(schema=bridge.SCHEMA_FUTURES,proposta_id="KDD28-SYNTH",
+                     creato_utc=now[0].isoformat(timespec="seconds"),evidenze_sha256=got["evidenze_sha256"],
+                     confronto_prospettico={"stato":"SIMULAZIONE_SPOT_FUTURES",
+                       "orizzonte_utc":(now[0]+dt.timedelta(hours=1)).isoformat(),
+                       "percorsi_relativi":{"ADA":["1"],"ETH":["1"],"BTC":["1.1"],"SOL":["1.2"]},
+                       "scenari":{"principale":{"operazioni":[],"operazioni_futures":[
+                         {"contratto":"PF_XBTUSD","delta_base":"-1","fee_rate":"0","mode":"cross","leva":None},
+                         {"contratto":"PF_SOLUSD","delta_base":"1","fee_rate":"0","mode":"cross","leva":None}],"trasferimento_usdc":"0"},
+                         "alternativa":{"operazioni":[],"operazioni_futures":[],"trasferimento_usdc":"0"}}})
+            p["posizioni"]=p["posizioni"][:2]
+            for row in p["posizioni"]:row["azione"]="MANTENERE"
+            comp=bridge.prospective_comparison(p,origin,economic_evidence=evidence)
+            self.assertEqual(comp["modello"],"SPOT_FUTURES_V1")
+            self.assertEqual(comp["scenari"]["principale"]["im_cross_usd"],"20.0")
+            self.assertEqual(comp["scenari"]["principale"]["mm_cross_usd"],"10.00")
+            digest=ex.receive(bridge.canonical(p))
+            self.assertEqual(ex.pending()[0],p)
+            self.assertIn(digest,ex.render_page("TOKEN"))
+            now[0]+=dt.timedelta(seconds=901)
+            self.assertEqual(bridge.prospective_comparison(p,origin,economic_evidence=evidence),comp)
+            with self.assertRaises(bridge.BridgeError):bridge.require_current_evidence(p,origin,evidence)
+            with self.assertRaises(bridge.BridgeError):ex.confirm(digest)
+
     def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
         import contextlib
         import http.client
