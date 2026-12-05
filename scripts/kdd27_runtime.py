@@ -149,6 +149,37 @@ def review_observations(horizon, now, *, root=None, required_tokens=None):
 
 
 
+def review_futures_observations(horizon,now,*,origin_id,contracts,root=None):
+    """Earliest relevant targeted v002 after horizon, no new acquisition.
+    Validate immutable storage through the existing reader; scope, not success,
+    determines selection so missing prices do not allow looking forward."""
+    horizon=instant(horizon);now=instant(now)
+    root=Path(root) if root is not None else private_root()
+    path=root/"monitor.sqlite3"
+    if not path.exists():return []
+    if path.is_symlink() or not path.is_file():raise ValueError("Archivio monitor non verificabile")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        ids=[x[0] for x in c.execute("SELECT run_id FROM observations WHERE family='ECONOMIC_EVIDENCE' AND state='OSSERVATO' AND observed_at>=? AND observed_at<? ORDER BY observed_at,observation_id",
+                (horizon.isoformat(timespec="seconds"),(now+dt.timedelta(seconds=1)).isoformat(timespec="seconds")))]
+    result=[]
+    for rid in ids:
+        item=read_economic_evidence(request_id=rid,root=root)
+        if item is None:raise ValueError("Evidenza archiviata assente")
+        e=item["payload"]
+        if e.get("schema")!="kdd_economic_evidence_v002" or e.get("snapshot_origine")!=origin_id:continue
+        f=e["futures"];public=e["pubblico"]
+        if not set(contracts)<=set(f["roster"]):continue
+        stamp=instant(dt.datetime.fromisoformat(public["ticker_utc"]))
+        assembled=instant(dt.datetime.fromisoformat(f["osservato_utc"]))
+        if not horizon<=stamp<=assembled<=now:continue
+        result.append({"observation_id":item["observation_id"],"sha256":item["sha256"],
+                       "family":"ECONOMIC_EVIDENCE","osservato_utc":stamp.isoformat(),
+                       "assembled":assembled.isoformat(),"quotazioni":public["marks"],"mercati":f["mercati"]})
+    if not result:return []
+    first=min(x["osservato_utc"] for x in result)
+    return [x for x in result if x["osservato_utc"]==first]
+
+
 class Store:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else private_root()

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import html
 import json
+from decimal import Decimal
 import os
 from pathlib import Path
 import re
@@ -1220,7 +1221,28 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
     if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
         return dict(comp,versione_sha256=version)
     horizon=bridge.instant(comp["orizzonte_utc"])
-    if later_snapshot is None and comp.get("modello")=="BOOK_USDC":
+    if later_snapshot is None and comp.get("modello")=="SPOT_FUTURES_V1":
+        from scripts import kdd27_runtime as rt
+        needed={sym for row in comp["scenari"].values() for sym,p in row["posizioni_futures"].items() if Decimal(p["q"])}
+        candidates=rt.review_futures_observations(horizon,moment,origin_id=proposal["snapshot_id"],contracts=needed) if moment>=horizon else []
+        if len({x["sha256"] for x in candidates})>1:raise bridge.BridgeError("Prima evidenza Futures ambigua")
+        later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
+        observed=candidates[0] if candidates else None
+        if observed is not None and (later is None or bridge.instant(observed["osservato_utc"])<=bridge.instant(later["packet"]["rilevazione_kdd_utc"])):
+            result=bridge.review_futures_marks(proposal,comp,observed["quotazioni"],observed["mercati"],
+                observed_utc=observed["osservato_utc"],observation_id=observed["observation_id"],
+                assembled=observed["assembled"],now=moment)
+            result["fonte_osservazione"]={"famiglia":observed["family"],"sha256":observed["sha256"]}
+            selection="PRIMA_EVIDENZA_FUTURES_ARCHIVIATA_DOPO_ORIZZONTE"
+        elif later is not None:
+            bridge.verify_local_origin(later)
+            result=bridge.prospective_review(proposal,origin,later,now=moment,economic_evidence=evidence)
+            selection="PRIMA_FOTOGRAFIA_ARCHIVIATA_DOPO_ORIZZONTE"
+        else:
+            return {"stato":"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE","versione_sha256":version,
+                    "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA",
+                    "limite":"Nessuna nuova acquisizione avviata."}
+    elif later_snapshot is None and comp.get("modello")=="BOOK_USDC":
         required=set(comp["riferimenti_mercato"]) if proposal["schema"]==bridge.SCHEMA_ECONOMIC else None
         observed=(_first_economic_observation(horizon,moment,required_tokens=required)
                   if moment>=horizon else None)

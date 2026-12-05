@@ -1732,25 +1732,35 @@ def _futures_comparison(proposal,bundle,context,spec,created,*,economic_evidence
         raise BridgeError("Confronto Spot/Futures non calcolabile: "+str(exc)) from exc
     return comp
 
-def _review_futures(proposal,comp,later,*,now):
-    """Later marks are a revaluation, not execution nor proof of survival."""
+def review_futures_marks(proposal,comp,raw,market_raw,*,observed_utc,observation_id,assembled,now):
+    """Mark-only counterfactual, independently clocked Spot and Futures.
+    No later private holdings, no assumed realized funding, no proof of survival."""
     import kdd_futures_economics as fe
-    from fractions import Fraction
-    pkt=later["packet"]; observed=instant(pkt["rilevazione_kdd_utc"])
-    generated=instant(pkt["generato_utc"])
-    context=read_context(later,now=generated)
-    marks=wallet.review_marks(pkt.get("quotazioni_riesame"),now=generated,snapshot_utc=pkt["rilevazione_kdd_utc"])
-    fv=(pkt.get("futures_v001") or {})
-    fm=fe.markets_at_read(fv.get("mercati"),generated)
-    recent={r["contratto"]:r for r in fm["righe"] if r["ticker_stato"]=="RECENTE" and r["catalogo_stato"]=="RECENTE"}
-    spot_mark=review_economic_observation(proposal,comp,pkt["quotazioni_riesame"],
-        observed_utc=marks["osservato_utc"],observation_id=context["snapshot_id"],now=now)
-    # This Spot revaluation excludes the non-Spot original balance; retain
-    # only explicitly observed mark changes as separate counterfactual results.
+    observed=instant(observed_utc); assembled=instant(assembled)
+    if not observed<=assembled<=checked_now(now):raise BridgeError("Cronologia riesame Futures")
+    spot_mark=review_economic_observation(proposal,comp,raw,observed_utc=observed_utc,
+                                         observation_id=observation_id,now=now)
+    try:marks=wallet.review_marks(raw,now=instant(raw["rilevazione_utc"]),snapshot_utc=raw["rilevazione_utc"])
+    except (ValueError,TypeError,KeyError,ArithmeticError):marks={"fx":{},"righe":{}}
+    fm=fe.markets_at_read(market_raw,assembled)
+    recent={r["contratto"]:r for r in fm["righe"] if r["ticker_stato"]=="RECENTE" and r["catalogo_stato"]=="RECENTE"
+            and instant(r["ticker"]["ticker_server_utc"])>=observed}
+    rec=comp["riconciliazione"]
     fx=marks["fx"].get("USD",{}).get("eur")
     rows={};missing=set(spot_mark["asset_non_comparabili"])
+    nonspot=Decimal(0); missing_phys=[]
+    for token,q in rec["fisico_non_spot_quantita"].items():
+        qty=Decimal(q)
+        if not qty:continue
+        rate=marks["fx"].get(token,{}).get("eur")
+        if rate is None:
+            candidates={Decimal(str(x["prezzo_quote"]))*Decimal(str(x["eur_per_quote"]))
+                        for x in marks["righe"].values() if fe.alias(x["token"])==token}
+            if len(candidates)==1:rate=next(iter(candidates))
+        if rate is None:missing_phys.append(token)
+        else:nonspot+=qty*Decimal(rate)
     for name,row in comp["scenari"].items():
-        pnl=Decimal(0); absent=[]
+        pnl=Decimal(0); absent=list(missing_phys)
         for sym,p in row["posizioni_futures"].items():
             q=Decimal(p["q"])
             if not q:continue
@@ -1758,19 +1768,38 @@ def _review_futures(proposal,comp,later,*,now):
             if m is None:absent.append(sym);continue
             pnl+=q*(Decimal(m["ticker"]["mark_usd"])-Decimal(p["mark"]))
         if fx is None:absent.append("USD/EUR")
+        spot_value=spot_mark["scenari"][name]["valore_eur"]
         missing.update(absent)
-        rows[name]={"valore_spot_eur":spot_mark["scenari"][name]["valore_eur"],
+        total=None
+        if not absent and spot_value is not None and row["stato_futures"]=="SIMULAZIONE_CONDIZIONALE":
+            accrued=Decimal(rec["portfolio_flex_usd"])-Decimal(rec["saldo_flex_usd"])
+            total=Decimal(spot_value)+nonspot+(accrued+pnl-Decimal(row["costi_futures_usd"]))*Decimal(fx)
+        rows[name]={"valore_spot_eur":spot_value,
                     "pnl_mark_futures_usd":None if absent else str(pnl),
                     "pnl_mark_futures_eur":None if absent else str(pnl*Decimal(fx)),
-                    "patrimonio_effettivo_eur":None,"valore_eur":None,
-                    "delta_vs_iniziale_eur":None,"differenza_vs_mantenimento_eur":None,
+                    "patrimonio_effettivo_eur":None,"valore_eur":None if total is None else str(total),
+                    "delta_vs_iniziale_eur":None if total is None else str(total-Decimal(comp["capitale_iniziale_eur"])),
+                    "differenza_vs_mantenimento_eur":None,
                     "asset_non_comparabili":absent+spot_mark["scenari"][name]["asset_non_comparabili"],
                     "funding_realizzato":"NON_ATTESTATO","liquidazione_intermedia":"NON_ATTESTATA"}
+    hold=rows["mantenimento"]["valore_eur"]
+    for row in rows.values():
+        if hold is not None and row["valore_eur"] is not None:
+            row["differenza_vs_mantenimento_eur"]=str(Decimal(row["valore_eur"])-Decimal(hold))
     return {**spot_mark,"modello":"SPOT_FUTURES_V1","scenari":rows,
-            "stato":"COPERTURA_INCOMPLETA" if missing else "RIESAME_MARK_PARZIALE",
+            "stato":"COPERTURA_INCOMPLETA" if missing else "RIESAME_MARK_CONDIZIONALE",
             "asset_non_comparabili":sorted(missing),"esecuzione":"NON_ATTESTATA",
-            "conto_successivo":context.get("futures_alla_lettura",{}).get("conto",{}).get("stato","NON_ACQUISITO"),
-            "limite":"Confronto delle quantità congelate con mark successivi. Funding contabilizzato, liquidazioni intermedie e fill non attestati; nessun P&L effettivo attribuito."}
+            "orari_futures":{k:v["ticker"]["ticker_server_utc"] for k,v in recent.items()},
+            "limite":"Valore ipotetico mark-only, condizionato alla sopravvivenza delle posizioni. Funding successivo, liquidazioni intermedie e fill non attestati; nessun P&L effettivo attribuito."}
+
+
+def _review_futures(proposal,comp,later,*,now):
+    pkt=later["packet"]; generated=instant(pkt["generato_utc"])
+    context=read_context(later,now=generated)
+    raw=pkt.get("quotazioni_riesame")
+    observed=raw.get("osservato_utc",pkt["rilevazione_kdd_utc"]) if isinstance(raw,dict) else pkt["rilevazione_kdd_utc"]
+    return review_futures_marks(proposal,comp,raw,(pkt.get("futures_v001") or {}).get("mercati"),
+        observed_utc=observed,observation_id=context["snapshot_id"],assembled=generated,now=now)
 
 
 def prospective_comparison(proposal,bundle,*,context=None,economic_evidence=None):

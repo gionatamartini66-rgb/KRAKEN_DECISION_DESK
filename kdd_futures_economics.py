@@ -300,6 +300,14 @@ EEA_CLASSES = {
     "PF_XBTUSD":"A", "PF_ETHUSD":"A", "PF_SOLUSD":"A", "PF_BNBUSD":"A",
     "PF_NEARUSD":"A", "PF_SUIUSD":"A", "PF_XRPUSD":"A", "PF_LINKUSD":"A",
     "PF_FETUSD":"B", "PF_RENDERUSD":"B", "PF_JUPUSD":"D",
+    "PF_ADAUSD":"A","PF_AVAXUSD":"A","PF_DOGEUSD":"A","PF_DOTUSD":"A","PF_LTCUSD":"A","PF_UNIUSD":"A",
+    "PF_AAVEUSD":"B","PF_ALGOUSD":"B","PF_APTUSD":"B","PF_ARBUSD":"B","PF_ATOMUSD":"B","PF_CRVUSD":"B",
+    "PF_DASHUSD":"B","PF_ENAUSD":"B","PF_FILUSD":"B","PF_ONDOUSD":"B","PF_SEIUSD":"B","PF_TAOUSD":"B",
+    "PF_TIAUSD":"B","PF_TONUSD":"B","PF_TRXUSD":"B","PF_VIRTUALUSD":"B","PF_WIFUSD":"B",
+    "PF_AXSUSD":"C","PF_ASTERUSD":"C","PF_BONKUSD":"C","PF_FLOKIUSD":"C","PF_GALAUSD":"C","PF_JTOUSD":"C","PF_LDOUSD":"C","PF_SANDUSD":"C",
+    "PF_APEUSD":"D","PF_CHZUSD":"D","PF_COMPUSD":"D","PF_DYDXUSD":"D","PF_EGLDUSD":"D","PF_ENSUSD":"D",
+    "PF_KASUSD":"D","PF_KSMUSD":"D","PF_MANAUSD":"D","PF_STRKUSD":"D","PF_STXUSD":"D","PF_SUSHIUSD":"D",
+    "PF_1INCHUSD":"E","PF_CAKEUSD":"E","PF_CELOUSD":"E","PF_CFXUSD":"E","PF_GMXUSD":"E","PF_MINAUSD":"E","PF_VETUSD":"E",
     "FF_XBTUSD":"A", "FF_ETHUSD":"A", "FF_SOLUSD":"B",
 }
 EEA_CLASS_DATE = "2026-11-13"
@@ -368,7 +376,7 @@ def reconcile_assets(view, account, markets, topology):
     mm=n(values["maintenanceMargin"],nonnegative=True)
     im_orders=n(values["initialMarginWithOrders"],nonnegative=True)
     if im_orders<im or im<mm:raise ValueError("margini osservati incoerenti")
-    holding=D(0); physical={}; active_assets={}; overlap=D(0)
+    holding=D(0); physical={}; physical_qty={}; active_assets={}; overlap=D(0)
     for row in active["saldi"]:
         k=alias(row["asset"]); q=n(row["quantity"]); value=n(row["value"]); cv=n(row["collateral"])
         if k in active_assets:raise ValueError("collaterale duplicato")
@@ -380,6 +388,7 @@ def reconcile_assets(view, account, markets, topology):
             if q:overlap+=q*prices[k]
         else:
             physical[k]=physical.get(k,D(0))+value*fx
+            physical_qty[k]=physical_qty.get(k,D(0))+q
     # Provider aggregate is authoritative; do not silently assume missing
     # currency rows account for an unexplained difference.
     if abs(sum((n(v["value_usd"]) for v in active_assets.values()),D(0))-balance)>D("0.02"):
@@ -400,6 +409,7 @@ def reconcile_assets(view, account, markets, topology):
                 if not candidates or len(set(candidates))!=1:raise ValueError("holding senza prezzo univoco")
                 prices[k]=candidates[0]
             value=q*prices[k];holding+=value;physical[k]=physical.get(k,D(0))+value
+            physical_qty[k]=physical_qty.get(k,D(0))+q
     # In unified mode substitute the provider value for duplicate Spot assets,
     # retaining the non-overlapping Spot part. No addition of notional or PnL.
     total=original+portfolio*fx+holding-(balance*fx if topology["tipo"]=="UNIFIED" else D(0))
@@ -424,7 +434,8 @@ def reconcile_assets(view, account, markets, topology):
             "patrimonio_eur":s(total),"spot_eur":s(original),"futures_portfolio_eur":s(portfolio*fx),
             "holding_eur":s(holding),"sovrapposizione_eur":s(overlap),"usd_eur":s(fx),
             "spot_per_asset_eur":{k:s(q*prices[k]) for k,q in spot.items() if q},
-            "saldo_flex_usd":s(balance),
+            "saldo_flex_usd":s(balance),"portfolio_flex_usd":s(portfolio),
+            "fisico_non_spot_quantita":{k:s(v) for k,v in physical_qty.items()},
             "topologia":topology,"posizioni":positions,"collaterale":active_assets,
             "fisico_non_spot_eur":{k:s(v) for k,v in physical.items()},
             "equity_margine_usd":s(equity),"collateral_value_usd":s(collateral),
@@ -524,6 +535,9 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
         physical.update({k:n(v) for k,v in sp["liquidita_eur"].items()})
         spot_physical=dict(physical)
         for k,v in reconciled["fisico_non_spot_eur"].items():physical[k]=physical.get(k,D(0))+n(v)
+        for k,v in physical.items():
+            if v and k not in ("EUR","USD","USDC","EURC","GBP","CHF","CAD","AUD") and k not in factors:
+                raise ValueError("stress asset fisico mancante: "+k)
         collateral_values={k:n(v["value_usd"]) for k,v in reconciled["collaterale"].items()}
         collateral_recognized={k:n(v["collateral_usd"]) for k,v in reconciled["collaterale"].items()}
         equity=base_eq+transfer_margin-cost

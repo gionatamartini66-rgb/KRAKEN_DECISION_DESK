@@ -1165,8 +1165,9 @@ class EconomicCircuitTests(unittest.TestCase):
             for row in p["posizioni"]:row["azione"]="MANTENERE"
             comp=bridge.prospective_comparison(p,origin,economic_evidence=evidence)
             self.assertEqual(comp["modello"],"SPOT_FUTURES_V1")
-            self.assertEqual(comp["scenari"]["principale"]["im_cross_usd"],"20.0")
-            self.assertEqual(comp["scenari"]["principale"]["mm_cross_usd"],"10.00")
+            from decimal import Decimal
+            self.assertEqual(Decimal(comp["scenari"]["principale"]["im_cross_usd"]),Decimal("20"))
+            self.assertEqual(Decimal(comp["scenari"]["principale"]["mm_cross_usd"]),Decimal("10"))
             digest=ex.receive(bridge.canonical(p))
             self.assertEqual(ex.pending()[0],p)
             self.assertIn(digest,ex.render_page("TOKEN"))
@@ -1174,6 +1175,14 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(bridge.prospective_comparison(p,origin,economic_evidence=evidence),comp)
             with self.assertRaises(bridge.BridgeError):bridge.require_current_evidence(p,origin,evidence)
             with self.assertRaises(bridge.BridgeError):ex.confirm(digest)
+            now[0]+=dt.timedelta(hours=1)
+            rid2=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO")["request_id"]
+            rt._real_economic_producer(store,rid2,**kwargs)
+            review=ex.review_archived_proposal(digest,now=now[0])
+            self.assertEqual(review["stato"],"RIESAME_MARK_CONDIZIONALE")
+            self.assertEqual(review["esecuzione"],"NON_ATTESTATA")
+            self.assertEqual(review["scenari"]["principale"]["pnl_mark_futures_usd"],"0")
+            self.assertIsNotNone(review["scenari"]["principale"]["valore_eur"])
 
     def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
         import contextlib
