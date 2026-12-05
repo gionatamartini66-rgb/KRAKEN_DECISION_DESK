@@ -774,6 +774,31 @@ class FuturesAccountEconomicsTests(unittest.TestCase):
         self.assertEqual(Decimal(p["esposizione_netta_eur"]["SOL"]),200)
         self.assertEqual(Decimal(p["usdc_residuo"]),900)
         self.assertEqual(Decimal(p["patrimonio_finale_eur"]),Decimal("3090.03"))
+        # Observed residual requirements are not freed by counterfactual trades.
+        residual={**rec,"im_osservato_usd":"990","mm_osservato_usd":"40",
+                  "im_ordini_riservato_usd":"0"}
+        res=self.fe.compare_integrated(residual,spot,markets,books,specs,horizon_hours=1,
+                                       paths={"BTC":["1.1"],"SOL":["1.2"]},fx_usdc=1)
+        self.assertEqual(Decimal(res["scenari"]["principale"]["im_residuo_non_attribuito_usd"]),990)
+        self.assertEqual(Decimal(res["scenari"]["principale"]["mm_residuo_non_attribuito_usd"]),40)
+        # Shared assets are counted once, at the Spot valuation; provider
+        # equity remains distinct even when the two marks differ.
+        import copy
+        unified=copy.deepcopy(account)
+        flex=next(w for w in unified["wallet"] if w["tipo"]=="multiCollateralMarginAccount")
+        flex["saldi"]=[{"asset":"BTC","quantity":"0.1","value":"999","collateral":"989.01"},
+                       {"asset":"USDC","quantity":"1000","value":"1000","collateral":"995"}]
+        flex["valori"].update(balanceValue="1999",portfolioValue="2049",collateralValue="1984.01",
+                             marginEquity="2034.01",initialMargin="0",maintenanceMargin="0",initialMarginWithOrders="0")
+        uni=self.fe.reconcile_assets(view,unified,markets,{"tipo":"UNIFIED","fonte":"ATTESTAZIONE_AUTORE"})
+        self.assertEqual(Decimal(uni["patrimonio_eur"]),2050)
+        self.assertEqual(Decimal(uni["sovrapposizione_eur"]),2000)
+        zero={"principale":{"operazioni":[],"trasferimento_usdc":"0"},
+              "alternativa":{"operazioni":[],"trasferimento_usdc":"0"}}
+        ur=self.fe.compare_integrated(uni,spot,markets,{},zero,horizon_hours=1,
+                                      paths={"BTC":["1"],"SOL":["1"]},fx_usdc=1)
+        self.assertEqual(Decimal(ur["scenari"]["mantenimento"]["equity_margine_usd"]),Decimal("2034.01"))
+        self.assertEqual(Decimal(ur["scenari"]["mantenimento"]["patrimonio_finale_eur"]),2050)
 
     def test_distinct_monitor_permission(self):
         from scripts import kdd27_runtime as rt, kdd27_service as svc

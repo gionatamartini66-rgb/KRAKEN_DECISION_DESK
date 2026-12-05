@@ -477,6 +477,23 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
     steps=next(iter(lengths))
     current=reconciled["posizioni"]; bysym={r["contratto"]:r for r in markets["righe"]}
     base_eq=n(reconciled["equity_margine_usd"]); reserve=n(reconciled["im_ordini_riservato_usd"],nonnegative=True)
+    # Anchor unknown provider margin components independently to IM and MM.
+    # Never assume that closing a modeled position releases an unidentified
+    # requirement elsewhere in the account. The residual is conservative,
+    # not a per-position allocation asserted by the exchange.
+    initial_rows=[]
+    for sym,old in current.items():
+        market=bysym.get(sym)
+        cls=eea_class(sym)
+        if market is None or cls is None:raise ValueError("margine posizione iniziale non verificabile: "+sym)
+        q=n(old["q"])
+        req=margin_requirements(abs(q)*n(old["mark"]),abs(q)*n(old["entry"]),cls,
+                                 leverage_limit=old["leverage"] if old["mode"]=="isolated" else None)
+        initial_rows.append({"q":q,"asset":old["asset"],"mode":old["mode"],
+                             "im":n(req["im_usd"]),"mm":n(req["mm_usd"])})
+    ci0,cm0,ii0,im0=_margin_net(initial_rows)
+    im_residual=max(D(0),n(reconciled["im_osservato_usd"])-ci0-ii0)
+    mm_residual=max(D(0),n(reconciled["mm_osservato_usd"])-cm0-im0)
     if set(specs)!=set(spot_comparison["scenari"])-{"mantenimento"}:raise ValueError("scenari non raccordati")
     outputs={}
     for name,sp in spot_comparison["scenari"].items():
@@ -562,7 +579,7 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
         isolated_current=sum((row["q"]*(row["mark"]-row["entry"]) for row in rows if row["mode"]=="isolated"),D(0))
         cross_equity=equity-ii-isolated_current
         breach=None
-        if equity<ci+ii+reserve or cross_equity<ci+reserve:
+        if equity<ci+ii+reserve+im_residual or cross_equity<ci+reserve+im_residual:
             breach="MARGINE_INIZIALE_INSUFFICIENTE"
         total_after=None; final_funding=None; final_pnl=None
         net={k:v for k,v in physical.items() if k not in ("EUR","USD","USDC","EURC")}
@@ -586,8 +603,8 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
             _,cross_mm,_,iso_mm=_margin_net(stress_rows)
             collateral_shock=sum((v*(factors[k][i]-1) for k,v in collateral_recognized.items() if k in factors),D(0))
             eq=equity+pnl+fund+collateral_shock
-            if any(row["q"] for row in rows) and eq<=cross_mm+iso_mm:breach="INSUFFICIENZA_CONTO"
-            elif cross_mm and eq-ii-ipnl<=cross_mm:breach="INSUFFICIENZA_CROSS"
+            if (any(row["q"] for row in rows) or mm_residual) and eq<=cross_mm+iso_mm+mm_residual:breach="INSUFFICIENZA_CONTO"
+            elif (cross_mm or mm_residual) and eq-ii-ipnl<=cross_mm+mm_residual:breach="INSUFFICIENZA_CROSS"
             if breach:break
             economic_shock=sum((v*(factors[k][i]-1) for k,v in physical.items() if k in factors),D(0))
             total_after=origin-spot_cost-cost*fx+economic_shock+(pnl+fund)*fx
@@ -598,7 +615,8 @@ def compare_integrated(reconciled, spot_comparison, markets, books, specs, *, ho
             "funding_futures_usd":None if breach else s(final_funding),"pnl_futures_usd":None if breach else s(final_pnl),
             "costi_futures_usd":s(cost),"fee_futures_usd":s(fees),
             "im_cross_usd":s(ci),"mm_cross_usd":s(cm),"im_isolated_usd":s(ii),"mm_isolated_usd":s(im),
-            "im_ordini_riservato_usd":s(reserve),"equity_margine_usd":s(equity),
+            "im_ordini_riservato_usd":s(reserve),"im_residuo_non_attribuito_usd":s(im_residual),
+            "mm_residuo_non_attribuito_usd":s(mm_residual),"equity_margine_usd":s(equity),
             "trasferimento_usdc":s(transfer),"usdc_residuo":s(n(sp["disponibile_per_valuta"]["USDC"])-transfer),
             "esposizione_netta_eur":{k:s(v) for k,v in net.items()},
             "esposizione_lorda_eur":{k:s(v) for k,v in gross.items()},

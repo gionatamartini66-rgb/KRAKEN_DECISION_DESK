@@ -1175,12 +1175,15 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(bridge.prospective_comparison(p,origin,economic_evidence=evidence),comp)
             with self.assertRaises(bridge.BridgeError):bridge.require_current_evidence(p,origin,evidence)
             with self.assertRaises(bridge.BridgeError):ex.confirm(digest)
+            self.assertEqual(ex.record_decision(bridge.canonical({"sha256":digest,"stato":"RINVIATA",
+                                   "nota":"Decisione sintetica per prova archivio"})),"INSERITO")
             now[0]+=dt.timedelta(hours=1)
             rid2=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO")["request_id"]
             rt._real_economic_producer(store,rid2,**kwargs)
             review=ex.review_archived_proposal(digest,now=now[0])
             self.assertEqual(review["stato"],"RIESAME_MARK_CONDIZIONALE")
             self.assertEqual(review["esecuzione"],"NON_ATTESTATA")
+            self.assertEqual(review["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
             self.assertEqual(review["scenari"]["principale"]["pnl_mark_futures_usd"],"0")
             self.assertIsNotNone(review["scenari"]["principale"]["valore_eur"])
 
