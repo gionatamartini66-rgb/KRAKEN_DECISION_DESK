@@ -834,7 +834,9 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
         except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
             future["quadro"]={"stato":"NON_CALCOLABILE","motivo":str(exc)}
         if "storico_contabile" in future:
+            from kraken_futures_readonly import accounting_balance_context
             future["quadro"]["storico_contabile"]=future["storico_contabile"]
+            future["quadro"]["riconciliazione_saldi_log"]=accounting_balance_context(future["storico_contabile"],future["conto"])
             future["quadro"]["riconciliazione_movimenti_kdd03"]=future.get("raccordo_kdd03")
         result["futures"]=future
         return result

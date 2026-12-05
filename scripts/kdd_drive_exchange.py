@@ -1277,7 +1277,9 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
         try:
             actual=rt.read_futures_accounting(moment,since=bridge.instant(proposal["creato_utc"]),until=later_time)
             if actual["stato"]!="NON_ACQUISITO":
+                contracts={sym for row in comp["scenari"].values() for sym in row["posizioni_futures"]}
                 result["contabilita_futures_osservata"]={**actual,
+                    "contratti_presenti_nella_proposta":{sym:values for sym,values in actual["totali"]["per_contratto"].items() if sym in contracts},
                     "attribuzione_proposta":"NON_ATTESTATA",
                     "raccordo_kdd03":kdd_saldi.futures_movement_context(actual)}
         except (ValueError,OSError,KeyError,TypeError,ArithmeticError,rt.sqlite3.Error,rt.zlib.error):
@@ -1323,7 +1325,7 @@ def review_html(version):
                      esc(row["valore_eur"] if row["valore_eur"] is not None else "non calcolabile")+
                      " · differenza dal mantenimento EUR: "+
                      esc(row["differenza_vs_mantenimento_eur"] if row["differenza_vs_mantenimento_eur"] is not None else "non calcolabile")+
-                     "</p></article>")
+                     "</p>"+("<p>Delta mark Futures USD: "+esc(row.get("pnl_mark_futures_usd"))+" · nessuna esecuzione attribuita</p>" if "pnl_mark_futures_usd" in row else "")+"</article>")
     actual=result.get("contabilita_futures_osservata")
     if actual:
         parts.append("<h2>Contabilità Futures osservata (non attribuita alla proposta)</h2><p>"+esc(actual["stato"])+"</p>")

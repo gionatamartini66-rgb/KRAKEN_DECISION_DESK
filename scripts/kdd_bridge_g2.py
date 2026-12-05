@@ -1736,6 +1736,7 @@ def _futures_comparison(proposal,bundle,context,spec,created,*,economic_evidence
         raise BridgeError("Confronto Spot/Futures non calcolabile: "+str(exc)) from exc
     if "storico_contabile" in f:
         comp["storico_contabile_origine"]=f["storico_contabile"]
+        comp["riconciliazione_saldi_log"]=f["quadro"].get("riconciliazione_saldi_log")
         comp["riconciliazione_movimenti_kdd03"]=f.get("raccordo_kdd03")
     return comp
 
@@ -1959,8 +1960,9 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
         return "<p>Confronto quantitativo prospettico non predefinito nella versione storica.</p>"
     if view["stato"]=="NON_CALCOLABILE":
         return "<p>Confronto quantitativo non calcolabile: "+esc(view["motivo"])+"</p>"
+    public_only=view.get("modello")=="SPOT_FUTURES_V1" and view.get("riconciliazione") is None
     parts=["<details class='kdd-prospective'><summary>Confronto prospettico · solo prova</summary>",
-           "<p>Capitale comune EUR "+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
+           "<p>"+("Capitale esclusivamente Spot EUR " if public_only else "Capitale comune EUR ")+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
     for name,row in view["scenari"].items():
         parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
                      +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
@@ -1970,6 +1972,8 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
                 " · IM cross "+esc(row["im_cross_usd"])+" · MM cross "+esc(row["mm_cross_usd"])+
                 " · IM isolated "+esc(row["im_isolated_usd"])+" · MM isolated "+esc(row["mm_isolated_usd"])+
                 " · funding USD "+esc(row["funding_futures_usd"])+" · costi USD "+esc(row["costi_futures_usd"])+"</p>")
+            if public_only:
+                parts.append("<p>Incremento ipotetico Futures USD "+esc(row["delta_ipotetico_futures_usd"])+" · IM teorico lordo "+esc(row["im_teorico_lordo_usd"])+" · MM teorico lordo "+esc(row["mm_teorico_lordo_usd"])+" · conto non attestato</p>")
             for sym,pos in row["posizioni_futures"].items():
                 parts.append("<p>"+esc(sym)+" · quantità firmata "+esc(pos["q"])+" · "+esc(pos["mode"])+"</p>")
         if "liquidita_per_valuta" in row:
@@ -1980,6 +1984,9 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
                 sim=operation["simulazione"]
                 parts.append("<p>"+esc(sim["lato"]+" "+operation["token"]+" · "+sim["input_richiesto"]+" "+sim["valuta_input"]
                     +" → "+sim["output_netto_ipotetico"]+" "+sim["valuta_output"]+" · "+", ".join(operation["percorso"]["mercati_sottostanti"]))+"</p>")
+    history=view.get("storico_contabile_origine")
+    if history:
+        parts.append("<h3>Storico contabile osservato, non aggiunto al patrimonio</h3><p>"+esc(history["stato"])+" · "+esc(history["totali"]["per_valuta"])+"</p>")
     parts.append("<p>"+esc(view["limite"])+"</p></details>")
     return "".join(parts)
 

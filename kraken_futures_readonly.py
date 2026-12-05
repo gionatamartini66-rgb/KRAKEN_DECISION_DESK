@@ -452,7 +452,7 @@ def accounting_history(samples, now, *, since=None, until=None):
     return {"schema":HISTORY_SCHEMA,"stato":"CAMPIONE_CONTABILE" if events or executions else "NESSUNA_RIGA_OSSERVATA" if sources else "NON_ACQUISITO",
             "letto_utc":now.isoformat(),"da_utc":lo.isoformat() if lo else None,"fino_utc":hi.isoformat(),
             "fonti_sha256":sorted(set(sources)),"lacune":sorted(set(gaps+["COMPLETEZZA_STORICA_NON_ATTESTATA"])),
-            "account_log_ossservato":has_log,"eventi":events,"esecuzioni":sorted(executions,key=lambda x:(x["utc"],x["sha256"])),
+            "account_log_osservato":has_log,"eventi":events,"esecuzioni":sorted(executions,key=lambda x:(x["utc"],x["sha256"])),
             "liquidazioni_osservate":len(liq_ids),"totali":_history_totals(events),
             "limite":"Importi nelle valute native; delta saldo gia include componenti. Nessun importo aggiunto al patrimonio osservato, nessuna attribuzione a proposta o P/L fiscale."}
 
@@ -468,3 +468,24 @@ def accounting_at_read(raw, now):
         if number(e["saldo_dopo"])-number(e["saldo_prima"])!=number(e["delta"]):raise ValueError("delta contabile incoerente")
     if _history_totals(events)!=raw["totali"]:raise ValueError("totali contabili incoerenti")
     return raw
+
+
+def accounting_balance_context(history, account):
+    """Compare final logged monetary balances against a later observed wallet
+    only on exact account/asset identity. It is not a full ledger reconciliation."""
+    last={}
+    for e in history["eventi"]:
+        if e["tipo_riga"]!="SALDO":continue
+        k=(e["conto_sha256"],e["asset"])
+        if k not in last or e["id"]>last[k]["id"]:last[k]=e
+    rows=[]
+    for w in account.get("wallet",[]):
+        for bal in w.get("saldi",[]):
+            e=last.get((private_id(w["id"]),bal["asset"]))
+            if e is None or bal.get("quantity") is None:continue
+            v=number(bal["quantity"]); logged=number(e["saldo_dopo"])
+            rows.append({"asset":bal["asset"],"saldo_log":str(logged),"ultimo_log_utc":e["utc"],
+                         "saldo_conto_osservato":str(v),"scostamento":str(v-logged),
+                         "stato":"COINCIDENZA_ARITMETICA" if v==logged else "SCOSTAMENTO_O_INTERVALLO_NON_COPERTO"})
+    return {"stato":"CONFRONTO_PUNTUALE_NON_STORICO_INTEGRALE" if rows else "NESSUNA_IDENTITA_WALLET_LOG_RICONCILIABILE",
+            "righe":rows,"limite":"Non aggiungere importi storici al saldo attuale; continuita e copertura non attestate."}

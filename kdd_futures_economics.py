@@ -650,6 +650,7 @@ def compare_public(quadro, spot_comparison, markets, books, specs, *, horizon_ho
             fee=n(op["fee_rate"],nonnegative=True)
             if fee>=1:raise ValueError("fee non valida")
             if not q:continue
+            if m.get("max_position_size") is not None and abs(q)>n(m["max_position_size"]):raise ValueError("limite pubblico posizione superato")
             exe=walk_book(books[sym],q,mark=mark)
             if exe["stato"]!="STIMA_BOOK":raise ValueError("book insufficiente")
             fees+=n(exe["nozionale"])*fee;cost+=n(exe["costo_vs_mark"])+n(exe["nozionale"])*fee

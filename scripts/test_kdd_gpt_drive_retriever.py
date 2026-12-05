@@ -1140,6 +1140,44 @@ class EconomicCircuitTests(unittest.TestCase):
                         futures_fetch=private,futures_request=public)
             # Explicit author consent is independent of trial enrollment.
             self.assertEqual(calls,[])
+            import kdd_saldi as ks
+            def history_rows(first,stamp):
+                def row(i,kind,asset,old,new,**kw):
+                    return {"id":first+i,"date":stamp.isoformat(),"info":kind,"asset":asset,
+                            "margin_account":"flex","old_balance":old,"new_balance":new,**kw}
+                trade="synthetic-fill-"+str(first)
+                liquidation="synthetic-liquidation-"+str(first)
+                transfer="internal-spot-"+str(first)
+                return [
+                    row(0,"futures trade","PF_XBTUSD","0","1",execution=trade,trade_price="100",realized_pnl="10",fee="2"),
+                    row(1,"futures trade","USD","1000","1008",execution=trade,realized_pnl="10",fee="2"),
+                    row(2,"funding rate change","USD","1008","1007",contract="PF_XBTUSD",realized_funding="-1"),
+                    row(3,"futures liquidation","PF_XBTUSD","1","0",execution=liquidation,trade_price="95",realized_pnl="-5",liquidation_fee="2"),
+                    row(4,"futures liquidation","USD","1007","1000",execution=liquidation,realized_pnl="-5",liquidation_fee="2"),
+                    row(5,"cross-exchange transfer","USD","1000","1050",booking_uid=transfer,fee="0"),
+                    row(6,"transfer","USD","1050","1040",booking_uid="wallet-transfer-"+str(first),fee="0"),
+                    row(7,"transfer","USD","0","10",booking_uid="wallet-transfer-"+str(first),margin_account="holding",fee="0"),
+                ], [{"fill_id":trade,"symbol":"PF_XBTUSD","side":"buy","size":"1","price":"100","fillTime":stamp.isoformat(),"fillType":"taker"},
+                    {"fill_id":liquidation,"symbol":"PF_XBTUSD","side":"sell","size":"1","price":"95","fillTime":stamp.isoformat(),"fillType":"liquidation"}]
+            def archive_history(rows,fills,rid,after=None):
+                raw=fr.capture_history(authorized=True,clock=lambda:now[0],after_id=after,
+                    fetch=lambda endpoint,params: {"result":"success","serverTime":now[0].isoformat(),"fills":fills}
+                     if endpoint=="fills" else {"accountUid":"synthetic-account","logs":rows})
+                self.assertEqual(raw["stato"],"OSSERVATO")
+                payload=rt.encode(raw);sha=rt.sha(payload);stamp=rt.iso(now[0])
+                uid=rt.sha(rt.encode([rid,"futures_account_history",stamp,sha]))
+                with store.connection() as c:
+                    c.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
+                        (uid,rid,"futures_account_history",stamp,stamp,sha,rt.sqlite3.Binary(rt.zlib.compress(payload)),len(payload),"OSSERVATO"))
+                    c.commit()
+            rows,fills=history_rows(1,now[0]-dt.timedelta(minutes=1))
+            archive_history(rows,fills,"history-a")
+            archive_history(rows,fills,"history-b")
+            spot_rows=[{"txid":"synthetic-ledger-1","refid":"internal-spot-1","type":"transfer","subtype":"spottofutures",
+                        "asset":"USD","time":rows[5]["date"],"amount":"-50","fee":"0","balance":"100"}]
+            stack.enter_context(mock.patch.object(ks,"_read_ledger",return_value={"righe":spot_rows,"finestre":[]}))
+            with store.connection() as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],0)
             result=rt._real_economic_producer(store,rid,**kwargs)
             self.assertEqual(result["economic_status"],"PRONTO_LOCALE")
             raw=(self.sync/result["handoff_file"]).read_bytes()
@@ -1165,6 +1203,55 @@ class EconomicCircuitTests(unittest.TestCase):
             from decimal import Decimal
             self.assertEqual(Decimal(comp["scenari"]["principale"]["im_cross_usd"]),Decimal("20"))
             self.assertEqual(Decimal(comp["scenari"]["principale"]["mm_cross_usd"]),Decimal("10"))
+            history=comp["storico_contabile_origine"]
+            self.assertEqual(len(history["eventi"]),8)
+            self.assertEqual(len(history["esecuzioni"]),2)
+            self.assertEqual(history["liquidazioni_osservate"],1)
+            totals=history["totali"]["per_valuta"]["USD"]
+            self.assertEqual(Decimal(totals["delta_saldo"]),50)
+            self.assertEqual(Decimal(totals["delta_economico"]),0)
+            self.assertEqual(Decimal(totals["componenti"]["realized_pnl"]),5)
+            self.assertEqual(Decimal(totals["componenti"]["fee"]),2)
+            self.assertEqual(Decimal(totals["componenti"]["realized_funding"]),-1)
+            self.assertEqual(Decimal(totals["componenti"]["liquidation_fee"]),2)
+            self.assertEqual(comp["riconciliazione_movimenti_kdd03"]["spot_futures_abbinati"],1)
+            self.assertEqual(len(comp["riconciliazione_movimenti_kdd03"]["trasferimenti_interni"]),2)
+            # History does not add its cash delta to the current portfolio.
+            self.assertEqual(Decimal(comp["capitale_iniziale_eur"]),2980)
+            self.assertEqual(comp["riconciliazione_saldi_log"]["stato"],"CONFRONTO_PUNTUALE_NON_STORICO_INTEGRALE")
+            # Public path cannot touch a private Futures endpoint or expose the archive.
+            public_id=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"])["request_id"]
+            pub=rt._real_economic_producer(store,public_id,**{**kwargs,"futures_fetch":lambda *a: self.fail("private Futures request")})
+            pe=rt.read_economic_evidence(request_id=public_id,root=root)["payload"]
+            self.assertFalse(bridge.wallet.futures_private_content(pe["futures"]))
+            self.assertNotIn("storico_contabile",pe["futures"])
+            self.assertEqual(pub["economic_status"],"PRONTO_LOCALE")
+            pp={**p,"evidenze_sha256":pub["economic_sha"]}
+            pc=bridge.prospective_comparison(pp,origin,economic_evidence=pe)
+            self.assertIsNone(pc["riconciliazione"])
+            pr=pc["scenari"]["principale"]
+            self.assertEqual(Decimal(pr["delta_ipotetico_futures_usd"]),10)
+            self.assertIsNone(pr["patrimonio_finale_eur"])
+            self.assertIsNone(pr["equity_margine_usd"])
+            self.assertEqual(Decimal(pr["im_teorico_lordo_usd"]),20)
+            bridge.require_current_evidence(pp,origin,pe)
+            # Authorized read and no transfer, in the real queue, no trial.
+            local=rt.Store(self.original.home/"local-only")
+            lid=local.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD"],wallet_mode="SEPARATO",futures_private=True)["request_id"]
+            local.process_queue(lambda s,rid,unused: rt._real_economic_producer(s,rid,**kwargs),now=now[0])
+            self.assertEqual(local.dossier_status(lid)[0]["publication_state"],"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO")
+            self.assertIsNone(local.dossier_status(lid)[0]["handoff_file"])
+            with self.assertRaises(bridge.BridgeError):
+                ex.export_economic_evidence(rt.read_economic_evidence(request_id=lid,root=local.root)["payload"],clock=lambda:now[0])
+            with local.connection() as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],0)
+            # Inactive Futures account is not an empty wallet and still allows public analysis.
+            inactive_id=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],futures_private=True,futures_export=True)["request_id"]
+            inactive=rt._real_economic_producer(store,inactive_id,**{**kwargs,"futures_fetch":lambda *a: {"error":"accountInactive"}})
+            ie=rt.read_economic_evidence(request_id=inactive_id,root=root)["payload"]
+            ic=bridge.prospective_comparison({**p,"evidenze_sha256":inactive["economic_sha"]},origin,economic_evidence=ie)
+            self.assertIsNone(ic["riconciliazione"])
+            self.assertEqual(ic["scenari"]["principale"]["stato_futures"],"SIMULAZIONE_PUBBLICA_INCREMENTALE")
             digest=ex.receive(bridge.canonical(p))
             self.assertEqual(ex.pending()[0],p)
             self.assertIn(digest,ex.render_page("TOKEN"))
@@ -1175,6 +1262,8 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(ex.record_decision(bridge.canonical({"sha256":digest,"stato":"RINVIATA",
                                    "nota":"Decisione sintetica per prova archivio"})),"INSERITO")
             now[0]+=dt.timedelta(hours=1)
+            later_rows,later_fills=history_rows(9,now[0]-dt.timedelta(minutes=1))
+            archive_history(later_rows,later_fills,"history-later",after=8)
             rid2=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"],wallet_mode="SEPARATO",futures_private=True,futures_export=True)["request_id"]
             rt._real_economic_producer(store,rid2,**kwargs)
             review=ex.review_archived_proposal(digest,now=now[0])
@@ -1183,6 +1272,14 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(review["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
             self.assertEqual(review["scenari"]["principale"]["pnl_mark_futures_usd"],"0")
             self.assertIsNotNone(review["scenari"]["principale"]["valore_eur"])
+            actual=review["contabilita_futures_osservata"]
+            self.assertEqual(len(actual["eventi"]),8)
+            self.assertEqual(len(actual["esecuzioni"]),2)
+            self.assertEqual(actual["liquidazioni_osservate"],1)
+            self.assertEqual(actual["attribuzione_proposta"],"NON_ATTESTATA")
+            self.assertEqual(Decimal(actual["totali"]["per_valuta"]["USD"]["delta_saldo"]),50)
+            self.assertEqual(review["scenari"]["principale"]["funding_realizzato"],"NON_ATTESTATO")
+            self.assertIn("Contabilità Futures osservata",ex.review_html(digest))
 
     def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
         import contextlib

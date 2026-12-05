@@ -569,7 +569,11 @@ def decision_home():
     proposal_featured=(proposal_current and proposal_base_recent
                        and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE")
     current_article="".join(blocks[historical_start:]) if proposal_featured else ""
+    public_futures=False
     if proposal_featured:
+        if proposal.get("schema")==exchange.bridge.SCHEMA_FUTURES:
+            view=exchange.bridge.prospective_comparison(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
+            public_futures=view.get("riconciliazione") is None
         current_article+=exchange.bridge.prospective_html(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
     historical_proposals = ("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
     del blocks[historical_start:]
@@ -577,7 +581,7 @@ def decision_home():
         # Keep the actual original article only here; the late GPT section
         # below links to it without another copy of the scenario.
         blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"
-            "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>"+current_article+"</section>")
+            ("<p><strong>Analisi pubblica Futures condizionale · SOLO PROVA</strong></p>" if public_futures else "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>")+current_article+"</section>")
     elif economic_proposal and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
         blocks.insert(1,"<section id='kdd-pending-document' aria-label='Proposta ricevuta da riesaminare'>"
             "<p><strong>Proposta GPT ricevuta · DA AGGIORNARE</strong></p>"
