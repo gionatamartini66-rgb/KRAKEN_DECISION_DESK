@@ -180,3 +180,201 @@ class FamilyJobTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class AutonomyTests(unittest.TestCase):
+    setUp=FamilyJobTests.setUp
+    insert=FamilyJobTests.insert
+    def test_trial_expiry_and_private_gate(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.configure_trial(self.store,now+dt.timedelta(hours=1),now=now)
+        self.assertEqual(self.store.run_due(lambda *a:self.fail("C bypass"),now),[])
+        x=core.real_family_worker(self.store,"wallet_spot","test",0)
+        self.assertEqual(x["state"],"RINVIATO_BUDGET")
+        self.assertEqual(svc.tick(self.store,now+dt.timedelta(hours=2)),"INATTIVO")
+        self.assertFalse(any(row[3] for row in self.store.status()["jobs"]))
+        self.assertEqual(self.store.status()["dossiers"],{})
+
+    def test_priority_and_crash_does_not_consume_siblings(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.configure_trial(self.store,now+dt.timedelta(hours=1),now=now)
+        self.store.enqueue_dossier("explicit",now)
+        events=[]
+        def producer(*args):
+            events.append("explicit")
+            raise RuntimeError("fixture")
+        self.assertEqual(svc.tick(self.store,now,producer=producer),"RICHIESTA_ESPLICITA")
+        self.assertEqual(events,["explicit"])
+        with self.assertRaises(KeyboardInterrupt):
+            self.store.run_due(lambda *a:(_ for _ in ()).throw(KeyboardInterrupt()),
+                               now,limit=1,reservation=lambda _:1)
+        self.assertEqual(sum(r[2]>int(now.timestamp()) for r in self.store.status()["jobs"]),1)
+        r=self.store.run_due(lambda n,i,d:{"payload":{"fixture":True},"observed_at":core.iso(now)},
+                             now,limit=1,reservation=lambda _:1)
+        self.assertEqual(len(r),1)
+        self.assertEqual(svc.used_calls(self.store,now),2)
+        with self.store.connection() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM runs WHERE status='INTERROTTO'").fetchone()[0],1)
+
+    def test_alert_dedup_focus_and_history_replay(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.schema(self.store)
+        def snap(v):return {"quotazioni_riesame":{"righe":[{"pair_key":"XBTUSD","pair":"BTC/USD","quote":"USD","prezzo_quote":str(v)}]}}
+        self.insert("market_catalog",snap(100),now-dt.timedelta(minutes=20))
+        self.insert("market_catalog",snap(104),now)
+        self.assertEqual(len(svc.alerts(self.store,now)),1)
+        self.assertEqual(svc.alerts(self.store,now),[])
+        self.assertEqual(svc.focus(self.store,now),["XBTUSD"])
+        self.assertEqual(svc.focus(self.store,now+dt.timedelta(hours=2)),[])
+        root=Path(self.tmp.name)/"sync";root.mkdir()
+        names=svc.export_pending(self.store,root)
+        self.assertEqual(len(names),2)
+        self.assertEqual(svc.export_pending(self.store,root),[])
+        for name in names:
+            self.assertEqual(core.sha((root/name).read_bytes()),name.split("_")[-1][:-5])
+        with self.store.connection() as c:c.execute("DELETE FROM monitor_exports")
+        self.assertEqual(svc.export_pending(self.store,root),names)
+        self.assertEqual(len(list(root.iterdir())),2)
+        page=svc.history(self.store,"market_catalog",limit=1)
+        self.assertTrue(page["next_cursor"])
+        self.assertEqual(len(svc.history(self.store,"market_catalog",page["next_cursor"],limit=1)["observations"]),1)
+        self.assertIn("BTC/USD",svc.render_status(self.store))
+        self.assertEqual(self.store.status()["dossiers"],{})
+
+    def test_extra_preserves_due_and_dependency_order(self):
+        from scripts import kdd27_service as svc
+        now=core.instant()
+        svc.configure_trial(self.store,now+dt.timedelta(hours=1),now=now)
+        names=[]
+        def worker(n,i,d):
+            names.append(n)
+            return {"payload":{"fixture":True},"observed_at":core.iso(now)}
+        self.store.run_due(worker,now,reservation=lambda _:0)
+        self.assertLess(names.index("market_catalog"),names.index("scanner"))
+        self.assertLess(names.index("wallet_spot"),names.index("portfolio_4tf"))
+        self.assertLess(names.index("scanner"),names.index("portfolio_4tf"))
+        before=self.store.status()["jobs"]
+        self.store.run_due(worker,now+dt.timedelta(seconds=1),limit=1,
+                           reservation=lambda _:0,extra_family="spot_book")
+        self.assertEqual(names[-1],"spot_book")
+        self.assertEqual(before,self.store.status()["jobs"])
+
+    def test_catalogue_reuse_preserves_metadata_clock(self):
+        from unittest import mock
+        import decision_desk as desk
+        now=core.instant()
+        old=now-dt.timedelta(minutes=10)
+        pairs={"XBTUSD":{"status":"online","wsname":"XBT/USD"}}
+        self.insert("market_catalog",{"pairs":pairs,"tickers":{},"catalogo_osservato_utc":core.iso(old)},old)
+        calls=[]
+        def fetch(endpoint,**kwargs):
+            calls.append(endpoint)
+            return {}
+        with mock.patch.object(desk,"kraken",side_effect=fetch):
+            result=families.collect(self.store,"market_catalog",now,overrides={"kraken":fetch})
+        self.assertEqual(calls,["Ticker"])
+        self.assertEqual(result["payload"]["catalogo_osservato_utc"],core.iso(old))
+        self.assertTrue(result["payload"]["catalogo_riusato"])
+
+    def test_independent_drive_copy_and_disabled_service_templates(self):
+        from scripts import kdd27_service as svc
+        import shutil
+        now=core.instant()
+        svc.schema(self.store)
+        self.insert("market_catalog",{"value":1},now)
+        root=Path(self.tmp.name)/"out";root.mkdir()
+        files=svc.export_pending(self.store,root)
+        downloaded=Path(self.tmp.name)/"download";downloaded.mkdir()
+        path=downloaded/files[0];shutil.copyfile(root/files[0],path)
+        with mock.patch("scripts.kdd_drive_exchange.EXCHANGE_ROOT",root):
+            with self.assertRaises(ValueError):svc.verify_drive_copy(self.store,root/files[0],"fixture_id")
+            ident=svc.verify_drive_copy(self.store,path,"fixture_id")
+            self.assertTrue(ident)
+            path.write_bytes(b"bad")
+            with self.assertRaises(ValueError):svc.verify_drive_copy(self.store,path,"fixture_id")
+        self.assertEqual(svc.status(self.store)["drive_verified_copies"],1)
+        dest=Path(self.tmp.name)/"templates"
+        svc.prepare_services(dest,"/fictional/root","/fictional/python","/fictional/bash","/fictional/bin/sv")
+        for name in ("kdd-monitor","kdd-web"):
+            self.assertTrue((dest/name/"down").exists())
+            self.assertTrue((dest/name/"run").stat().st_mode & 0o100)
+
+    def test_4tf_shared_queue_progression_churn_and_history(self):
+        from scripts.test_kdd_portfolio_4tf import candles,catalogue
+        import patrimonio_4tf
+        now=dt.datetime(2026,11,1,17,31,tzinfo=dt.timezone.utc)
+        self.insert("wallet_spot",{"wallet":{"posizioni":[{"token":"BTC"}]}},now)
+        self.insert("market_catalog",{"pairs":catalogue(["BTC","ETH","SOL"]),"tickers":{}},now)
+        short=[{"token":"BTC","pair_key":"PAIRBTC"},{"token":"ETH","pair_key":"PAIRETH"},
+               {"token":"SOL","pair_key":"PAIRSOL"},{"token":"ALT","pair_key":"PAIRBTC"}]
+        self.insert("scanner",{"shortlist":short},now)
+        calls=[]
+        def fetch(endpoint,**kw):
+            self.assertEqual(endpoint,"OHLC")
+            calls.append((kw["pair"],kw["interval"]))
+            label={15:"15m",60:"1h",240:"4h",1440:"1d"}[kw["interval"]]
+            return {kw["pair"]:candles(label,now=now),"last":0}
+        def cycle(i,cap):
+            at=now+dt.timedelta(seconds=i)
+            out=families.collect(self.store,"portfolio_4tf",at,overrides={"kraken":fetch,"max_calls":cap})
+            payload=out["payload"]
+            ident=self.insert("portfolio_4tf",payload,at)
+            with self.store.connection() as c:
+                c.execute("INSERT OR REPLACE INTO cursors VALUES(?,?,?)",
+                          ("portfolio_4tf",core.encode(out["cursor"]).decode(),core.iso(at)))
+            return payload,ident
+        with mock.patch.object(patrimonio_4tf.time,"sleep"):
+            for i in range(1,7):
+                payload,ident=cycle(i,2)
+                self.assertEqual(len(payload["posizioni"]),1)
+                self.assertEqual(len(payload["candidati"]),4)
+                self.assertEqual(payload["candidati"][-1]["stato"],"COPPIA_NON_VERIFICATA")
+                self.assertEqual(payload["posizioni"][0]["timeframe"],payload["candidati"][0]["timeframe"])
+            self.assertEqual(len(calls),12)
+            self.assertEqual(len(set(calls)),12)
+            self.assertEqual(payload["copertura_periodica"]["aggiornati"],12)
+            original=payload["candidati"][1]["timeframe"]["1H"]["rilevazione_utc"]
+            # ETH exits; its immutable old sample remains readable.
+            self.insert("scanner",{"shortlist":[short[0],short[2]]},now+dt.timedelta(seconds=7))
+            out,_=cycle(8,2)
+            self.assertNotIn("ETH",[r["token"] for r in out["candidati"]])
+            with self.store.connection() as c:
+                self.assertIsNotNone(c.execute("SELECT 1 FROM observations WHERE observation_id=?",(ident,)).fetchone())
+            # Re-entry while closes are still valid: retrieve exact archived series, no new OHLC.
+            self.insert("scanner",{"shortlist":short[:3]},now+dt.timedelta(seconds=9))
+            out,_=cycle(10,2)
+            self.assertEqual(len(calls),12)
+            self.assertEqual(out["candidati"][1]["timeframe"]["1H"]["rilevazione_utc"],original)
+            self.assertEqual(out["candidati"][1]["stato"],"COMPLETO")
+            from scripts import kdd27_service as svc
+            page=svc.render_status(self.store)
+            self.assertIn("Candidato scanner",page)
+            self.assertIn("ETH",page)
+            self.assertIn("Stati alla raccolta",page)
+
+    def test_4tf_reuses_verified_scanner_hour_without_new_request(self):
+        from scripts.test_kdd_portfolio_4tf import candles,catalogue
+        import patrimonio_4tf,ricerca_setup,mercati_spot,grafico_4h
+        now=dt.datetime(2026,11,1,17,31,tzinfo=dt.timezone.utc)
+        self.insert("wallet_spot",{"wallet":{"posizioni":[{"token":"ETH"}]}},now)
+        self.insert("market_catalog",{"pairs":catalogue(["ETH"]),"tickers":{}},now)
+        calls=[]
+        def fetch(endpoint,**kw):
+            self.assertEqual(endpoint,"OHLC")
+            calls.append((kw["pair"],kw["interval"]))
+            label={15:"15m",60:"1h",240:"4h",1440:"1d"}[kw["interval"]]
+            return {kw["pair"]:candles(label,now=now),"last":0}
+        def scan(markets,conf,f,at,**kwargs):
+            f("OHLC",pair="PAIRETH",interval=60)
+            return [{"token":"ETH","pair_key":"PAIRETH"}],{"ciclo":1},{}
+        with mock.patch.object(ricerca_setup,"scan",side_effect=scan),mock.patch.object(mercati_spot,"assemble",return_value=({},{})),mock.patch.object(patrimonio_4tf.time,"sleep"):
+            s=families.collect(self.store,"scanner",now,overrides={"kraken":fetch})
+            self.assertIn("PAIRETH",s["payload"]["ohlc_1h_verificato"])
+            self.insert("scanner",s["payload"],now)
+            p=families.collect(self.store,"portfolio_4tf",now+dt.timedelta(seconds=1),overrides={"kraken":fetch})["payload"]
+        self.assertEqual(calls.count(("PAIRETH",60)),1)
+        self.assertEqual(len(calls),4)
+        self.assertEqual(p["posizioni"][0]["timeframe"],p["candidati"][0]["timeframe"])
+        self.assertEqual(p["candidati"][0]["timeframe"]["1H"]["rilevazione_utc"],s["payload"]["ohlc_1h_verificato"]["PAIRETH"]["rilevazione_utc"])

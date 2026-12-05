@@ -108,7 +108,9 @@ def analyze_frame(data, now):
 
 
 def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
-            old_4h=None, max_queries=MAX_OHLC_PER_REFRESH, pause=None):
+            old_4h=None, max_queries=MAX_OHLC_PER_REFRESH, pause=None,
+            previous=None, rotation=0, periodic=False, frame_rotation=0,
+            candidates=None, pending=None, archived_frames=None, observed_clock=None):
     """One entry PER original wallet row, independent of scanner sample size.
 
     Requests are bounded; if budget is exhausted all rows remain visible with
@@ -185,49 +187,137 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
             for label, _ in LABELS:
                 entry["timeframe"][label]["motivo"] = entry["stato"]
         entries.append(entry)
-    cache = {}
-    for label, tf in LABELS:
-        for entry in entries:
-            meta = entry.get("_meta")
-            if meta is None:
-                continue
-            cache_key = (meta["pair_key"], label)
+    # For autonomous acquisition only, retain two distinct rosters. Both
+    # consume a single native-pair/timeframe cache and a single fair queue.
+    candidate_entries=[]
+    if periodic:
+        seen=set()
+        for index,row in enumerate(candidates or []):
+            token=row.get("token") if isinstance(row,dict) else None
+            key=row.get("pair_key") if isinstance(row,dict) else None
+            pair=row.get("pair") if isinstance(row,dict) else None
+            sym,valid=desk.wallet_symbol(token)
+            canonical=canonical_base(sym) if valid else None
+            entry={"indice":index,"token":sym,"pair_key":key,"coppia":pair,
+                   "stato":"IN_ANALISI","timeframe":{label:{"timeframe":label,
+                   "stato":"NON_DISPONIBILE","motivo":"Non acquisito"} for label,_ in LABELS}}
+            meta=catalog.get(key) if isinstance(key,str) else None
+            if not canonical or canonical in seen:
+                entry["stato"]="IDENTITA_ASSENTE_O_DUPLICATA"
+            elif not meta or canonical_base(meta["base"])!=canonical or meta["quote"] not in QUOTES or (pair is not None and pair!=meta["pair"]):
+                entry["stato"]="COPPIA_NON_VERIFICATA"
+            else:
+                entry.update(coppia=meta["pair"],asset_base=meta["base"],
+                             valuta_quotazione=meta["quote"],_meta=meta)
+            if canonical:seen.add(canonical)
+            if entry["stato"]!="IN_ANALISI":
+                for frame in entry["timeframe"].values():frame["motivo"]=entry["stato"]
+            candidate_entries.append(entry)
+        entries+=candidate_entries
+    cache={}
+    old_rows=dict(archived_frames or {})
+    # Native pair identity, not roster membership. A candidate becoming
+    # a holding (or vice versa) can reuse exactly the same closed candles.
+    for row in (previous or {}).get("posizioni",[])+(previous or {}).get("candidati",[]):
+        if not isinstance(row,dict):continue
+        for label,frame in row.get("timeframe",{}).items():
+            if isinstance(frame,dict) and frame.get("stato")=="AGGIORNATO":
+                key=(row.get("pair_key"),label)
+                old=old_rows.get(key,{})
+                if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc","")) >= (old.get("chiusura_utc",""),old.get("rilevazione_utc","")):
+                    old_rows[key]=frame
+    if entries:
+        rotation=int(rotation)%len(entries)
+    rotated=entries[rotation:]+entries[:rotation]
+    tasks=[(entry,label,tf) for label,tf in LABELS for entry in rotated if entry.get("_meta")]
+    if periodic:
+        by_key={}
+        for entry,label,tf in tasks:
+            by_key.setdefault((entry["_meta"]["pair_key"],label),(entry,label,tf))
+        order=[]; seen_keys=set()
+        for item in pending or []:
+            if isinstance(item,(list,tuple)) and len(item)==2 and all(isinstance(v,str) for v in item):
+                key=tuple(item)
+                if key in by_key and key not in seen_keys:
+                    order.append(key);seen_keys.add(key)
+        # New entries join the tail. Each attempted or freshly satisfied
+        # key moves to the tail, even on upstream failure. Deferred keys
+        # retain their position. No frame or roster can monopolise the cap.
+        order.extend(key for key in by_key if key not in seen_keys)
+        tasks=[by_key[k] for k in order]
+        deferred=[]; completed=[]
+    for entry,label,tf in tasks:
+        meta=entry["_meta"]
+        cache_key=(meta["pair_key"],label)
+        if cache_key not in cache:
+            frame = None
+            old=old_rows.get(cache_key,{})
+            if (old.get("stato")=="AGGIORNATO" and old.get("pair_key")==meta["pair_key"]
+                    and old.get("coppia")==meta["pair"] and canonical_base(old.get("asset_base"))==canonical_base(meta["base"])):
+                try:
+                    candidate={"timeframe":label,"observed_utc":old["rilevazione_utc"],
+                               "closed_at_utc":old["chiusura_utc"],"pair":meta["pair"],
+                               "pair_key":meta["pair_key"],"token":meta["base"],
+                               "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
+                               "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
+                    check_time=observed_clock() if observed_clock is not None else now
+                    if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
+                        # Preserve upstream observation and close clocks.
+                        cache[cache_key]=analyze_frame(candidate,check_time)
+                        result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
+                        if periodic:completed.append(cache_key)
+                        entry["timeframe"][label]=cache[cache_key]
+                        continue
+                except (ValueError,KeyError,TypeError,ArithmeticError):
+                    pass
+            if label == "4H" and isinstance(old_4h, dict):
+                try:
+                    frame = from_old_4h(old_4h.get(entry["token"]), meta, now)
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    frame = None
+                if frame is not None:
+                    result["riusi_4h"] += 1
+            if frame is None:
+                if result["richieste_ohlc"] >= max_queries:
+                    cache[cache_key] = {"timeframe": label, "stato": "RINVIATO_BUDGET",
+                                        "motivo": "Budget chiamate OHLC esaurito"}
+                else:
+                    result["richieste_ohlc"] += 1
+                    try:
+                        raw = fetch("OHLC", pair=meta["pair_key"],
+                                    interval=charts.TIMEFRAMES[tf][0])
+                        checked = serve.checked_spot_ohlc(raw, meta)
+                        acquired=observed_clock() if observed_clock is not None else now
+                        frame = charts.data_from_kraken_ohlc(
+                            checked, tf, now=acquired, pair=meta["pair"],
+                            token=meta["base"], pair_key=meta["pair_key"])
+                    except (OSError, RuntimeError, ValueError, KeyError,
+                            TypeError, IndexError, OverflowError) as exc:
+                        cache[cache_key] = {"timeframe": label, "stato": "NON_DISPONIBILE",
+                                            "motivo": type(exc).__name__ + ": " + str(exc)[:105]}
+                    if pause is not None:
+                        pause(0.25)
             if cache_key not in cache:
-                frame = None
-                if label == "4H" and isinstance(old_4h, dict):
-                    try:
-                        frame = from_old_4h(old_4h.get(entry["token"]), meta, now)
-                    except (KeyError, ValueError, TypeError, OverflowError):
-                        frame = None
-                    if frame is not None:
-                        result["riusi_4h"] += 1
-                if frame is None:
-                    if result["richieste_ohlc"] >= max_queries:
-                        cache[cache_key] = {"timeframe": label, "stato": "RINVIATO_BUDGET",
-                                            "motivo": "Budget chiamate OHLC esaurito"}
-                    else:
-                        result["richieste_ohlc"] += 1
-                        try:
-                            raw = fetch("OHLC", pair=meta["pair_key"],
-                                        interval=charts.TIMEFRAMES[tf][0])
-                            checked = serve.checked_spot_ohlc(raw, meta)
-                            frame = charts.data_from_kraken_ohlc(
-                                checked, tf, now=now, pair=meta["pair"],
-                                token=meta["base"], pair_key=meta["pair_key"])
-                        except (OSError, RuntimeError, ValueError, KeyError,
-                                TypeError, IndexError, OverflowError) as exc:
-                            cache[cache_key] = {"timeframe": label, "stato": "NON_DISPONIBILE",
-                                                "motivo": type(exc).__name__ + ": " + str(exc)[:105]}
-                        if pause is not None:
-                            pause(0.25)
-                if cache_key not in cache:
-                    try:
-                        cache[cache_key] = analyze_frame(frame, now)
-                    except (KeyError, ValueError, TypeError, IndexError, OverflowError,
-                            ZeroDivisionError) as exc:
-                        cache[cache_key] = {"timeframe": label, "stato": "NON_VALIDO",
-                                            "motivo": type(exc).__name__ + ": dati tecnici non verificabili"}
-            entry["timeframe"][label] = cache[cache_key]
+                try:
+                    cache[cache_key] = analyze_frame(frame, observed_clock() if observed_clock is not None else now)
+                except (KeyError, ValueError, TypeError, IndexError, OverflowError,
+                        ZeroDivisionError) as exc:
+                    cache[cache_key] = {"timeframe": label, "stato": "NON_VALIDO",
+                                        "motivo": type(exc).__name__ + ": dati tecnici non verificabili"}
+        entry["timeframe"][label] = cache[cache_key]
+        if periodic:
+            (deferred if cache[cache_key]["stato"]=="RINVIATO_BUDGET" else completed).append(cache_key)
+    if periodic:
+        # Assign shared frames to every matching row, including held/candidate overlap.
+        for entry in entries:
+            if entry.get("_meta"):
+                for label,_ in LABELS:
+                    entry["timeframe"][label]=cache[(entry["_meta"]["pair_key"],label)]
+        result["prossima_coda"]=[list(k) for k in deferred+completed]
+        result["candidati"]=[]
+        result["copertura_periodica"]={"coppie_timeframe_unici":len(cache),
+            "aggiornati":sum(v["stato"]=="AGGIORNATO" for v in cache.values()),
+            "rinviati_budget":len(deferred)}
     for entry in entries:
         entry.pop("_meta", None)
         if entry["stato"] == "IN_ANALISI":
@@ -235,7 +325,13 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
             entry["stato"] = ("COMPLETO" if all(v["stato"] == "AGGIORNATO" for v in vals)
                               else "PARZIALE")
         entry["confronto_figure_4tf"] = kdd_candles.compare_context(entry["timeframe"])
-        result["posizioni"].append(entry)
+        if periodic and any(entry is candidate for candidate in candidate_entries):
+            result["candidati"].append(entry)
+        else:
+            result["posizioni"].append(entry)
+    if periodic:
+        result["prossima_rotazione"]=0
+        result["prossimo_frame"]=0
     return result
 
 

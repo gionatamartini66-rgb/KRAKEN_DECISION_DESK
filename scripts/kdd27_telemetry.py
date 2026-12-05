@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import datetime as dt
-import functools
+import email.utils
 import inspect
 import json
 import resource
@@ -49,7 +49,7 @@ def provider(url):
     hostname = urllib.parse.urlsplit(url).hostname or "unknown"
     if hostname.endswith("kraken.com"):
         return "kraken"
-    if hostname.endswith("binance.com"):
+    if hostname in ("binance.com","binance.vision") or hostname.endswith((".binance.com",".binance.vision")):
         return "binance"
     if "coingecko" in hostname:
         return "coingecko"
@@ -58,6 +58,10 @@ def provider(url):
     if hostname.endswith("llama.fi"):
         return "defillama"
     return hostname[:64]
+
+
+class MeterBudget(OSError, RuntimeError):
+    pass
 
 
 class ResponseMeter:
@@ -96,6 +100,7 @@ def traced_urlopen(*args, **kwargs):
     label = source_module()
     source = provider(url)
     owner = (label, source)
+    meter.admit(source)
     start = time.monotonic()
     try:
         res = ORIGINAL(*args, **kwargs)
@@ -111,11 +116,20 @@ def traced_urlopen(*args, **kwargs):
 
 
 class Telemetry:
-    def __init__(self):
+    def __init__(self, *, max_calls=None, paused=None):
+        self.max_calls=max_calls
+        self.paused=set(paused or ())
+        self.budget_denied=0
         self.rows = {}
         self.total = {"calls": 0, "bytes": 0, "errors": 0}
         self.rate_limits = {}
         self.token = None
+
+    def admit(self, source):
+        if source in self.paused or source in self.rate_limits or (
+                self.max_calls is not None and self.total["calls"]>=self.max_calls):
+            self.budget_denied+=1
+            raise MeterBudget("PROVIDER_PAUSED_OR_BUDGET")
 
     def throttle(self, provider, retry_after):
         # A provider Retry-After takes precedence; without it the local
@@ -125,6 +139,15 @@ class Telemetry:
             seconds=int(retry_after.strip())
             if not 1<=seconds<=86400:
                 seconds=None
+        elif isinstance(retry_after,str):
+            try:
+                until=email.utils.parsedate_to_datetime(retry_after)
+                if until.tzinfo is not None:
+                    seconds=max(1,int((until-dt.datetime.now(dt.timezone.utc)).total_seconds())+1)
+                    if seconds>86400:
+                        seconds=None
+            except (ValueError,TypeError,OverflowError):
+                pass
         self.rate_limits[provider]=seconds
 
 
@@ -152,6 +175,7 @@ class Telemetry:
         self.token = ACTIVE.set(self)
         self.started_wall = time.monotonic()
         self.started_cpu = time.process_time()
+        self.started_thread_cpu = time.thread_time()
         self.started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
         return self
 
@@ -159,6 +183,7 @@ class Telemetry:
         self.ended_utc = dt.datetime.now(dt.timezone.utc).isoformat()
         self.elapsed_s = time.monotonic()-self.started_wall
         self.cpu_s = time.process_time()-self.started_cpu
+        self.thread_cpu_s = time.thread_time()-self.started_thread_cpu
         ACTIVE.reset(self.token)
         urllib.request.urlopen = self._previous_urlopen
         PATCH_LOCK.release()
@@ -171,6 +196,9 @@ class Telemetry:
             "ended_utc": self.ended_utc,
             "duration_s": round(self.elapsed_s, 4),
             "cpu_process_s": round(self.cpu_s, 4),
+            "cpu_thread_s":round(self.thread_cpu_s,4),
+            "battery":"NON_MISURATA",
+            "budget_denied":self.budget_denied,
             "rss_hwm_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             "total": self.total,
             "sources": sorted(self.rows.values(),key=lambda row:(row["module"],row["provider"])),

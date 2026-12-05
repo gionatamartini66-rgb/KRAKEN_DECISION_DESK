@@ -246,13 +246,14 @@ class Store:
                 provider=entry.get("provider")
                 if not isinstance(provider,str) or not 1<=len(provider)<=64:
                     continue
-                row=c.execute("SELECT attempts FROM provider_pauses"
+                row=c.execute("SELECT attempts,until_utc FROM provider_pauses"
                               " WHERE provider=?",(provider,)).fetchone()
                 attempts=(row[0]+1) if row else 1
                 retry=entry.get("retry_after_s")
                 if type(retry) is not int or not 1<=retry<=86400:
                     retry=min(3600,60*(2**min(attempts,5)))
                 until=iso(moment+dt.timedelta(seconds=retry))
+                if row:until=max(until,row[1])
                 c.execute("INSERT INTO provider_pauses VALUES(?,?,?,?)"
                           " ON CONFLICT(provider) DO UPDATE SET"
                           " until_utc=excluded.until_utc,"
@@ -355,73 +356,108 @@ class Store:
         c.execute("UPDATE dossier_requests SET status='IN_ATTESA',"
                   " error='RIPRESA_DOPO_INTERRUZIONE' WHERE status='IN_CORSO'")
 
-    def run_due(self, worker, now=None):
-        """Execute only latest elapsed slot; record skipped nominal windows."""
+    def run_due(self, worker, now=None, *, limit=None, reservation=None, extra_family=None):
+        """One durable reservation at a time, dependency-first, no replay of missed slots.
+
+        The autonomous coordinator passes limit=1 so an explicit request can
+        take the shared runner lock between families. Existing callers can drain
+        the due set. A killed process cannot advance jobs it never started.
+        """
+        from scripts.kdd27_families import SPECS
         timestamp = int(instant(now).timestamp())
         with self.exclusive(nonblocking=True):
             with self.connection() as c:
                 c.execute("BEGIN IMMEDIATE")
                 self._recover(c)
+                if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trial_policy'").fetchone():
+                    active=c.execute("SELECT 1 FROM trial_policy WHERE starts<=? AND expires>?",(iso(instant(now)),iso(instant(now)))).fetchone()
+                    if not active:c.execute("UPDATE jobs SET enabled=0 WHERE profile='C'")
+                if reservation is None:
+                    # Profile C is executed exclusively by the budgeted coordinator.
+                    eligible=" AND profile!='C'"
+                else:eligible=""
                 rows = c.execute("SELECT name,interval_s,next_due_s FROM jobs"
-                                 " WHERE enabled=1 AND next_due_s<=?",
-                                 (timestamp,)).fetchall()
-                entries = []
-                for name, period, next_due in rows:
-                    missed = (timestamp - next_due) // period
-                    due = next_due + missed * period
-                    run_id = uuid.uuid4().hex
-                    c.execute("INSERT INTO runs(run_id,name,due_s,start_s,status,missed)"
-                              " VALUES(?,?,?,?,?,?)",
-                              (run_id, name, due, time.time(), "IN_CORSO", missed))
+                                 " WHERE enabled=1 AND next_due_s<=?"+eligible+
+                                 " ORDER BY next_due_s,name",(timestamp,)).fetchall()
+                c.commit()
+            extra=False
+            if not rows and reservation is not None and extra_family in SPECS:
+                with self.connection() as c:
+                    row=c.execute("SELECT name,interval_s,next_due_s FROM jobs WHERE name=? AND enabled=1",(extra_family,)).fetchone()
+                if row:
+                    rows=[(row[0],row[1],timestamp)]
+                    extra=True
+            by_name = {row[0]:row for row in rows}
+            ordered, visited = [], set()
+            def visit(name):
+                if name in visited or name not in by_name:
+                    return
+                visited.add(name)
+                spec=SPECS.get(name,{})
+                for dep in spec.get("dependencies",())+spec.get("optional_ordering_dependencies",()):
+                    visit(dep)
+                ordered.append(by_name[name])
+            for name,_,_ in rows:
+                visit(name)
+            results = []
+            for name,period,next_due in ordered[:limit]:
+                missed = (timestamp - next_due) // period
+                due = next_due + missed * period
+                run_id = uuid.uuid4().hex
+                reserved = reservation(name) if reservation else None
+                with self.connection() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    c.execute("INSERT INTO runs(run_id,name,due_s,start_s,status,missed,metrics_json)"
+                              " VALUES(?,?,?,?,?,?,?)",
+                              (run_id,name,due,time.time(),"IN_CORSO",missed,
+                               encode({"reserved_calls":reserved}).decode()
+                               if reserved is not None else None))
                     if missed:
                         c.execute("INSERT INTO gaps VALUES(?,?,?,?,?)",
-                                  (run_id, name, next_due, due - period, missed))
-                    c.execute("UPDATE jobs SET next_due_s=? WHERE name=?",
-                              (due + period, name))
-                    entries.append((run_id, name, due, missed))
-                c.commit()
-            results = []
-            for run_id, name, due, missed in entries:
+                                  (run_id,name,next_due,due-period,missed))
+                    if not extra:
+                        c.execute("UPDATE jobs SET next_due_s=? WHERE name=?",
+                                  (due+period,name))
+                    c.commit()
                 try:
-                    measurement = worker(name, run_id, due)
-                    if not isinstance(measurement, dict) or "payload" not in measurement:
+                    measurement = worker(name,run_id,due)
+                    if not isinstance(measurement,dict) or "payload" not in measurement:
                         raise ValueError("Worker must return payload")
-                    payload = measurement["payload"]
-                    serialized = encode(payload)
-                    digest = sha(serialized)
-                    measured_at = measurement.get("observed_at") or iso()
-                    metrics = measurement.get("metrics") or {}
-                    cursor = measurement.get("cursor")
-                    state = measurement.get("state", "OSSERVATO")
+                    payload=measurement["payload"]
+                    serialized=encode(payload)
+                    digest=sha(serialized)
+                    measured_at=measurement.get("observed_at") or iso()
+                    metrics=dict(measurement.get("metrics") or {})
+                    if reserved is not None:
+                        metrics["reserved_calls"]=reserved
+                    cursor=measurement.get("cursor")
+                    state=measurement.get("state","OSSERVATO")
                     if state not in ("OSSERVATO","NON_ACQUISITO","NON_DISPONIBILE",
                                      "RINVIATO_BUDGET"):
                         raise ValueError("Invalid producer observation state")
-                    observation_id = sha(encode([run_id, name, measured_at, digest]))
+                    observation_id=sha(encode([run_id,name,measured_at,digest]))
                     with self.connection() as c:
                         c.execute("BEGIN IMMEDIATE")
                         c.execute("INSERT OR IGNORE INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
-                                  (observation_id, run_id, name, measured_at, iso(),
-                                   digest, sqlite3.Binary(zlib.compress(serialized)),
-                                   len(serialized), state))
+                                  (observation_id,run_id,name,measured_at,iso(),digest,
+                                   sqlite3.Binary(zlib.compress(serialized)),len(serialized),state))
                         if cursor is not None:
                             c.execute("INSERT INTO cursors VALUES(?,?,?)"
                                       " ON CONFLICT(family) DO UPDATE SET "
                                       "data_json=excluded.data_json,updated_at=excluded.updated_at",
-                                      (name, encode(cursor).decode(), iso()))
-                        c.execute("UPDATE runs SET status=?,finish_s=?,"
-                                  "metrics_json=?,snapshot_sha=? WHERE run_id=?",
-                                  ("RIUSCITO" if state=="OSSERVATO" else state,
-                                   time.time(), encode(metrics).decode(), digest, run_id))
+                                      (name,encode(cursor).decode(),iso()))
+                        c.execute("UPDATE runs SET status=?,finish_s=?,metrics_json=?,snapshot_sha=? WHERE run_id=?",
+                                  ("RIUSCITO" if state=="OSSERVATO" else state,time.time(),
+                                   encode(metrics).decode(),digest,run_id))
                         c.commit()
-                    results.append({"run_id": run_id,
-                                    "status": "RIUSCITO" if state=="OSSERVATO" else state,
-                                    "missed": missed,"family":name,"sha256": digest})
+                    results.append({"run_id":run_id,"status":"RIUSCITO" if state=="OSSERVATO" else state,
+                                    "missed":missed,"family":name,"sha256":digest})
                 except Exception as exc:
                     with self.connection() as c:
-                        c.execute("UPDATE runs SET status='ERRORE',finish_s=?,error=?"
-                                  " WHERE run_id=?", (time.time(), type(exc).__name__, run_id))
-                    results.append({"run_id": run_id, "status": "ERRORE",
-                                    "error": type(exc).__name__, "missed": missed})
+                        c.execute("UPDATE runs SET status='ERRORE',finish_s=?,error=? WHERE run_id=?",
+                                  (time.time(),type(exc).__name__,run_id))
+                    results.append({"run_id":run_id,"status":"ERRORE",
+                                    "error":type(exc).__name__,"missed":missed,"family":name})
             return results
 
     def run_manual_monitor(self, worker, now=None):
@@ -659,7 +695,7 @@ class Store:
         return results
 
 
-def real_family_worker(store, name, run_id, due):
+def real_family_worker(store, name, run_id, due, *, max_calls=None, overrides=None, allow_private=False):
     """Execute ONE existing source producer in its own due window."""
     from scripts import kdd27_families as families
     from scripts.kdd27_telemetry import Telemetry
@@ -668,21 +704,37 @@ def real_family_worker(store, name, run_id, due):
         return real_monitor_worker(name,run_id,due)
     paused=store.active_pauses()
     blocked={p:paused[p] for p in families.FAMILY_PROVIDERS[name] if p in paused}
-    if blocked:
+    if blocked and name in ("wallet_spot","market_catalog","scanner","portfolio_4tf","spot_book","spot_trades","binance_catalog","binance_spot","futures_public","decision_review"):
         return {"payload":{"family":name,"stato":"RINVIATO_PROVIDER",
                            "provider_ripresa_utc":blocked},
                 "observed_at":iso(),"state":"RINVIATO_BUDGET",
-                "metrics":{"source_calls":0,"provider_paused":blocked},
+                "metrics":{"source_calls":0,"total":{"calls":0,"bytes":0,"errors":0},"provider_paused":blocked},
                 "cursor":None}
-    meter=Telemetry()
+    ceiling=families.SPECS[name]["producer_budget_calls"]
+    if max_calls is not None:
+        ceiling=min(ceiling,max_calls)
+    if ceiling<=0 or (name=="wallet_spot" and not allow_private and
+                     not (overrides and "balance_observe" in overrides)):
+        return {"payload":{"family":name,"stato":"NON_ACQUISITO",
+                           "motivo":"SALDO_NON_AUTORIZZATO" if name=="wallet_spot" else "BUDGET_GIORNALIERO"},
+                "observed_at":iso(),"state":"RINVIATO_BUDGET",
+                "metrics":{"total":{"calls":0,"bytes":0,"errors":0}}}
+    meter=Telemetry(max_calls=ceiling,paused=paused)
     try:
         with meter:
-            result=families.collect(store,name)
+            result=families.collect(store,name,overrides=dict(overrides or {},max_calls=ceiling))
+    except (Exception,SystemExit) as exc:
+        result={"payload":{"family":name,"stato":"NON_ACQUISITO","motivo":type(exc).__name__},
+                "observed_at":iso(),"state":"NON_ACQUISITO","metrics":{}}
     finally:
         if hasattr(meter,"ended_utc"):
             store.record_throttles(meter.report().get("rate_limited",[]))
     measured=meter.report()
     measured.update(result.get("metrics") or {})
+    measured['source_calls']=measured['total']['calls']
+    measured['call_accounting']='URLLIB_MISURATO'
+    if measured.get('budget_denied') and result.get('state')!='OSSERVATO':
+        result['state']='RINVIATO_BUDGET'
     return {"payload":result["payload"],
             "observed_at":result.get("observed_at") or iso(),
             "state":result.get("state","OSSERVATO"),
@@ -879,12 +931,14 @@ def _real_dossier_producer(store, request_id, now):
     # Consume only immutable, TTL-checked family observations selected when
     # this request was frozen. Later scheduler activity cannot change inputs.
     inputs=frozen_archive.family_inputs(store,frozen,consumed_at)
-    # Freeze-time RECENTE is historical, not a TTL extension. Mark every
-    # formerly fresh family that expired before actual consumption.
-    was_recent={row["family"] for row in frozen["manifest"]["families"]
-                if row["stato"]=="RECENTE"}
-    expired_consumed=sorted(fam for fam in was_recent
-                            if inputs.get(fam,{}).get("stato")!="RECENTE")
+    # The manifest is an inventory, not the set of actual dependencies.
+    # Catalog is a necessary input when pinned at freeze; if it expires before
+    # consumption retain the original failure (no silent replacement).
+    # Optional historical seeds count only if actually passed to the producer.
+    required_at_freeze={row["family"] for row in frozen["manifest"]["families"]
+                        if row["stato"]=="RECENTE" and row["family"]=="market_catalog"}
+    used_families=set(required_at_freeze)
+    used_roles={}
     catalog=inputs.get("market_catalog") or {}
     asset_pairs=((catalog.get("osservazione") or {}).get("pairs")
                  if catalog.get("stato")=="RECENTE" else None)
@@ -894,20 +948,46 @@ def _real_dossier_producer(store, request_id, now):
     used_ids=[frozen["source_observation_id"]]
     if catalog.get("stato")=="RECENTE":
         used_ids.append(catalog["observation_id"])
+        used_roles["market_catalog"]="CATALOGO_VERIFICATO"
     # Keep the archived dossier's acquisition sequence authoritative when
     # available. Periodic samples remain a fallback for missing families;
     # they are not allowed to rewind an already advanced dossier cursor.
-    if economic.get("stato")=="RECENTE" and "evidenze_economiche" not in previous_dossier:
-        previous_dossier["evidenze_economiche"]=economic["osservazione"]
-        used_ids.append(economic["observation_id"])
-    if network.get("stato")=="RECENTE" and "evidenze_rete_defi" not in previous_dossier:
-        previous_dossier["evidenze_rete_defi"]=network["osservazione"]
-        used_ids.append(network["observation_id"])
+    def newer_sample(name,family,key):
+        if family.get("stato")!="RECENTE":return
+        from scripts.kdd27_families import stamped
+        sample=family.get("osservazione")
+        old=previous_dossier.get(key)
+        new_time=stamped(sample.get("acquisito_utc")) if isinstance(sample,dict) else None
+        old_time=stamped(old.get("acquisito_utc")) if isinstance(old,dict) else None
+        if isinstance(sample,dict) and (key not in previous_dossier or (new_time and old_time and new_time>old_time)):
+            previous_dossier[key]=sample
+            used_ids.append(family["observation_id"])
+            used_families.add(name)
+            used_roles[name]="SEME_STORICO_RIVALIDATO_DAL_PRODUTTORE"
+    newer_sample("fundamentals",economic,"evidenze_economiche")
+    newer_sample("network_defi",network,"evidenze_rete_defi")
     cached_artifact=frozen_archive.recent_artifact(store,frozen,instant(),CACHE_SECONDS)
     reused_from=None
     if cached_artifact:
+        cached_status=cached_artifact["status"]
+        contract=cached_status.get("periodic_inputs_used")
+        pinned={r["family"]:r for r in frozen["manifest"]["families"]}
+        if (not isinstance(contract,dict) or
+                any(name not in ("market_catalog","fundamentals","network_defi")
+                    or not isinstance(row,dict) or name not in pinned
+                    or row.get("observation_id")!=pinned[name].get("observation_id")
+                    or row.get("sha256")!=pinned[name].get("sha256")
+                    for name,row in contract.items()) or
+                not required_at_freeze.issubset(contract)):
+            cached_artifact=None
+    if cached_artifact:
         dossier=cached_artifact["dossier"]
         quality=cached_artifact["status"]
+        contract=quality["periodic_inputs_used"]
+        used_families=set(contract)
+        used_ids=[frozen["source_observation_id"]]+[r["observation_id"] for r in contract.values()
+                                                   if r.get("observation_id")]
+        used_roles={name:row["role"] for name,row in contract.items()}
         with store.connection() as c:
             old=c.execute("SELECT request_id FROM dossier_requests WHERE"
                           " dossier_sha=? AND status IN"
@@ -930,12 +1010,18 @@ def _real_dossier_producer(store, request_id, now):
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
         quality["observations_consumed"]=used_ids
+        pinned={r["family"]:r for r in frozen["manifest"]["families"]}
+        quality["periodic_inputs_used"]={name:{"observation_id":pinned[name]["observation_id"],
+                 "sha256":pinned[name]["sha256"],"role":used_roles[name]}
+                 for name in sorted(used_roles)}
         quality["snapshot_id"]=frozen["snapshot_id"]
         dossier=desk.load("dossier_multifonte.json",{})
         if not isinstance(dossier,dict) or not dossier.get("kraken_istantanea_utc"):
             raise ValueError("DOSSIER_NON_PRODOTTO")
         dossier_digest=frozen_archive.persist_artifact(store,frozen,dossier,quality)
 
+    expired_consumed=sorted(fam for fam in used_families
+                            if inputs.get(fam,{}).get("stato")!="RECENTE")
     completeness=(quality.get("stato_fonti_mercato")
                   if isinstance(quality,dict) else "NON_VERIFICABILE")
     eligible=(quality.get("idoneita_analisi_patrimoniale")
@@ -975,7 +1061,7 @@ def _real_dossier_producer(store, request_id, now):
     publication_checked_at=instant()
     publication_age=(publication_checked_at-instant_source).total_seconds()
     before_publish=frozen_archive.family_inputs(store,frozen,publication_checked_at)
-    expired_before_publish=sorted(fam for fam in was_recent
+    expired_before_publish=sorted(fam for fam in used_families
                                  if before_publish.get(fam,{}).get("stato")!="RECENTE")
     for family in expired_before_publish:
         label="FONTE_SCADUTA_ALLA_PUBBLICAZIONE:"+family
@@ -989,6 +1075,7 @@ def _real_dossier_producer(store, request_id, now):
                 and dossier_same and not expired_before_publish
                 and not expired_consumed
                 and 0<=publication_age<=SNAPSHOT_MAX_AGE_SECONDS)
+    expired_at_commit=[]
     if can_export:
         try:
             def frozen_export_gate(bundle,dossier_name,dossier_raw,index_name,index_raw):
@@ -1023,9 +1110,10 @@ def _real_dossier_producer(store, request_id, now):
                 if not 0<=source_age<=SNAPSHOT_MAX_AGE_SECONDS:
                     raise bridge.BridgeError("KDD27_FOTOGRAFIA_SCADUTA_AL_COMMIT")
                 current=frozen_archive.family_inputs(store,verified,tick)
-                invalid=[family for family in was_recent
+                invalid=[family for family in used_families
                          if current.get(family,{}).get("stato")!="RECENTE"]
                 if invalid:
+                    expired_at_commit.extend(invalid)
                     raise bridge.BridgeError("KDD27_FONTE_SCADUTA_AL_COMMIT")
                 if (desk.fotografia_portafoglio_sha256(
                        desk.load("portafoglio.json",{}))!=wallet_sha
@@ -1049,8 +1137,9 @@ def _real_dossier_producer(store, request_id, now):
             finished_at=instant()
             end_age=(finished_at-instant_source).total_seconds()
             end_sources=frozen_archive.family_inputs(store,frozen,finished_at)
-            end_expired=sorted(fam for fam in was_recent
+            end_expired=sorted(fam for fam in used_families
                                if end_sources.get(fam,{}).get("stato")!="RECENTE")
+            expired_at_commit.extend(end_expired)
             if stable and 0<=end_age<=SNAPSHOT_MAX_AGE_SECONDS and not end_expired:
                 publication="PRONTO_PER_FOLDERSYNC"
             else:
@@ -1066,6 +1155,7 @@ def _real_dossier_producer(store, request_id, now):
             local_handoff=None
             publication="NON_PREPARATO_"+type(exc).__name__
             missing.append("HANDOFF_NON_PREPARATO:"+type(exc).__name__)
+            missing.extend("FONTE_SCADUTA_AL_COMMIT:"+family for family in sorted(set(expired_at_commit)))
     else:
         publication="NON_PREPARATO_DATI_NON_IDONEI"
         if publication_age>SNAPSHOT_MAX_AGE_SECONDS:
@@ -1076,7 +1166,7 @@ def _real_dossier_producer(store, request_id, now):
                   else "PARZIALE_LOCALE")
     # Source quality is evaluated at THIS request's actual consumption
     # point; a formerly verified producer result cannot extend expired TTLs.
-    valid_at_consumption=(not expired_consumed and not expired_before_publish)
+    valid_at_consumption=(not expired_consumed and not expired_before_publish and not expired_at_commit)
     idoneita_consumer=("NON_IDONEA_FOTOGRAFIA_SCADUTA"
                        if not 0<=publication_age<=SNAPSHOT_MAX_AGE_SECONDS
                        else eligible if valid_at_consumption
@@ -1101,6 +1191,13 @@ def _real_dossier_producer(store, request_id, now):
                        "manifest_origin":frozen["manifest_sha256"],
                        "reused_artifact_from":reused_from,
                        "observations_consumed":used_ids,
+                       "periodic_inputs_used":quality.get("periodic_inputs_used",{}),
+                       "periodic_inputs_required":sorted(required_at_freeze),
+                       "archive_only_families":sorted(r["family"] for r in frozen["manifest"]["families"]
+                           if r.get("observation_id") and r["family"] not in used_families),
+                       "periodic_inventory_at_consumption":{r["family"]:{"stato":inputs.get(r["family"],{}).get("stato"),
+                           "observation_id":r.get("observation_id"),"osservato_utc":r.get("osservato_utc")}
+                           for r in frozen["manifest"]["families"]},
                        "richiesto_utc":iso(requested_at),
                        "consumato_utc":iso(consumed_at),
                        "controllato_pubblicazione_utc":iso(publication_checked_at),

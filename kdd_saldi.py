@@ -15,14 +15,26 @@ def positive_decimal(value):
     return v
 
 def apply(snapshot, path=None):
+    path = Path(path) if path else DIR / "portafoglio.json"
+    original = json.loads(path.read_text(encoding="utf-8"))
+    projected = project_snapshot(snapshot, original)
+    k.save_private(path, projected)
+    return {"positions": len(projected["posizioni"]),
+            "source": projected["data_ora_saldo_privato_utc"],
+            "spot_USDC": projected["liquidita_spot_api"]["USDC"]["disponibile"],
+            "spot_EUR": projected["liquidita_spot_api"]["EUR"]["disponibile"]}
+
+
+def project_snapshot(snapshot, original):
+    """Same balance reconciliation, pure; periodic observations never rewrite wallet/T0."""
+    import copy
+    original=copy.deepcopy(original)
     if snapshot.get("source") != "Kraken Spot REST /0/private/BalanceEx (read-only)":
         raise ValueError("Fonte non riconosciuta")
     acquired = snapshot.get("acquired_utc")
     segments = snapshot.get("account_segments")
     if not acquired or not isinstance(segments, list):
         raise ValueError("Saldo non completo")
-    path = Path(path) if path else DIR / "portafoglio.json"
-    original = json.loads(path.read_text(encoding="utf-8"))
     if not original.get("t0_id") or not original.get("t0_sha256"):
         raise ValueError("T0 assente: blocco sostituzione")
     earlier = {x["token"]: x for x in original.get("posizioni", [])}
@@ -114,10 +126,7 @@ def apply(snapshot, path=None):
         original["stato_fotografie_movimenti"]="ANCORAGGIO_NON_VERIFICABILE"
     else:
         original["stato_fotografie_movimenti"]="ANCORAGGIO_OSSERVATO"
-    k.save_private(path, original)
-    return {"positions": len(positions), "source": acquired,
-            "spot_USDC": original["liquidita_spot_api"]["USDC"]["disponibile"],
-            "spot_EUR": original["liquidita_spot_api"]["EUR"]["disponibile"]}
+    return original
 
 # KDD-03: use the actual Kraken ledger, not a reconstruction of trades from
 # balance differences. No new private API endpoint or permission.

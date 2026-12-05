@@ -484,7 +484,7 @@ def _metric_summary(metric, rows, end):
     return base
 
 
-def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock=None):
+def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock=None, deep_limit=DEEP_LIMIT, include_catalog=False, catalog_observation=None):
     """Shared ticker for every relevant asset; four detailed contracts per dossier.
     Rotate the non-BTC slots across dossier requests using last selected contract.
     No extra scheduled work; public observations only.
@@ -500,15 +500,26 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
             value=_asset(t)
             if value not in targets:targets.append(value)
         except ValueError:continue
-    targets=targets[:100]
+    if type(deep_limit) is not int or not 0<=deep_limit<=DEEP_LIMIT:
+        raise ValueError("Budget approfondimenti Futures non valido")
     result={"schema":MULTI_VERSION,"limite":MULTI_LIMIT,"richieste":0,
-            "budget":2+5*DEEP_LIMIT,"righe":[],"ultimo_approfondito":None}
+            "budget":2+5*deep_limit,"righe":[],"ultimo_approfondito":None}
     def call(endpoint):
         result["richieste"]+=1
         return _read(endpoint,request)
     try:
-        catalogue=call("instruments")
-        cat_time=_server_time(catalogue,_moment(clock()))
+        catalogue=None
+        if isinstance(catalog_observation,dict):
+            try:
+                candidate=catalog_observation["raw"]
+                cat_time=_server_time(candidate,_moment(clock()))
+                if _fresh(cat_time,_moment(clock())) and isinstance(candidate.get("instruments"),list):
+                    catalogue=candidate
+            except (ValueError,TypeError,KeyError,ArithmeticError):pass
+        reused=catalogue is not None
+        if catalogue is None:
+            catalogue=call("instruments")
+            cat_time=_server_time(catalogue,_moment(clock()))
         tickers=call("tickers")
         tick_time=_server_time(tickers,_moment(clock()))
         if not _fresh(cat_time,_moment(clock())):
@@ -518,6 +529,9 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
     except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
         result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
         return result
+    if include_catalog:
+        result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
+        result["catalog_riusato"]=reused
     eligible={}
     for raw in catalogue["instruments"]:
         try:
@@ -525,6 +539,8 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
             eligible.setdefault(row["token"],[]).append(row)
         except (ValueError,TypeError,AttributeError,ArithmeticError):
             continue
+    if include_catalog:
+        targets.extend(t for t in sorted(eligible) if t not in targets)
     for token in targets:
         matches=eligible.get(token,[])
         row={"token":token,"stato":"CONTRATTO_NON_TROVATO" if not matches else "IDENTITA_AMBIGUA"}
@@ -545,8 +561,8 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
     cursor=previous.get("ultimo_approfondito") if isinstance(previous,dict) else None
     idx=next((i+1 for i,r in enumerate(others) if r["token"]==cursor),0)
     rotated=others[idx:]+others[:idx]
-    selected=[r for r in valid if r["token"]=="BTC"]
-    selected+=rotated[:DEEP_LIMIT-len(selected)]
+    selected=[r for r in valid if r["token"]=="BTC"] if deep_limit else []
+    selected+=rotated[:deep_limit-len(selected)]
     if any(r["token"]!="BTC" for r in selected):
         result["ultimo_approfondito"]=selected[-1]["token"]
     end=int(_moment(clock()).timestamp())//3600*3600
@@ -586,7 +602,7 @@ def markets_at_read(source, tokens, now):
     if not isinstance(source,dict) or source.get("schema")!=MULTI_VERSION:
         return {"schema":MULTI_VERSION,"stato":"NON_ACQUISITO","righe":[],"limite":MULTI_LIMIT}
     rows=source.get("righe")
-    if (not isinstance(rows,list) or len(rows)>100 or type(source.get("richieste")) is not int
+    if (not isinstance(rows,list) or type(source.get("richieste")) is not int
             or not 0<=source["richieste"]<=2+5*DEEP_LIMIT):
         return {"schema":MULTI_VERSION,"stato":"NON_VERIFICATO","righe":[],"limite":MULTI_LIMIT}
     output=[];seen=set()
