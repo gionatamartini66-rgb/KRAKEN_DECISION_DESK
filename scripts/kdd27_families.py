@@ -432,6 +432,14 @@ def collect(store, family, now=None, *, overrides=None):
         scanner=store.latest("scanner",observed_only=True)
         tokens=[r.get("token") for r in (wallet or {}).get("payload",{}).get("wallet",{}).get("posizioni",[])]
         candidates=[r.get("token") for r in (scanner or {}).get("payload",{}).get("shortlist",[])]
+        import kraken_futures_readonly as fr
+        private=store.latest("futures_account",observed_only=True)
+        position_view=fr.at_read((private or {}).get("payload"),now)
+        # Exact contract roster comes from the same existing catalog; only
+        # underlying identity enters the legacy analytics rotation.
+        last_market=(store.latest(family,observed_only=True) or {}).get("payload",{})
+        identities={r["contratto"]:r["sottostante"] for r in (last_market.get("contratti_v001") or {}).get("righe",[])}
+        tokens+=list(dict.fromkeys(identities[p["contratto"]] for p in position_view["posizioni"] if p["contratto"] in identities))
         old=store.get_cursor(family) or {}
         slot=int(now.timestamp())//14400
         deep=min(4,max(0,(overrides.get("max_calls",22)-2)//5)) if slot!=old.get("deep_slot") else 0

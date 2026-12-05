@@ -135,14 +135,14 @@ def _validate_response(endpoint, raw, received):
             "server_utc": server.isoformat() if server is not None else None,
             "dati": json_safe(payload)}
 
-def capture(*, authorized=False, fetch=None, clock=None, history_params=None):
+def capture(*, authorized=False, fetch=None, clock=None, history_params=None, authorization=None):
     """No private request, credential read or file write without separate opt-in.
     A supplied fetch is a synthetic dependency, not an authorization to contact Kraken.
     History is sampled only on explicit request; absence of pagination is not full coverage.
     """
     now = clock or (lambda: dt.datetime.now(UTC))
     result = {"schema": SCHEMA, "stato": "NON_ACQUISITO", "fonti": {}, "nessun_ordine": True}
-    if authorized is not True:
+    if authorized is not True or (authorization is not None and authorization() is not True):
         return result
     if fetch is None:
         try:
@@ -159,6 +159,8 @@ def capture(*, authorized=False, fetch=None, clock=None, history_params=None):
     for endpoint in endpoints:
         params = history_params if endpoint == "account-log" else None
         try:
+            if authorization is not None and authorization() is not True:
+                raise PermissionError("Autorizzazione Futures scaduta")
             raw = fetch(endpoint, params)
             received = moment(now())
             if isinstance(raw, dict) and raw.get("error") == "accountInactive":

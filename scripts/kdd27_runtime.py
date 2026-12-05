@@ -100,7 +100,7 @@ def review_observations(horizon, now, *, root=None, required_tokens=None):
             if family=="ECONOMIC_EVIDENCE":
                 public=obj["pubblico"]
                 if (obj.get("request_id")!=run_id or public["ticker_utc"]!=observed_at
-                        or obj.get("schema")!="kdd_economic_evidence_v001"):
+                        or obj.get("schema") not in ("kdd_economic_evidence_v001","kdd_economic_evidence_v002")):
                     raise ValueError("Identità osservazione economica")
                 # A selective acquisition for unrelated assets is not a
                 # pertinent observation of this frozen counterfactual basket.
@@ -554,7 +554,7 @@ class Store:
             c.commit()
         return {"request_id": request_id, "status": "IN_ATTESA", "reused_id": False}
 
-    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None):
+    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None, *, futures_contracts=None, wallet_mode=None):
         """Explicit request on the same queue and runner lock as the dossier."""
         from scripts import kdd_wallet_packet_g0 as wallet
         request_id = request_id or uuid.uuid4().hex
@@ -565,7 +565,13 @@ class Store:
         requested=list(dict.fromkeys(wallet.canonical_wallet_alias(wallet.safe_symbol(t)) for t in tokens))
         if not requested:
             raise ValueError("Nessun asset richiesto")
-        payload=encode({"snapshot_origine":origin_snapshot_id,"tokens":requested}).decode()
+        spec={"snapshot_origine":origin_snapshot_id,"tokens":requested}
+        if futures_contracts is not None or wallet_mode is not None:
+            import kdd_futures_flow as flow
+            if wallet_mode not in ("SEPARATO","UNIFIED"):raise ValueError("Topologia Futures esplicita richiesta")
+            spec["futures_contracts"]=flow.requested_contracts(futures_contracts)
+            spec["wallet_mode"]=wallet_mode
+        payload=encode(spec).decode()
         with self.connection() as c:
             c.execute("BEGIN IMMEDIATE")
             row=c.execute("SELECT status,request_kind,request_json FROM dossier_requests WHERE request_id=?",
@@ -817,7 +823,8 @@ def read_economic_evidence(*, digest=None, request_id=None, root=None):
     return {"payload":value,"sha256":stored,"observation_id":uid}
 
 
-def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None):
+def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None,
+                            futures_fetch=None, futures_request=None):
     import dossier_trade
     from scripts import kdd_drive_exchange as exchange
     from scripts import kdd_wallet_packet_g0 as wallet
@@ -829,6 +836,14 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
     origin_id=spec["snapshot_origine"]
     origin=exchange._find_origins({origin_id})[origin_id]
     previous=read_economic_evidence(request_id=request_id,root=store.root)
+    future_requested="futures_contracts" in spec
+    def futures_go():
+        from scripts import kdd27_service as service
+        service.schema(store)
+        p=service.policy(store,clock()) or {}
+        return p.get("futures_private_allowed") is True and p.get("futures_export_allowed") is True
+    if future_requested and not futures_go():
+        raise ValueError("FUTURES_PRIVATE_EXPORT_NON_AUTORIZZATO")
     if previous is None:
         paused=store.active_pauses(clock()).get("kraken")
         if paused:raise BudgetDeferred("KRAKEN_HTTP_429",retry_at=paused)
@@ -837,15 +852,29 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
             kraken_client=kraken_client,clock=clock,pause=pause)
         if exchange.bridge.instant(evidence["saldo"]["osservato_utc"])<exchange.bridge.instant(origin["packet"]["generato_utc"]):
             raise ValueError("Acquisizione precedente all'origine")
+        if future_requested:
+            import kraken_futures_readonly as private_futures
+            import kdd_futures_flow as flow
+            if not futures_go():raise ValueError("FUTURES_PRIVATE_NON_AUTORIZZATO")
+            account=private_futures.capture(authorized=True,fetch=futures_fetch,clock=clock,authorization=futures_go)
+            old=(store.latest("futures_public",observed_only=True) or {}).get("payload")
+            prior=(store.latest("ECONOMIC_EVIDENCE",observed_only=True) or {}).get("payload",{}).get("futures",{})
+            evidence={**evidence,"schema":wallet.FUTURES_EVIDENCE_SCHEMA,
+                "futures":flow.collect_targeted(spec["futures_contracts"],account,
+                    {"tipo":spec["wallet_mode"],"fonte":"ATTESTAZIONE_AUTORE"},
+                    previous=old,previous_books=prior.get("books"),request=futures_request,clock=clock)}
         previous=store.record_economic_evidence(request_id,evidence)
     else:
         evidence=previous["payload"]
     view=wallet.economic_evidence_at_read(evidence,clock(),origin_snapshot_id=origin_id)
     if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE"):
         raise ValueError("Evidenza scaduta: nuova richiesta necessaria")
-    name=exchange.export_economic_evidence(evidence,clock=clock)
+    name=exchange.export_economic_evidence(evidence,clock=clock,
+            **({"futures_export_gate":futures_go} if future_requested else {}))
     complete=(view["stato"]=="RECENTE" and all(s in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK")
                                                for s in view["stati_book"].values()))
+    if future_requested:
+        complete=complete and view.get("futures",{}).get("stato")=="RECENTE" and view["futures"]["quadro"].get("stato")=="CONDIZIONALE_TOPOLOGIA_ATTESTATA"
     return {"economic_status":"PRONTO_LOCALE" if complete else "PARZIALE_LOCALE",
             "economic_sha":previous["sha256"],"snapshot_id":origin_id,
             "snapshot_time":view["ticker_utc"],"source_observation_id":previous["observation_id"],

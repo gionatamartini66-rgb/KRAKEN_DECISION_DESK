@@ -704,3 +704,132 @@ def participation_context(verified):
             "n_alt_delta_positivo":sum(r["delta_4h_segno"]=="POSITIVO" for r in alt) if comparable else None,
             "n_alt_delta_negativo":sum(r["delta_4h_segno"]=="NEGATIVO" for r in alt) if comparable else None,
             "limite":"Conteggio dei soli segni del campione Kraken perpetual, non breadth globale o volume aggregato; una famiglia, nessun voto aggiuntivo al regime."}
+
+
+TARGETED_SCHEMA="kdd_futures_targeted_v001"
+CONTRACT_ID=re.compile(r"(?:PF|FF)_[A-Z0-9_]{2,44}\Z") if "re" in globals() else __import__("re").compile(r"(?:PF|FF)_[A-Z0-9_]{2,44}\Z")
+
+def requested_contracts(values):
+    if (not isinstance(values,list) or not 1<=len(values)<=40
+            or any(not isinstance(v,str) or not CONTRACT_ID.fullmatch(v) for v in values)):
+        raise ValueError("Identita contratti Futures richiesti")
+    return list(dict.fromkeys(values))
+
+def _book_levels(raw):
+    from kraken_futures_readonly import number
+    if not isinstance(raw,dict):raise ValueError("book non strutturato")
+    result={}
+    for side in ("bids","asks"):
+        rows=raw.get(side)
+        if not isinstance(rows,list) or not rows:raise ValueError("book senza livelli")
+        levels=[]
+        for row in rows:
+            if not isinstance(row,(list,tuple)) or len(row)!=2:raise ValueError("livello")
+            levels.append([str(number(row[0],positive=True)),str(number(row[1],positive=True))])
+        prices=[number(v[0]) for v in levels]
+        if any((b>=a if side=="bids" else b<=a) for a,b in zip(prices,prices[1:])):
+            raise ValueError("livelli non ordinati")
+        result[side]=levels
+    if number(result["bids"][0][0])>number(result["asks"][0][0]):raise ValueError("book incrociato")
+    return result
+
+def book_at_read(raw, contract, now):
+    if not isinstance(raw,dict) or raw.get("stato")!="OSSERVATO":return {"stato":"NON_ACQUISITO"}
+    try:
+        if raw["contratto"]!=contract or raw["fonte"]!=BASE+"orderbook?symbol="+contract:
+            raise ValueError("identita book")
+        observed=_date(raw["osservato_utc"]); received=_date(raw["acquisito_utc"])
+        moment=_moment(now)
+        if observed>received or received>moment:raise ValueError("orologi book")
+        levels=_book_levels(raw["livelli"])
+        if not _fresh(observed,moment,minutes=5):
+            return {"stato":"STORICO","osservato_utc":raw["osservato_utc"],"acquisito_utc":raw["acquisito_utc"]}
+        return {"stato":"RECENTE","contratto":contract,"fonte":raw["fonte"],
+                "osservato_utc":raw["osservato_utc"],"acquisito_utc":raw["acquisito_utc"],**levels}
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        return {"stato":"NON_VERIFICATO"}
+
+def collect_targeted(contracts, account, topology, *, previous=None, previous_books=None, request=None, clock=None):
+    """Reuse the existing public producer and its catalog, plus exact-contract
+    GET orderbooks on explicit request. No second scanner or scheduler."""
+    import kdd_futures_economics as fe
+    from kraken_futures_readonly import at_read
+    clock=clock or (lambda:dt.datetime.now(UTC))
+    if request is None:
+        import decision_desk as desk
+        request=desk.request
+    wanted=requested_contracts(contracts)
+    now=_moment(clock())
+    private=at_read(account,now)
+    roster=list(dict.fromkeys(wanted+[p["contratto"] for p in private["posizioni"]]))
+    # Bound book acquisitions; other positions remain visible and gaps explicit.
+    book_targets=roster[:40]
+    old=previous if isinstance(previous,dict) else {}
+    markets=old.get("contratti_v001")
+    checked=fe.markets_at_read(markets,now)
+    recent={v["contratto"] for v in checked["righe"] if v["catalogo_stato"]=="RECENTE" and v["ticker_stato"]=="RECENTE"}
+    if not set(roster)<=recent:
+        new=collect_markets([],request=request,clock=clock,deep_limit=0,include_catalog=True,
+                            catalog_observation=old.get("catalog_observation"))
+        markets=new.get("contratti_v001")
+        checked=fe.markets_at_read(markets,_moment(clock()))
+        market_calls=new["richieste"]
+    else:market_calls=0
+    known={v["contratto"]:v for v in checked["righe"]}
+    # Keep exact roster incl. historical positions; avoid exporting entire catalog
+    # on every targeted acquisition.
+    if isinstance(markets,dict):
+        markets={**markets,"righe":[v for v in markets["righe"] if v["contratto"] in roster]}
+    books={};calls=market_calls
+    for contract in book_targets:
+        row=known.get(contract)
+        if (not row or row.get("ticker_stato")!="RECENTE" or row.get("stato")!="PUBBLICATO"
+                or row.get("territorio")=="VIETATO_IT"):
+            books[contract]={"stato":"NON_ACQUISITO","motivo":"CONTRATTO_NON_VERIFICATO"};continue
+        prior=(previous_books or {}).get(contract)
+        if book_at_read(prior,contract,_moment(clock()))["stato"]=="RECENTE":
+            books[contract]=prior;continue
+        try:
+            calls+=1
+            raw=_read("orderbook?symbol="+contract,request)
+            received=_moment(clock()); observed=_server_time(raw,received)
+            if not _fresh(observed,received,minutes=5):raise ValueError("book scaduto")
+            books[contract]={"stato":"OSSERVATO","contratto":contract,"fonte":BASE+"orderbook?symbol="+contract,
+                "osservato_utc":observed.isoformat(),"acquisito_utc":received.isoformat(),
+                "livelli":_book_levels(raw["orderBook"])}
+        except (OSError,ValueError,TypeError,KeyError,ArithmeticError,RuntimeError) as exc:
+            books[contract]={"stato":"NON_ACQUISITO","motivo":type(exc).__name__}
+    return {"schema":TARGETED_SCHEMA,"richiesti":wanted,"roster":roster,"topologia":topology,
+            "conto":account,"mercati":markets,"books":books,"richieste_pubbliche":calls,
+            "osservato_utc":_moment(clock()).isoformat(),"nessun_ordine":True}
+
+def targeted_at_read(raw, now):
+    import kdd_futures_economics as fe
+    from kraken_futures_readonly import at_read
+    if (not isinstance(raw,dict) or raw.get("schema")!=TARGETED_SCHEMA or raw.get("nessun_ordine") is not True
+            or set(raw)!={"schema","richiesti","roster","topologia","conto","mercati","books",
+                         "richieste_pubbliche","osservato_utc","nessun_ordine"}):
+        raise ValueError("contratto evidenze Futures")
+    wanted=requested_contracts(raw["richiesti"])
+    if (not isinstance(raw["roster"],list) or len(set(raw["roster"]))!=len(raw["roster"])
+            or any(not isinstance(v,str) or not CONTRACT_ID.fullmatch(v) for v in raw["roster"])
+            or type(raw["richieste_pubbliche"]) is not int or not 0<=raw["richieste_pubbliche"]<=42
+            or _date(raw["osservato_utc"])>_moment(now) or not isinstance(raw["books"],dict)
+            or not set(raw["books"])<=set(raw["roster"])):
+        raise ValueError("copertura evidenze Futures")
+    topology=raw["topologia"]
+    if (not isinstance(topology,dict) or set(topology)!={"tipo","fonte"} or
+        topology["tipo"] not in ("SEPARATO","UNIFIED") or topology["fonte"]!="ATTESTAZIONE_AUTORE"):
+        raise ValueError("topologia non attestata")
+    account=at_read(raw["conto"],now);markets=fe.markets_at_read(raw["mercati"],now)
+    if not set(wanted+[p["contratto"] for p in account["posizioni"]])<=set(raw["roster"]):
+        raise ValueError("roster conto discordante")
+    if any(v["contratto"] not in raw["roster"] for v in markets["righe"]):
+        raise ValueError("mercati estranei alla richiesta")
+    states={k:book_at_read(raw["books"].get(k),k,now) for k in raw["roster"]}
+    ready={k:v for k,v in states.items() if v["stato"]=="RECENTE"}
+    marks={v["contratto"] for v in markets["righe"] if v["catalogo_stato"]=="RECENTE" and v["ticker_stato"]=="RECENTE"}
+    state="RECENTE" if account["stato"]=="RECENTE" and set(raw["roster"])<=marks and set(wanted)<=set(ready) else "PARZIALE"
+    return {"stato":state,"conto":account,"mercati":markets,"topologia":topology,
+            "books":ready,"stati_book":{k:v["stato"] for k,v in states.items()},"richiesti":wanted,
+            "roster":raw["roster"],"osservato_utc":raw["osservato_utc"],"nessun_ordine":True}

@@ -771,6 +771,7 @@ def candidate_book_at_read(item, token, route, now, *, snapshot_utc=None):
 
 # KDD-92: an independent Spot balance photograph, not a new dossier.
 ECONOMIC_EVIDENCE_SCHEMA = "kdd_economic_evidence_v001"
+FUTURES_EVIDENCE_SCHEMA = "kdd_economic_evidence_v002"
 CASH_CURRENCIES = ("EUR", "USD", "USDC", "EURC")
 
 
@@ -806,6 +807,26 @@ def economic_balance_photo(snapshot):
 def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
     """Read immutable evidence at the actual clock. Expiry never modifies its bytes."""
     from fractions import Fraction
+    if isinstance(evidence,dict) and evidence.get("schema")==FUTURES_EVIDENCE_SCHEMA:
+        if set(evidence)!={"schema","snapshot_origine","request_id","saldo","pubblico","futures","nessun_ordine"}:
+            raise PacketError("Contratto evidenze economiche Futures")
+        # Same immutable Spot observations; v001 remains independently readable.
+        original={k:v for k,v in evidence.items() if k!="futures"}
+        original["schema"]=ECONOMIC_EVIDENCE_SCHEMA
+        result=economic_evidence_at_read(original,now,origin_snapshot_id=origin_snapshot_id)
+        import kdd_futures_flow as flow
+        import kdd_futures_economics as fe
+        try:
+            future=flow.targeted_at_read(evidence["futures"],now)
+            if when(future["osservato_utc"],"fine Futures")<when(result["saldo_utc"],"saldo Spot"):
+                raise ValueError("Futures precedente alla fotografia Spot")
+        except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+            raise PacketError("Evidenze Futures non verificabili") from exc
+        try:future["quadro"]=fe.reconcile_assets(result,future["conto"],future["mercati"],future["topologia"])
+        except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+            future["quadro"]={"stato":"NON_CALCOLABILE","motivo":str(exc)}
+        result["futures"]=future
+        return result
     if (not isinstance(evidence, dict)
             or set(evidence) != {"schema", "snapshot_origine", "request_id", "saldo", "pubblico", "nessun_ordine"}
             or evidence.get("schema") != ECONOMIC_EVIDENCE_SCHEMA
