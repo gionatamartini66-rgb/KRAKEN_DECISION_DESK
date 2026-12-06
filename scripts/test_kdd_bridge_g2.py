@@ -371,18 +371,30 @@ class BridgeG2Tests(unittest.TestCase):
         source["orari_fonti"]={"kraken_ticker_risposta_utc":instance.now.isoformat()}
         (instance.root/"portafoglio.json").write_text(json.dumps(portfolio))
         (instance.root/"ultima_rilevazione.json").write_text(json.dumps(source))
+        depth_calls=[]
+        def public_fixture(endpoint,**kw):
+            if endpoint=="Depth":
+                key=kw["pair"]
+                self.assertIn(key,pairs)
+                depth_calls.append(key)
+                price=tickers[key]["c"][0]
+                return {key:{"bids":[[price,"100"]],"asks":[[price,"100"]]}}
+            return instance.net(endpoint,**kw)
         with patcher.patch.object(desk,"DIR",instance.root), \
              patcher.patch.object(desk,"NOW",return_value=instance.now), \
              patcher.patch.object(dossier,"recupera_4h",return_value={}), \
              patcher.patch.object(dossier,"global_context",return_value={}), \
              patcher.patch.object(dossier,"derivatives_context",return_value={}), \
              patcher.patch.object(dossier.time,"sleep"), \
-             patcher.patch.object(desk,"kraken",side_effect=instance.net), \
+             patcher.patch.object(desk,"kraken",side_effect=public_fixture), \
              patcher.patch.object(desk.piano_gpt,"load",return_value=None), \
              patcher.patch("verifica_piani.archivia_piano",return_value=None):
             status=desk.prepara_dossier_aggiornamento(source,asset_pairs=pairs)
             self.assertEqual(status["copertura_patrimonio_4tf"]["completate"],2)
             desk.output(source)
+        self.assertTrue(depth_calls)
+        self.assertLessEqual(len(depth_calls),4)
+        self.assertEqual(len(depth_calls),len(set(depth_calls)))
         bundle=bridge.prepare(instance.root,now=instance.now,_fixture=True)
         rows=bundle["packet"]["patrimonio"]["posizioni"]
         self.assertEqual([r["fonte_prezzo_eur"]["pair"] for r in rows],["XBT/EUR","SOL/EUR"])

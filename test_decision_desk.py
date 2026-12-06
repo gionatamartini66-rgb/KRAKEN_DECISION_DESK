@@ -107,6 +107,38 @@ class DeskTests(unittest.TestCase):
         failed=cs.simulate_operational_route(synthetic,bad,side="sell",input_amount="2",fee_rates=["0.001"],consume=True)
         self.assertEqual(failed["stato"],"PROFONDITA_INSUFFICIENTE")
         self.assertEqual(failed["books_residui"],bad)
+    def test_g2_public_routes_reuse_shared_book_without_recent_balance(self):
+        import datetime as dt
+        from unittest.mock import patch
+        import dossier_trade as d, mercati_spot as m
+        T=dt.datetime(2026,12,6,12,tzinfo=dt.timezone.utc)
+        meta={"status":"online","lot_decimals":3,"pair_decimals":2,"ordermin":"0.001","costmin":"0.01","tick_size":"0.01"}
+        pairs={key:dict(meta,wsname=pair) for key,pair in {"AU":"AAA/USD","CU":"USDC/USD","AC":"AAA/USDC"}.items()}
+        tickers={key:{"c":[p],"o":p,"b":[p],"a":[p],"v":["1","1000"]} for key,p in {"AU":"10","CU":"1","AC":"10"}.items()}
+        rows,_=m.assemble(pairs,tickers,include_unvalued=True)
+        routes={r["modello"]:r for r in rows["AAA"]["percorso_usdc_alternative"]}
+        current={"bids":[["10","100"]],"asks":[["11","100"]]}
+        old={"bids":[["8","100"]],"asks":[["9","100"]]}
+        fx={"bids":[["1","1000"]],"asks":[["1.01","1000"]]}
+        stamp=(T-dt.timedelta(seconds=10)).isoformat()
+        periodic=(T-dt.timedelta(seconds=20)).isoformat()
+        source={"_verified_asset_pairs":pairs,"rilevazione_utc":T.isoformat(),"mercati_analisi":rows,
+        "schede_v02":[{"alternative_percorso":[{"stato":"BOOK_PUBBLICO_OSSERVATO","percorso":routes["MANUALE_DUE_GAMBE"],"books_osservati":[current,fx],"orari_book_utc":[stamp,stamp]}]}]}
+        period={"coppie":[{"pair_key":"AU","pair":"AAA/USD","stato":"OSSERVATO","data":old,"acquisizione_utc":periodic},{"pair_key":"AC","pair":"AAA/USDC","stato":"OSSERVATO","data":current,"acquisizione_utc":periodic}]}
+        portfolio={"posizioni":[{"token":"AAA","quantita":"10","disponibile_spot":"10"}]}
+        def fetch(*args,**kw): raise AssertionError("Unexpected Depth acquisition")
+        with patch.object(d.desk,"NOW",return_value=T),patch.object(d.time,"sleep"):
+            result=d.liquidabilita_usdc_book(source,portfolio,saldo_recente=False,kraken_client=fetch,periodic_books=period)
+        row=result["righe"][0]
+        assert row["stato"]=="SALDO_NON_RECENTE" and "stima" not in row,row
+        assert result["richieste_depth"]==0 and result["riusi_periodici"]==1,result
+        alts={a["percorso"]["modello"]:a for a in row["alternative_percorso"]}
+        assert set(alts)==set(routes)
+        for model in ("MANUALE_DUE_GAMBE","SINTETICO_PRO_IPOTETICO"):
+            assert alts[model]["books_osservati"]==[current,fx]
+            assert alts[model]["orari_book_utc"]==[stamp,stamp]
+        assert alts["NATIVO"]["orari_book_utc"]==[periodic]
+
     def test_usdc_operating_currency_selects_native_and_preserves_native_volume(self):
         import mercati_spot as multi
         def ticker(p,b,a,vol):
