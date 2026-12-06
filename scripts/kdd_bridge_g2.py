@@ -784,6 +784,7 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                         raise ValueError("Sintesi e serie discordanti")
                     for k in ("close","ema20","ema50"):
                         if numeric(frame.get(k))!=numeric(evidence[k]):raise ValueError("Indicatore discordante")
+                    if frame.get("orientamento")!=calc["orientamento"]:raise ValueError("Orientamento discordante")
                 except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
                     raise BridgeError("Evidenza OHLC candidato non verificabile") from exc
             source_close=frame.get("chiusura_utc")
@@ -2040,6 +2041,11 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
             parts.append("<p>Pesi Spot inclusa liquidità: "+esc(", ".join(t+" "+str(v)+"%" for t,v in row["pesi_spot_cash_incluso_pct"].items()))+"</p>")
             for operation in row["operazioni_simulate"]:
                 sim=operation["simulazione"]
+                if "modello" in sim:
+                    parts.append("<p>Percorso "+esc(sim["modello"])+" · condizioni pubbliche; fee ipotetiche; accesso conto non attestato</p>")
+                    for leg in sim["gambe"]:
+                        parts.append("<p>"+esc(leg["coppia"])+" · prezzo medio "+esc(leg["prezzo_medio_quote"])+" · slippage % "+esc(leg["slippage_pct"])+" · minimo base "+esc(leg["minimo_base"])+" · minimo quote "+esc(leg["minimo_quote"])+"</p>")
+                    parts.append("<p>Commissioni "+esc(sim["commissioni"])+" · residui "+esc(sim["residui"])+"</p>")
                 parts.append("<p>"+esc(sim["lato"]+" "+operation["token"]+" · "+sim["input_richiesto"]+" "+sim["valuta_input"]
                     +" → "+sim["output_netto_ipotetico"]+" "+sim["valuta_output"]+" · "+", ".join(operation["percorso"]["mercati_sottostanti"]))+"</p>")
     history=view.get("storico_contabile_origine")

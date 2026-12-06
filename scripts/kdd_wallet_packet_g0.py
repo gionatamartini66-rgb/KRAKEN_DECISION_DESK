@@ -1110,6 +1110,7 @@ def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -
                     "fonte":frame.get("fonte")}
                 validated=checked_technique["timeframe"][label] if checked_technique else {}
                 if "serie_ohlcv_chiuse" in validated:
+                    frames[label]["stato"]=validated["stato"]
                     frames[label]["evidenza_4tf"]=validated
                     frames[label]["figure"]=validated["figure_candlestick"]["figure"]
         original=x.get("origine_scanner")

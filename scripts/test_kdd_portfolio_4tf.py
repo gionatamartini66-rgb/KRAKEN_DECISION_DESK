@@ -69,6 +69,28 @@ class PortfolioFourTFTests(unittest.TestCase):
             raise ConnectionError('synthetic Kraken offline')
         return {(mismatch if mismatch else key):candles(frame,older=2 if stale_frame==(key,frame) else 0),'last':0}
 
+    def test_g2_candidate_original_frames_and_consumer(self):
+        import copy
+        candidate={"token":"ALT","coppia_analisi":"ALT/USD","kraken_pair_key":"PAIRALT"}
+        first=wallet_tf.collect_candidates([candidate],asset_pairs=catalogue(["ALT"]),fetch=self.net,now=self.now,pause=lambda _:None)
+        entry=first["candidati"][0]
+        archived={("PAIRALT",label):f for label,f in entry["timeframe"].items()}
+        def forbidden(*args,**kwargs):raise AssertionError("OHLC duplicata")
+        later=self.now+dt.timedelta(seconds=5)
+        second=wallet_tf.collect_candidates([candidate],asset_pairs=catalogue(["ALT"]),fetch=forbidden,now=later,pause=lambda _:None,archived_frames=archived)
+        self.assertEqual(second["richieste_ohlc"],0)
+        self.assertEqual(second["riusi_chiusure"],4)
+        self.assertEqual(second["candidati"][0]["timeframe"],entry["timeframe"])
+        source=self.source(["ALT"]);source["schede_v02"]=[candidate]
+        doc={"kraken_istantanea_utc":source["rilevazione_utc"],"candidati":[dict(candidate,tecnica_4tf=entry)]}
+        rows=packet.public_shortlist(source,doc,now=later)
+        self.assertEqual(len(rows),1)
+        tech=rows[0]["analisi_candidato_4tf"]["timeframe"]["4H"]
+        self.assertEqual(tech["evidenza_4tf"]["serie_ohlcv_chiuse"],entry["timeframe"]["4H"]["serie_ohlcv_chiuse"])
+        self.assertEqual(tech["figure"],entry["timeframe"]["4H"]["figure_candlestick"]["figure"])
+        packet.verified_candidate_frame(tech["evidenza_4tf"],"4H","ALT/USD","PAIRALT",later)
+        bad=copy.deepcopy(tech["evidenza_4tf"]);bad["ema20"]="999"
+        with self.assertRaises(packet.PacketError):packet.verified_candidate_frame(bad,"4H","ALT/USD","PAIRALT",later)
     def test_01_all_wallet_rows_and_four_real_timeframes(self):
         names=['BTC','ETH','ADA','SOL','LINK','DOT','UNI','ATOM','AVAX','NEAR','AAVE']
         data=wallet_tf.collect({'posizioni':positions(names)},self.source(names),

@@ -11,6 +11,49 @@ T = dt.datetime(2026, 10, 25, 18, 0, tzinfo=UTC)
 
 
 class FundingBookTests(unittest.TestCase):
+    def test_g2_route_comparison_real_economic_producer_and_consumer(self):
+        import dossier_trade
+        from fractions import Fraction
+        from decimal import Decimal
+        from copy import deepcopy
+        now=[T]
+        prices={"AAAUSD":"10","AAAUSDC":"10","USDCUSD":"1","USDCEUR":"1"}
+        pairs={key:{"wsname":name,"altname":key,"status":"online","lot_decimals":3,"pair_decimals":2,"ordermin":"0.001","costmin":"0.01","tick_size":"0.01"}
+               for key,name in {"AAAUSD":"AAA/USD","AAAUSDC":"AAA/USDC","USDCUSD":"USDC/USD","USDCEUR":"USDC/EUR"}.items()}
+        calls=[]
+        def fetch(ep,**kw):
+            calls.append((ep,kw.get("pair")))
+            now[0]+=dt.timedelta(seconds=1)
+            if ep=="AssetPairs":return pairs
+            if ep=="Ticker":return {k:{"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]} for k,v in prices.items()}
+            key=kw["pair"]
+            return {key:{"bids":[[prices[key],"1000"]],"asks":[[prices[key],"1000"]]}}
+        def balance(ep):
+            self.assertEqual(ep,"BalanceEx")
+            now[0]+=dt.timedelta(seconds=1)
+            return {"AAA":{"balance":"10"},"USDC":{"balance":"200"}}
+        evidence=dossier_trade.acquire_economic_evidence("a"*64,"test-route",["AAA"],
+            balance_fetch=balance,kraken_client=fetch,clock=lambda:now[0],pause=lambda _:None)
+        view=p.economic_evidence_at_read(evidence,now[0],origin_snapshot_id="a"*64)
+        choices={b["percorso"]["modello"]:rid for rid,b in view["alternative_books"].items()}
+        self.assertEqual(set(choices),{"NATIVO","MANUALE_DUE_GAMBE","SINTETICO_PRO_IPOTETICO"})
+        self.assertEqual(calls.count(("Depth","USDCUSD")),1)
+        self.assertEqual(calls.count(("Depth","AAAUSDC")),1)
+        bundle={"packet_sha256":"a"*64,"packet":{"generato_utc":T.isoformat()}}
+        proposal={"schema":bridge.SCHEMA_ECONOMIC,"evidenze_sha256":bridge.digest(evidence),"posizioni":[{"token":"AAA","azione":"INCREMENTARE"}]}
+        def operation(model,amount,fees):return {"token":"AAA","lato":"buy","input":amount,"fee_rates":fees,"percorso_id":choices[model]}
+        spec={"stato":"SIMULAZIONE_USDC","orizzonte_utc":(T+dt.timedelta(days=1)).isoformat(),"scenari":{
+            "principale":{"operazioni":[operation("SINTETICO_PRO_IPOTETICO","100.1",["0.001"])]},
+            "alternativa":{"operazioni":[operation("MANUALE_DUE_GAMBE","100",["0.01","0.01"])]}}}
+        result=bridge._economic_comparison(proposal,bundle,{"snapshot_id":"a"*64},spec,now[0],economic_evidence=evidence)
+        self.assertEqual(Decimal(result["capitale_iniziale_eur"]),Decimal("300"))
+        self.assertEqual(Decimal(result["scenari"]["principale"]["quantita"]["AAA"]),Decimal("20"))
+        self.assertEqual(Decimal(result["scenari"]["alternativa"]["quantita"]["AAA"]),Decimal("19.801"))
+        self.assertEqual(Decimal(result["scenari"]["principale"]["fee_ipotetiche_eur"]),Decimal("0.1"))
+        old=deepcopy(evidence)
+        self.assertEqual(bridge._economic_comparison(proposal,bundle,{"snapshot_id":"a"*64},spec,now[0],economic_evidence=evidence),result)
+        self.assertEqual(evidence,old)
+        self.assertFalse(p.economic_evidence_at_read(evidence,now[0]+dt.timedelta(minutes=6),origin_snapshot_id="a"*64).get("alternative_books"))
     def test_kdd92_requested_books_public_producer_and_freshness(self):
         import dossier_trade
         pairs = {key: {"wsname": name, "altname": key, "status": "online"}

@@ -513,7 +513,7 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
     for sample in (periodic_books or {}).get("coppie",[]):
         try:
             key=sample["pair_key"];stamp=sample["acquisizione_utc"];seen=dt.datetime.fromisoformat(stamp)
-            if sample["stato"]!="OSSERVATO" or catalog[key]["pair"]!=sample["pair"] or not dt.timedelta(0)<=desk.NOW()-seen<=dt.timedelta(minutes=5):continue
+            if sample["stato"]!="OSSERVATO" or catalog[key]["pair"]!=sample["pair"] or not dt.timedelta(0)<=desk.NOW()-seen<=dt.timedelta(minutes=5) or seen<dt.datetime.fromisoformat(source["rilevazione_utc"])-dt.timedelta(minutes=2):continue
             book=sample["data"]
             costi_spot._validated_cross_book(book)
             cache[key]=(book,stamp);periodic_keys.add(key)
