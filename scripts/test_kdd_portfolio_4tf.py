@@ -81,6 +81,15 @@ class PortfolioFourTFTests(unittest.TestCase):
         self.assertEqual(second["richieste_ohlc"],0)
         self.assertEqual(second["riusi_chiusure"],4)
         self.assertEqual(second["candidati"][0]["timeframe"],entry["timeframe"])
+        wallet={"posizioni":positions(["ALT"])}
+        for supplied,periodic_count,session_count in (({"session_frames":archived},0,4),
+                    ({"session_frames":archived,"archived_frames":archived},4,0)):
+            cross=wallet_tf.collect(wallet,self.source(["ALT"]),asset_pairs=catalogue(["ALT"]),
+                        fetch=forbidden,now=later,pause=lambda _:None,**supplied)
+            self.assertEqual(cross["richieste_ohlc"],0)
+            self.assertEqual(cross.get("riusi_chiusure",0),periodic_count)
+            self.assertEqual(cross.get("riusi_sessione",0),session_count)
+            self.assertEqual(cross["posizioni"][0]["timeframe"],entry["timeframe"])
         source=self.source(["ALT"]);source["schede_v02"]=[candidate]
         doc={"kraken_istantanea_utc":source["rilevazione_utc"],"candidati":[dict(candidate,tecnica_4tf=entry)]}
         rows=packet.public_shortlist(source,doc,now=later)
@@ -91,6 +100,39 @@ class PortfolioFourTFTests(unittest.TestCase):
         packet.verified_candidate_frame(tech["evidenza_4tf"],"4H","ALT/USD","PAIRALT",later)
         bad=copy.deepcopy(tech["evidenza_4tf"]);bad["ema20"]="999"
         with self.assertRaises(packet.PacketError):packet.verified_candidate_frame(bad,"4H","ALT/USD","PAIRALT",later)
+    def test_g2_legacy_projection_reuses_fresh_periodic_4h_only(self):
+        import serve
+        candidate={"token":"ALT","coppia_analisi":"ALT/USD","kraken_pair_key":"PAIRALT",
+                   "alternative":[{"pair":"ALT/USD","pair_key":"PAIRALT"}]}
+        pairs=catalogue(["ALT"])
+        result=wallet_tf.collect_candidates([candidate],asset_pairs=pairs,fetch=self.net,
+                                             now=self.now,pause=lambda _:None)
+        frame=result["candidati"][0]["timeframe"]["4H"]
+        archive={("PAIRALT","4H"):frame}
+        later=self.now+dt.timedelta(seconds=10)
+        with mock.patch.object(desk,"kraken",side_effect=AssertionError("OHLC duplicata")) as api:
+            legacy=dossier.recupera_4h({},[candidate],later.timestamp(),asset_pairs=pairs,
+                                      archived_frames=archive)["ALT"]
+        self.assertEqual(api.call_count,0)
+        self.assertEqual(legacy["stato"],"OK")
+        self.assertEqual(legacy["rilevazione_utc"],frame["rilevazione_utc"])
+        self.assertEqual(legacy["fonte"],frame["fonte"])
+        self.assertEqual(legacy["conteggio_candele_scope"],"CAMPIONE_ARCHIVIATO")
+        meta=serve.spot_catalog(lambda _:pairs)["PAIRALT"]
+        replay=wallet_tf.from_old_4h(legacy,meta,later)
+        self.assertEqual(replay["candles"],frame["serie_ohlcv_chiuse"])
+        self.assertEqual(replay["observed_utc"],frame["rilevazione_utc"])
+        self.assertEqual(replay["source"],frame["fonte"])
+        stale=later+dt.timedelta(hours=4)
+        self.assertIsNone(wallet_tf.from_old_4h(legacy,meta,stale))
+        for bad,when in ((frame,stale),(dict(frame,coppia="OTHER/USD"),later)):
+            with mock.patch.object(desk,"kraken",side_effect=self.net) as api, \
+                 mock.patch.object(desk,"NOW",return_value=when), \
+                 mock.patch.object(dossier.time,"sleep"):
+                dossier.recupera_4h({},[candidate],when.timestamp(),asset_pairs=pairs,
+                                    archived_frames={("PAIRALT","4H"):bad})
+            self.assertEqual(api.call_count,1)
+
     def test_01_all_wallet_rows_and_four_real_timeframes(self):
         names=['BTC','ETH','ADA','SOL','LINK','DOT','UNI','ATOM','AVAX','NEAR','AAVE']
         data=wallet_tf.collect({'posizioni':positions(names)},self.source(names),

@@ -107,7 +107,38 @@ def documenta_4h(raw, now):
                    "Se mancano barre, non interpolarle."}
 
 
-def recupera_4h(source, candidates, now, *, asset_pairs=None):
+def _legacy_4h_from_archive(frame, meta, token, now):
+    """Project the verified closed sample without refreshing its observation clock."""
+    import patrimonio_4tf
+    import grafico_4h
+    from mercati_spot import canonical_base
+    if (not isinstance(frame,dict) or frame.get("stato")!="AGGIORNATO"
+            or frame.get("pair_key")!=meta["pair_key"]
+            or frame.get("coppia")!=meta["pair"]
+            or canonical_base(frame.get("asset_base"))!=canonical_base(meta["base"])
+            or frame.get("intervallo_secondi")!=14400):
+        return None
+    clock=dt.datetime.fromtimestamp(now,dt.timezone.utc)
+    records=frame["serie_ohlcv_chiuse"]
+    data={"timeframe":"4H","interval_seconds":14400,"candles":records,
+          "observed_utc":frame["rilevazione_utc"],"closed_at_utc":frame["chiusura_utc"]}
+    if not grafico_4h.temporal_consistency(data,now=clock)["fresh"]:
+        return None
+    raw=[[v["time"],v["open"],v["high"],v["low"],v["close"],v["close"],v["volume"],0]
+         for v in records]
+    observation=documenta_4h(raw,now)
+    # Archived samples cannot attest the total length of the original response.
+    if observation["n_candele_conservate"]!=len(records):
+        return None
+    observation.update(token=token,coppia=meta["pair"],pair_key=meta["pair_key"],
+                       fonte=frame["fonte"],rilevazione_utc=frame["rilevazione_utc"],
+                       conteggio_candele_scope="CAMPIONE_ARCHIVIATO")
+    if patrimonio_4tf.from_old_4h(observation,meta,clock) is None:
+        return None
+    return observation
+
+
+def recupera_4h(source, candidates, now, *, asset_pairs=None, archived_frames=None):
     """Dati 4H sia per BTC/ETH/SUI/BNB, sia per le schede dello scanner.
     Budget massimo otto coppie e solo Kraken spot pubblico, senza ordini.
     """
@@ -143,6 +174,14 @@ def recupera_4h(source, candidates, now, *, asset_pairs=None):
         try:
             if catalog.get(pair_key,{}).get("pair") != pair:
                 raise ValueError("Coppia 4H non verificata nel catalogo")
+            try:
+                reused=_legacy_4h_from_archive((archived_frames or {}).get((pair_key,"4H")),
+                    catalog[pair_key],token,now)
+            except (KeyError,ValueError,TypeError,IndexError,ArithmeticError):
+                reused=None
+            if reused is not None:
+                results[token]=reused
+                continue
             response=serve.verified_ohlc_fetch(desk.kraken,catalog,"OHLC",pair=pair_key,interval=240)
             candles=next(v for k,v in response.items() if k!="last")
             observation=documenta_4h(candles,now)
@@ -469,8 +508,8 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
     for i,row in enumerate(rows):
         out.append({"indice":i,"token":row.get("token") if isinstance(row,dict) else None,
                     "stato":"NON_VERIFICABILE" if saldo_recente else "SALDO_NON_RECENTE"})
-    if not saldo_recente:
-        return output
+    # A missing/stale private balance disables individual liquidation estimates,
+    # not observation of the public books for registered identities.
     try:
         catalog=serve.spot_catalog(lambda _:source.get("_verified_asset_pairs"))
     except (OSError,RuntimeError,TypeError,ValueError,KeyError):
@@ -481,7 +520,7 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
     identities=[desk.canonical(t) if ok else None for t,ok in symbols]
     for i,row in enumerate(rows):
         token,valid=symbols[i]
-        if not valid or identities.count(identities[i])!=1:
+        if not saldo_recente or not valid or identities.count(identities[i])!=1:
             continue
         try:
             free=Decimal(str(row["disponibile_spot"]));held=Decimal(str(row["quantita"]))
@@ -518,27 +557,42 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
             costi_spot._validated_cross_book(book)
             cache[key]=(book,stamp);periodic_keys.add(key)
         except (ValueError,TypeError,KeyError,ArithmeticError):continue
+    # The scanner already fetched these ladders for the current dossier.
+    # Prefer those exact observations to an older periodic sample, so shared
+    # legs remain identical in candidate and portfolio comparisons.
+    scanner_cache={}
+    inconsistent=set()
     for card in source.get("schede_v02",[]):
-        sample=card.get("book_usdc_candidato") or {}
-        if sample.get("stato")!="BOOK_PUBBLICO_OSSERVATO":
-            continue
-        try:
-            route=sample["percorso"]
-            keys,legs=route["pair_keys"],route["mercati_sottostanti"]
-            books,times=sample["books_osservati"],sample["orari_book_utc"]
-            if not (len(keys)==len(legs)==len(books)==len(times)):
+        samples=[card.get("book_usdc_candidato") or {}]+card.get("alternative_percorso",[])
+        for sample in samples:
+            if sample.get("stato")!="BOOK_PUBBLICO_OSSERVATO":
                 continue
-            if any(catalog.get(k,{}).get("pair")!=leg for k,leg in zip(keys,legs)):
+            try:
+                route=sample["percorso"]
+                keys,legs=route["pair_keys"],route["mercati_sottostanti"]
+                books,times=sample["books_osservati"],sample["orari_book_utc"]
+                if not (len(keys)==len(legs)==len(books)==len(times)):
+                    continue
+                if any(catalog.get(k,{}).get("pair")!=leg for k,leg in zip(keys,legs)):
+                    continue
+                costi_spot.stima_liquidabilita_usdc(route,books,"0")
+                for key,book,stamp in zip(keys,books,times):
+                    observed=dt.datetime.fromisoformat(stamp)
+                    snap=dt.datetime.fromisoformat(source["rilevazione_utc"])
+                    if (observed>=snap-dt.timedelta(minutes=2)
+                            and dt.timedelta(0)<=desk.NOW()-observed<=dt.timedelta(minutes=5)):
+                        item=(book,stamp)
+                        if key in scanner_cache and scanner_cache[key]!=item:
+                            inconsistent.add(key)
+                        scanner_cache[key]=item
+            except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
                 continue
-            costi_spot.stima_liquidabilita_usdc(route,books,"0")
-            for key,book,stamp in zip(keys,books,times):
-                observed=dt.datetime.fromisoformat(stamp)
-                snap=dt.datetime.fromisoformat(source["rilevazione_utc"])
-                if (observed>=snap-dt.timedelta(minutes=2)
-                        and dt.timedelta(0)<=desk.NOW()-observed<=dt.timedelta(minutes=5)):
-                    cache.setdefault(key,(book,stamp))
-        except (ValueError,TypeError,KeyError,ArithmeticError):
-            continue
+    for key,item in scanner_cache.items():
+        periodic_keys.discard(key)
+        if key in inconsistent:
+            cache.pop(key,None)
+        else:
+            cache[key]=item
     for _,i,free,route in sorted(candidates,key=lambda r:r[0],reverse=True):
         keys=route["pair_keys"];legs=route["mercati_sottostanti"]
         needed=[k for k in keys if k not in cache]
@@ -554,7 +608,7 @@ def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=N
         except (OSError,RuntimeError,ValueError,TypeError,KeyError,ArithmeticError) as exc:
             out[i].update(stato="BOOK_NON_VERIFICATO",motivo=type(exc).__name__)
     for i,held in enumerate(rows):
-        if not isinstance(held,dict) or not isinstance(held.get("token"),str):continue
+        if not isinstance(held,dict) or not symbols[i][1] or identities.count(identities[i])!=1:continue
         ref=refs.get(desk.canonical(held["token"])) or {}
         alternatives=[]
         for route in ref.get("percorso_usdc_alternative",[]):
@@ -1279,12 +1333,18 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
                 old=archived_frames.get(key,{})
                 if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc",""))>=(old.get("chiusura_utc",""),old.get("rilevazione_utc","")):
                     archived_frames[key]=frame
-    quattro_ore=recupera_4h(source,candidates,now.timestamp(),asset_pairs=asset_pairs)
+    quattro_ore=recupera_4h(source,candidates,now.timestamp(),asset_pairs=asset_pairs,
+                            archived_frames=archived_frames)
     now=desk.NOW()
     cand_4tf=patrimonio_4tf.collect_candidates(
         candidates,asset_pairs=asset_pairs,now=now,old_4h=quattro_ore,archived_frames=archived_frames,observed_clock=desk.NOW)
+    session_frames={}
     for index,row in enumerate(candidates):
         tf=cand_4tf["candidati"][index]
+        # Do not attribute a sample acquired in this dossier to the monitor.
+        for label,frame in tf.get("timeframe",{}).items():
+            if frame.get("stato")=="AGGIORNATO":
+                session_frames[(tf.get("pair_key"),label)]=frame
         row["tecnica_4tf"]=tf
         row["livelli_15m"]=livelli_da_frame_4tf(tf["timeframe"]["15m"],now)
         row["livelli_1h"]=livelli_da_frame_4tf(tf["timeframe"]["1H"],now)
@@ -1366,7 +1426,8 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         previous=old_deriv.get("mercati"))
     analisi_patrimonio = patrimonio_4tf.collect(
         portafoglio, source, asset_pairs=asset_pairs,
-        now=desk.NOW(), old_4h=quattro_ore,archived_frames=archived_frames,observed_clock=desk.NOW)
+        now=desk.NOW(), old_4h=quattro_ore,archived_frames=archived_frames,
+        session_frames=session_frames,observed_clock=desk.NOW)
     spot_portfolio=flusso_spot.portfolio_context(
         analisi_patrimonio.get("posizioni",[]),candidates,asset_pairs=asset_pairs,
         previous=(previous_dossier or {}).get("flussi_spot_patrimonio"),pause=time.sleep)
@@ -1433,7 +1494,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         "patrimonio_4tf":analisi_patrimonio,
         "flussi_spot_patrimonio":spot_portfolio,
         "profondita_book_pubblica":finanziamento_book,
-        "riusi_periodici":{"portfolio_4tf":cand_4tf.get("riusi_chiusure",0)+analisi_patrimonio.get("riusi_chiusure",0),"spot_book":finanziamento_book.get("riusi_periodici",0)},
+        "riusi_periodici":{"portfolio_4tf":cand_4tf.get("riusi_chiusure",0)+analisi_patrimonio.get("riusi_chiusure",0)+sum(x.get("conteggio_candele_scope")=="CAMPIONE_ARCHIVIATO" for x in quattro_ore.values()),"spot_book":finanziamento_book.get("riusi_periodici",0)},
         "ricerca_setup":source.get("ricerca_setup",{}),
         "approfondimento_candidati_4tf":{
             "fonte":cand_4tf["fonte"],"richieste_ohlc":cand_4tf["richieste_ohlc"],

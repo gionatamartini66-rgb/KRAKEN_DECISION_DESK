@@ -70,8 +70,9 @@ def from_old_4h(observation, meta, now):
               "pair": meta["pair"], "pair_key": meta["pair_key"],
               "token": meta["base"], "timeframe": "4H",
               "interval_seconds": 14400, "candles": records,
-              "source": "Kraken Spot 4H già verificato nel dossier corrente"}
-    charts.temporal_consistency(result, now=now)
+              "source": observation.get("fonte") or "Kraken Spot 4H già verificato nel dossier corrente"}
+    if not charts.temporal_consistency(result, now=now)["fresh"]:
+        return None
     # Validate all OHLC, continuity and completeness, not just the last bar.
     prior = None
     for v in records:
@@ -112,7 +113,8 @@ def analyze_frame(data, now):
 def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
             old_4h=None, max_queries=MAX_OHLC_PER_REFRESH, pause=None,
             previous=None, rotation=0, periodic=False, frame_rotation=0,
-            candidates=None, pending=None, archived_frames=None, observed_clock=None):
+            candidates=None, pending=None, archived_frames=None, observed_clock=None,
+            session_frames=None):
     """One entry PER original wallet row, independent of scanner sample size.
 
     Requests are bounded; if budget is exhausted all rows remain visible with
@@ -228,6 +230,12 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                 old=old_rows.get(key,{})
                 if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc","")) >= (old.get("chiusura_utc",""),old.get("rilevazione_utc","")):
                     old_rows[key]=frame
+    session_keys=set()
+    for key,frame in (session_frames or {}).items():
+        old=old_rows.get(key,{})
+        if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc",""))>(old.get("chiusura_utc",""),old.get("rilevazione_utc","")):
+            old_rows[key]=frame
+            session_keys.add(key)
     if entries:
         rotation=int(rotation)%len(entries)
     rotated=entries[rotation:]+entries[:rotation]
@@ -266,7 +274,8 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                     if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
                         # Preserve upstream observation and close clocks.
                         cache[cache_key]=analyze_frame(candidate,check_time)
-                        result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
+                        reuse="riusi_sessione" if cache_key in session_keys else "riusi_chiusure"
+                        result[reuse]=result.get(reuse,0)+1
                         if periodic:completed.append(cache_key)
                         entry["timeframe"][label]=cache[cache_key]
                         continue
@@ -274,7 +283,8 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                     pass
             if label == "4H" and isinstance(old_4h, dict):
                 try:
-                    frame = from_old_4h(old_4h.get(entry["token"]), meta, now)
+                    frame = from_old_4h(old_4h.get(entry["token"]), meta,
+                                        observed_clock() if observed_clock else now)
                 except (KeyError, ValueError, TypeError, OverflowError):
                     frame = None
                 if frame is not None:
@@ -409,15 +419,17 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                                    "pair_key":meta["pair_key"],"token":meta["base"],
                                    "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
                                    "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
-                        if charts.temporal_consistency(candidate,now=now)["fresh"]:
-                            cache[cachekey]=analyze_frame(candidate,now)
+                        check_time=observed_clock() if observed_clock else now
+                        if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
+                            cache[cachekey]=analyze_frame(candidate,check_time)
                             result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
                             entry["timeframe"][label]=cache[cachekey]
                             continue
                     except (ValueError,TypeError,KeyError,ArithmeticError):pass
                 if label=='4H' and isinstance(old_4h,dict):
                     try:
-                        frame=from_old_4h(old_4h.get(entry['token']),meta,now)
+                        frame=from_old_4h(old_4h.get(entry['token']),meta,
+                                          observed_clock() if observed_clock else now)
                     except (KeyError,ValueError,TypeError,OverflowError):
                         frame=None
                     if frame is not None:result['riusi_4h']+=1

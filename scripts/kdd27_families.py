@@ -351,7 +351,12 @@ def collect(store, family, now=None, *, overrides=None):
             tokens.update(multi.canonical_base(row.get("token")) for row in (scan or {}).get("payload",{}).get("shortlist",[]) if isinstance(row,dict))
             observed,_=multi.assemble(cat,deps["market_catalog"]["tickers"],include_unvalued=True)
             for token in tokens:
-                for route in observed.get(token,{}).get("percorso_usdc_alternative",[]):
+                market=observed.get(token,{})
+                # Native observation is independent of an available USDC path.
+                for option in market.get("alternative",[]):
+                    key=option["pair_key"]
+                    if catalog.get(key,{}).get("pair")==option["pair"]:roster[key]=catalog[key]
+                for route in market.get("percorso_usdc_alternative",[]):
                     for key,leg in zip(route["pair_keys"],route["mercati_sottostanti"]):
                         if catalog.get(key,{}).get("pair")==leg:roster[key]=catalog[key]
         keys=sorted(roster)
