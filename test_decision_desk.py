@@ -1317,12 +1317,15 @@ class DeskTests(unittest.TestCase):
         self.assertNotIn("SUIUSD",cache)
         self.assertEqual(coverage["analizzati"],0)
         good=lambda *a,**k:{"SUIXUSD":bars,"last":0}
-        with mock.patch.object(dtc.desk,"kraken",side_effect=good),mock.patch.object(dtc.time,"sleep"):
+        acquired=dtc.dt.datetime.fromtimestamp(start+160*14400,dtc.dt.timezone.utc)
+        with mock.patch.object(dtc.desk,"kraken",side_effect=good),mock.patch.object(dtc.time,"sleep"),mock.patch.object(dtc.desk,"NOW",return_value=acquired):
             out=dtc.recupera_4h(source,[],start+160*14400,asset_pairs=pairs)
         self.assertEqual(out["SUI"]["stato"],"OK")
         self.assertEqual(out["SUI"]["pair_key"],"SUIUSD")
         now=dtc.dt.datetime.fromtimestamp(start+160*14400,dtc.dt.timezone.utc)
-        self.assertIsNotNone(four.from_old_4h(out["SUI"],catalog["SUIUSD"],now))
+        reused=four.from_old_4h(out["SUI"],catalog["SUIUSD"],now+dt.timedelta(minutes=1))
+        self.assertIsNotNone(reused)
+        self.assertEqual(reused["observed_utc"],acquired.isoformat(timespec="seconds"))
         self.assertIsNone(four.from_old_4h(dict(out["SUI"],pair_key="ETHUSD"),catalog["SUIUSD"],now))
 
     def test_rt86_native_cost_producer_binds_each_actual_book(self):
