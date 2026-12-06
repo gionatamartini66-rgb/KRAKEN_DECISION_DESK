@@ -354,6 +354,39 @@ class AutonomyTests(unittest.TestCase):
             self.assertIn("ETH",page)
             self.assertIn("Stati alla raccolta",page)
 
+    def test_g2_book_rotation_all_native_and_cross_legs(self):
+        import decision_desk as desk
+        names={"AAAUSD":"AAA/USD","AAAUSDC":"AAA/USDC","AAAEUR":"AAA/EUR",
+               "BBBEUR":"BBB/EUR","BBBUSD":"BBB/USD","CCCUSDC":"CCC/USDC",
+               "USDCUSD":"USDC/USD"}
+        pairs={key:{"wsname":name,"status":"online","altname":key} for key,name in names.items()}
+        tickers={key:{"a":["10"],"b":["10"],"c":["10"],"o":"10","v":["1","1000"]} for key in pairs}
+        tickers["USDCUSD"]={"a":["1"],"b":["1"],"c":["1"],"o":"1","v":["1","1000"]}
+        self.insert("wallet_spot",{"wallet":{"posizioni":[{"token":"AAA"},{"token":"BBB"}]}},START)
+        self.insert("market_catalog",{"pairs":pairs,"tickers":tickers},START)
+        self.insert("scanner",{"shortlist":[{"token":"CCC","pair_key":"CCCUSDC","pair":"CCC/USDC"}]},START)
+        calls=[]
+        def fetch(endpoint,**kw):
+            self.assertEqual(endpoint,"Depth")
+            calls.append(kw["pair"])
+            return {kw["pair"]:{"bids":[["9","100"]],"asks":[["10","100"]]}}
+        for i in range(4):
+            at=START+dt.timedelta(seconds=i)
+            with mock.patch.object(desk,"NOW",return_value=at):
+                out=families.collect(self.store,"spot_book",at,overrides={"kraken":fetch,"max_calls":2})
+            payload=out["payload"]
+            self.assertEqual(payload["universo_coppie"],len(names))
+            self.assertEqual(payload["copertura"],2)
+            self.assertEqual(out["metrics"]["source_calls"],2)
+            self.assertTrue(all(r["acquisizione_utc"]==at.isoformat() for r in payload["coppie"]))
+            self.insert("spot_book",payload,at)
+            with self.store.connection() as c:
+                c.execute("INSERT OR REPLACE INTO cursors VALUES(?,?,?)",
+                          ("spot_book",core.encode(out["cursor"]).decode(),core.iso(at)))
+        self.assertEqual(set(calls[:7]),set(names))
+        self.assertEqual(len(set(calls[:7])),7)
+        self.assertEqual(calls[7],calls[0])
+
     def test_4tf_reuses_verified_scanner_hour_without_new_request(self):
         from scripts.test_kdd_portfolio_4tf import candles,catalogue
         import patrimonio_4tf,ricerca_setup,mercati_spot,grafico_4h

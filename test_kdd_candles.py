@@ -22,9 +22,15 @@ class CandleEvidenceTests(unittest.TestCase):
                 "source":"synthetic Kraken Spot"}
     def test_doji_and_awaiting_confirmation(self):
         b=self.bars[-1];b["close"]=b["open"]
-        result=k.recognize(self.data(),now=self.now)
+        result=k.recognize(self.data(),now=self.now,version=k.LEGACY_VERSION)
         self.assertIn("DOJI",[f["figura"] for f in result["figure"]])
         self.assertTrue(all(f["stato"]=="IN_ATTESA_CONFERMA" for f in result["figure"]))
+    def test_modern_doji_observed_not_directional(self):
+        self.bars[-1]["close"]=self.bars[-1]["open"]
+        f=next(x for x in k.recognize(self.data(),now=self.now)["figure"] if x["figura"]=="DOJI")
+        self.assertEqual(f["stato"],"CONFIGURAZIONE_OSSERVATA")
+        self.assertIsNone(f["soglia_invalidazione"])
+        self.assertEqual(f["candele_determinanti"],[self.bars[-1]])
     def test_zero_range_no_false_doji(self):
         b=self.bars[-1];b.update(high=b["open"],low=b["open"],close=b["open"])
         self.assertNotIn("DOJI",[f["figura"] for f in k.recognize(self.data(),now=self.now)["figure"]])

@@ -1651,6 +1651,19 @@ def render_page(token):
         review_link=("<p><a href='/gpt/riesame?versione="+sha+
                      "'>Riesame prospettico su fotografia archiviata</a></p>"
                      if proposal["schema"] in bridge.PROSPECTIVE_SCHEMAS else "")
+        chart_links=[]
+        p=bundle["packet"]
+        for asset in p["patrimonio"]["posizioni"]+p.get("opportunita_esterne_scanner",[]):
+            tech=asset.get("analisi_4tf") or asset.get("analisi_candidato_4tf") or {}
+            key=tech.get("pair_key")
+            if not key:continue
+            for label,frame in tech.get("timeframe",{}).items():
+                f=frame.get("evidenza_4tf",frame)
+                if label not in ("15m","1H","4H","1D") or not f.get("serie_ohlcv_chiuse"):continue
+                import urllib.parse
+                href="/grafico/evidenza?"+urllib.parse.urlencode({"snapshot":bundle["packet_sha256"],"pair":key,"tf":label.lower()})
+                chart_links.append("<a href='"+esc(href)+"'>"+esc(key+" "+label)+"</a>")
+        if chart_links:review_link+="<p>Grafici delle evidenze originali: "+" · ".join(dict.fromkeys(chart_links))+"</p>"
         economic_notice=""
         if evidence is not None:
             v=state["evidenze_mirate_alla_lettura"]

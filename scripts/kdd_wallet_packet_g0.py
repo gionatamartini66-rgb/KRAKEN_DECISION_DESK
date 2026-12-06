@@ -182,6 +182,49 @@ def route_from_snapshot(token, route, snapshot, now):
     return usdc_route_at_read(token,route,times.get("kraken_ticker_risposta_utc"),now)
 
 
+def operational_routes_at_read(token, routes, observed, now):
+    """Retain a model-specific route identity and only public conditions."""
+    import mercati_spot
+    if not isinstance(routes,list):return []
+    out=[];seen=set()
+    for raw in routes:
+        if not isinstance(raw,dict):continue
+        model=raw.get("modello")
+        route=usdc_route_at_read(token,raw,observed or raw.get("osservato_utc"),now)
+        kind=route.get("tipo")
+        if not ((model=="NATIVO" and kind=="NATIVA") or
+                (model in ("MANUALE_DUE_GAMBE","SINTETICO_PRO_IPOTETICO") and kind=="PERCORSO_INCROCIATO_NON_ATTESTATO_PRO")):continue
+        route["modello"]=model
+        ident=mercati_spot.operational_route_id(route)
+        if ident!=raw.get("percorso_id") or ident in seen:continue
+        conditions=raw.get("condizioni")
+        if not isinstance(conditions,list) or len(conditions)!=len(route["pair_keys"]) or any(not isinstance(v,dict) or set(v)-{"ordermin","costmin","lot_decimals","pair_decimals","tick_size","fees","fees_maker"} for v in conditions):continue
+        seen.add(ident)
+        route.update(percorso_id=ident,condizioni=conditions,
+            listing_pro="NON_ATTESTATO_NATIVA_PRESENTE" if raw.get("listing_pro")=="NON_ATTESTATO_NATIVA_PRESENTE" else "NON_ATTESTATO",
+            fonte_condizioni="https://support.kraken.com/articles/synthetic-pairs" if model=="SINTETICO_PRO_IPOTETICO" else "Kraken AssetPairs pubblico")
+        out.append(route)
+    return out
+
+
+def alternative_books_at_read(token, rows, observed, now, *, snapshot_utc=None):
+    if not isinstance(rows,list):return []
+    result=[];seen=set()
+    for raw in rows:
+        if not isinstance(raw,dict) or raw.get("token")!=token:continue
+        routes=operational_routes_at_read(token,[raw.get("percorso")],observed,now)
+        if not routes:continue
+        route=routes[0];rid=route["percorso_id"]
+        if rid in seen:raise PacketError("Percorso alternativo duplicato")
+        seen.add(rid)
+        book=candidate_book_at_read(raw,token,route,now,snapshot_utc=snapshot_utc)
+        book["percorso"]=route
+        if book["stato"]=="NON_ATTESTATO" and raw.get("stato")!="BOOK_PUBBLICO_OSSERVATO":
+            book["stato"]=raw.get("stato","NON_ATTESTATO")
+        result.append(book)
+    return result
+
+
 def portfolio_identity(portfolio: dict) -> str | None:
     """Canonical local JSON content hash, not origin authentication."""
     try:
@@ -373,7 +416,8 @@ def technical_in_packet(row, now):
             # original OHLCV. Never trust a persisted pattern label.
             figure = kdd_candles.recognize(
                 dict(source_data, pair=pair, pair_key=pair_key,
-                     source=frame.get('fonte')), now=observation)
+                     source=frame.get('fonte')), now=observation,
+                version=(frame.get("figure_candlestick") or {}).get("schema",kdd_candles.LEGACY_VERSION))
             if 'figure_candlestick' in frame and frame['figure_candlestick'] != figure:
                 raise PacketError('Figura candlestick non coerente con OHLCV: '+label)
             authoritative.update(pivot_giornaliero=extra['pivots'],
@@ -633,6 +677,7 @@ def brief_positions(portfolio: dict, report: dict, snapshot: dict, dossier: dict
                          "percorso_usdc": route_from_snapshot(
                              token, analysis_market.get("percorso_usdc")
                              if isinstance(analysis_market,dict) else None,snapshot,now),
+                         **({"percorso_usdc_alternative":operational_routes_at_read(token,analysis_market.get("percorso_usdc_alternative"),(snapshot.get("orari_fonti") or {}).get("kraken_ticker_risposta_utc"),now)} if isinstance(analysis_market,dict) and analysis_market.get("percorso_usdc_alternative") else {}),
                          "disponibile_spot": amount(row.get("disponibile_spot"), "disponibile_spot"),
                          "prezzo_eur": price, "valore_eur": val,
                          "pl_indicativo_eur": pnl, "variazione": technical,
@@ -923,10 +968,21 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
             or not set(choices) <= set(requested) | set(valuation)):
         raise PacketError("Copertura richieste economiche incoerente")
     books = {}
+    alternative_books = {}
+    alternative_states = {}
     book_states = {}
     for row in rows:
         token = row["token"]
         state = row.get("stato")
+        if row.get("alternative_percorso"):
+            original_alts=alternative_books_at_read(token,row["alternative_percorso"],public["ticker_utc"],finished,snapshot_utc=public["ticker_utc"])
+            if len(original_alts)!=len(row["alternative_percorso"]):raise PacketError("Percorsi alternativi incoerenti")
+            for raw,alt in zip(row["alternative_percorso"],original_alts):
+                if raw.get("stato")=="BOOK_PUBBLICO_OSSERVATO":
+                    if alt["stato"]!="BOOK_PUBBLICO_OSSERVATO" or any(not ticker<=when(t,"gamba alternativa")<=finished for t in alt["orari_book_utc"]):raise PacketError("Book alternativo incoerente")
+            for alt in alternative_books_at_read(token,row["alternative_percorso"],public["ticker_utc"],now,snapshot_utc=public["ticker_utc"]):
+                rid=alt["percorso"]["percorso_id"];alternative_states[rid]={"token":token,"stato":alt["stato"],"percorso":alt["percorso"]}
+                if alt["stato"]=="BOOK_PUBBLICO_OSSERVATO":alternative_books[rid]=alt
         book_states[token] = state
         if state != "BOOK_PUBBLICO_OSSERVATO":
             continue
@@ -959,7 +1015,30 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
             "saldo_utc": balance["osservato_utc"], "ticker_utc": public["ticker_utc"],
             "terminato_utc": public["terminato_utc"],
             "stati_saldo": balance_states, "stati_book": book_states,
-            "base": base, "cash": cash, "marks": marks, "books": books}
+            "base": base, "cash": cash, "marks": marks, "books": books,
+            **({"alternative_books":alternative_books,"alternative_states":alternative_states} if alternative_states else {})}
+
+
+def verified_candidate_frame(frame, label, pair, pair_key, now):
+    """Check candidate packet from original bars, not sender's summary."""
+    import kdd_candles
+    raw=frame["serie_ohlcv_chiuse"]
+    seconds=kdd_candles.FRAMES[label]
+    figure=frame["figure_candlestick"]
+    if figure.get("coppia")!=pair or figure.get("pair_key")!=pair_key:
+        raise PacketError("Identita figure candidato")
+    acquired=when(frame["rilevazione_utc"],"OHLC candidato")
+    data={"candles":raw,"timeframe":label,"interval_seconds":seconds,
+          "pair":pair,"pair_key":pair_key,"source":frame["fonte"],
+          "observed_utc":frame["rilevazione_utc"],"closed_at_utc":frame["chiusura_utc"]}
+    if acquired>now+dt.timedelta(seconds=2):raise PacketError("OHLC candidato futuro")
+    calc=charts.summarize_timeframe(data,now=acquired)
+    extra=charts.technical_from_candles(raw,interval_seconds=seconds)
+    if kdd_candles.recognize(data,now=acquired,version=figure["schema"])!=figure:
+        raise PacketError("Figure candidato incoerenti")
+    if len(raw)!=frame["candele_chiuse"] or any(amount(calc[k],k)!=frame[k] for k in ("close","ema20","ema50","volume")) or extra["pivots"]!=frame["pivot_giornaliero"] or extra["structure"]!=frame["livelli_strutturali"]:
+        raise PacketError("Indicatori candidato incoerenti")
+    return data,calc
 
 
 def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -> list[dict]:
@@ -1003,6 +1082,7 @@ def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -
             technique=None
         frames={}
         if technique:
+            checked_technique=technical_in_packet(technique,now) if any(isinstance(v,dict) and "serie_ohlcv_chiuse" in v for v in technique.get("timeframe",{}).values()) else None
             for label in ("15m","1H","4H","1D"):
                 frame=(technique.get("timeframe") or {}).get(label)
                 frame=frame if isinstance(frame,dict) else {}
@@ -1024,10 +1104,15 @@ def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -
                     "pivot_giornaliero":frame.get("pivot_giornaliero"),
                     "livelli_strutturali":frame.get("livelli_strutturali"),
                     "figure":[{"figura":f.get("figura"),"stato":f.get("stato"),
-                               "conflitti":f.get("contraddizioni",f.get("segnali_contrari",[]))}
+                               "conflitti":f.get("conflitti",f.get("contraddizioni",f.get("segnali_contrari",[])))}
                               for f in figures[:8] if isinstance(f,dict)],
                     "motivo":frame.get("motivo"),
                     "fonte":frame.get("fonte")}
+                validated=checked_technique["timeframe"][label] if checked_technique else {}
+                if "serie_ohlcv_chiuse" in validated:
+                    frames[label]["stato"]=validated["stato"]
+                    frames[label]["evidenza_4tf"]=validated
+                    frames[label]["figure"]=validated["figure_candlestick"]["figure"]
         original=x.get("origine_scanner")
         original=original if isinstance(original,dict) else {}
         report=x.get("copertura_scanner")
@@ -1056,6 +1141,7 @@ def public_shortlist(snapshot: dict, dossier: dict | None = None, *, now=None) -
                         "limite":"Quadro storico 4TF; freschezza da ricalcolare nel bridge"},
                     "mercato_spot_kraken":market,
                     "percorso_usdc":route_from_snapshot(token,x.get("percorso_usdc"),snapshot,now),
+                    **({"alternative_percorso":alternative_books_at_read(token,x["alternative_percorso"],(snapshot.get("orari_fonti") or {}).get("kraken_ticker_risposta_utc"),now,snapshot_utc=snapshot.get("rilevazione_utc"))} if x.get("alternative_percorso") else {}),
                     "categoria": str(x.get("categoria") or "")[:100],
                     "esito_kdd": str(x.get("esito") or "")[:100],
                     "coppia_analisi": str(x.get("coppia_analisi") or "")[:70],
@@ -1618,6 +1704,10 @@ def usdc_book_per_gpt(raw, positions, snapshot_utc, now):
                            books_osservati=[{side:[[str(v[0]),str(v[1])] for v in b[side]]
                                               for side in ("bids","asks")}
                                              for b in item["books_osservati"]] if fresh else None)
+            if item.get("alternative_percorso"):
+                stamps={v["percorso_id"]:v for v in pos.get("percorso_usdc_alternative",[])}
+                alts=alternative_books_at_read(pos["token"],item["alternative_percorso"],next(iter(stamps.values()),{}).get("osservato_utc"),now,snapshot_utc=snapshot_utc)
+                row["alternative_percorso"]=[a for a in alts if a["percorso"]["percorso_id"] in stamps]
             out.append(row)
         return {"schema":"USDC_V1","stato":"STIMA_BOOK_DISPONIBILITA_CON_FEE_IPOTETICA",
                 "righe":out,"limite":"Capienze USDC alternative, non sommabili; nessun fill o fee reale attestati."}

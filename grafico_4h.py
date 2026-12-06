@@ -377,6 +377,8 @@ def page_from_data(x, *, now=None, home_url="/"):
         raise ValueError("Chiave Kraken non valida")
     path = ("/grafico/spot?pair=" + urllib.parse.quote(key, safe="") + "&tf="
             if key else "/grafico/sui-4h?tf=")
+    if x.get("snapshot_id"):
+        path="/grafico/evidenza?snapshot="+x["snapshot_id"]+"&pair="+urllib.parse.quote(key,safe="")+"&tf="
     links = " ".join(
         '<a class="tf-link" href="' + html.escape(path + frame_key, quote=True) +
         '"' + (' aria-current="page"' if frame_key == active else "") +
@@ -384,7 +386,7 @@ def page_from_data(x, *, now=None, home_url="/"):
         for frame_key, (_, label) in TIMEFRAMES.items())
     import kdd_candles
     try:
-        candle_patterns = kdd_candles.recognize(x, now=now)
+        candle_patterns = kdd_candles.recognize(x, now=now,version=x.get("figure_version",kdd_candles.VERSION))
         names = ", ".join(item["figura"] + " (" + item["stato"] + ")"
                           for item in candle_patterns.get("figure", []))
         patterns_text = (names or "Nessuna figura attestata nelle ultime candele")
@@ -998,4 +1000,4 @@ try {
             .replace("__MIN_MOVE__", f"{min_move:.{decimal_places}f}")
             .replace("__DECIMALS__", str(decimal_places))
             .replace("__PATTERNS__", html.escape(patterns_text, quote=True))
-            .replace("__SOURCE__", html.escape(x.get("source", "Dossier Kraken KDD"))))
+            .replace("__SOURCE__", html.escape(x.get("source", "Dossier Kraken KDD") + (" · EVIDENZA ARCHIVIATA "+x["snapshot_id"] if x.get("snapshot_id") else " · Acquisizione aggiornata" if x.get("modalita")=="AGGIORNATO" else ""))))

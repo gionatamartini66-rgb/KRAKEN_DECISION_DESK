@@ -104,13 +104,16 @@ def analysis_reference(options, *, min_vol=None, max_spread=None):
     if min_vol is None or max_spread is None:
         return min(options, key=lambda p: ANALYSIS_QUOTES.index(p["quote"]))
     good = [p for p in options if p["spread_pct"] <= max_spread
+            and p["volume_24h_eur_stimato"] is not None
             and p["volume_24h_eur_stimato"] >= min_vol]
     if good:
         return min(good, key=lambda p: (ANALYSIS_QUOTES.index(p["quote"]),
                     -p["volume_24h_eur_stimato"], p["spread_pct"]))
     spread_ok = [p for p in options if p["spread_pct"] <= max_spread]
     return min(spread_ok or options,
-               key=lambda p: (-p["volume_24h_eur_stimato"], p["spread_pct"]))
+               key=lambda p: (p["volume_24h_eur_stimato"] is None,
+                              -(p["volume_24h_eur_stimato"] or 0), p["spread_pct"],
+                              ANALYSIS_QUOTES.index(p["quote"])))
 
 
 def usdc_route(options, native_usdc, fx_by_quote):
@@ -150,6 +153,39 @@ def usdc_route(options, native_usdc, fx_by_quote):
                 "accesso_conto": "NON_VERIFICATO",
                 "limite": "Stima da due ticker nativi; non prova listing sintetico, routing Kraken o fill"}
     return {"tipo": "NON_DISPONIBILE", "motivo": "Percorso USDC non osservabile"}
+
+
+def operational_route_id(route):
+    import hashlib,json
+    identity=[route["modello"],route["coppia_operativa"],route["pair_keys"],route["mercati_sottostanti"]]
+    return hashlib.sha256(json.dumps(identity,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+
+
+def operational_routes(options, native_usdc, fx_by_quote, pairs, conflicts=None):
+    """Enumerate independently observed legs, not individual Kraken Pro access."""
+    out=[]
+    conflicts=market_identity_conflicts(pairs) if conflicts is None else conflicts
+    def add(route, model):
+        keys=route["pair_keys"]
+        route=dict(route,modello=model)
+        out.append(dict(route, percorso_id=operational_route_id(route),
+            accesso_conto="NON_VERIFICATO",
+            listing_pro="NON_ATTESTATO_NATIVA_PRESENTE" if model=="SINTETICO_PRO_IPOTETICO" and native_usdc else "NON_ATTESTATO",
+            fonte_condizioni="https://support.kraken.com/articles/synthetic-pairs" if model=="SINTETICO_PRO_IPOTETICO" else "Kraken AssetPairs pubblico",
+            condizioni=[{k:pairs[key][k] for k in ("ordermin","costmin","lot_decimals","pair_decimals","tick_size","fees","fees_maker") if k in pairs[key]} for key in keys]))
+    for row in options:
+        quote=row["quote"]
+        if quote=="USDC":
+            route=usdc_route([row],native_usdc,fx_by_quote)
+            if route.get("tipo")=="NATIVA":add(route,"NATIVO")
+        else:
+            for fx in fx_by_quote.get(quote,[]):
+                if canonical_market_identity(*fx[1].split("/")) in conflicts:continue
+                route=usdc_route([row],[],{quote:[fx]})
+                if route.get("tipo")=="PERCORSO_INCROCIATO_NON_ATTESTATO_PRO":
+                    add(route,"MANUALE_DUE_GAMBE")
+                    add(route,"SINTETICO_PRO_IPOTETICO")
+    return out
 
 
 def route_catalog(pairs, tickers):
@@ -193,7 +229,7 @@ def checked_depth(raw, key, pair, catalog):
     return book
 
 
-def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
+def assemble(pairs, tickers, min_vol=500000, max_spread=0.8, *, include_unvalued=False):
     """Ritorna token→riga osservata e tassi. Somma solo coppie spot distinte."""
     rates = eur_per_quote(pairs, tickers)
     groups = defaultdict(list)
@@ -216,8 +252,8 @@ def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
             continue
         rate = rates.get(quote)
         t = tickers.get(key)
-        if not rate or not t:
-            continue  # Se manca il cambio o ticker, mai utilizzare conversioni ipotetiche.
+        if not t or (not rate and not include_unvalued):
+            continue
         price = num((t.get("c") or [0])[0])
         opening = num(t.get("o"))
         ask = num((t.get("a") or [0])[0])
@@ -227,12 +263,15 @@ def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
         mid = (ask + bid) / 2
         spread = 100 * (ask - bid) / mid
         volume_base_24h = num((t.get("v") or [0, 0])[-1])
-        volume_eur = price * volume_base_24h * rate["eur"]
+        volume_eur = price * volume_base_24h * rate["eur"] if rate else None
         groups[base].append({
             "token": base, "pair": name, "pair_key": key,
             "quote": quote, "prezzo_quote": price,
-            "prezzo_eur": price * rate["eur"],
-            "eur_per_quote": rate["eur"], "conversione_fonte": rate["source"],
+            "prezzo_eur": price * rate["eur"] if rate else None,
+            "eur_per_quote": rate["eur"] if rate else None, "conversione_fonte": rate["source"] if rate else None,
+            "volume_base_24h": volume_base_24h, "osservabilita": "OSSERVATO",
+            "negoziabilita_conto": "NON_VERIFICATA",
+            "valorizzazione_eur": "OSSERVATA" if rate else "CAMBIO_ASSENTE",
             "var_oggi_utc_pct": 100 * (price / opening - 1),
             "volume_24h_eur_stimato": volume_eur,
             "spread_pct": spread, "bid": bid, "ask": ask,
@@ -243,10 +282,11 @@ def assemble(pairs, tickers, min_vol=500000, max_spread=0.8):
     native_usdc, fx_by_quote = route_catalog(pairs, tickers)
     for token, options in groups.items():
         primary = analysis_reference(options, min_vol=min_vol, max_spread=max_spread)
-        ordered = sorted(options, key=lambda p: -p["volume_24h_eur_stimato"])
+        ordered = sorted(options, key=lambda p: (p["volume_24h_eur_stimato"] is None, -(p["volume_24h_eur_stimato"] or 0)))
         x = dict(primary)
         x["percorso_usdc"] = usdc_route(options, native_usdc[token], fx_by_quote)
-        x["volume_token_kraken_eur_stimato"] = sum(p["volume_24h_eur_stimato"] for p in options)
+        x["volume_token_kraken_eur_stimato"] = sum(p["volume_24h_eur_stimato"] or 0 for p in options) if any(p["volume_24h_eur_stimato"] is not None for p in options) else None
+        x["percorso_usdc_alternative"] = operational_routes(options, native_usdc[token], fx_by_quote, pairs, conflicts)
         x["n_coppie"] = len(options)
         x["alternative"] = [
             {"pair": p["pair"], "quote": p["quote"],
@@ -267,6 +307,7 @@ def review_market_observation(markets, rates, observed_utc, snapshot_utc):
     for token, market in sorted(markets.items()):
         for opt in market.get("alternative", []):
             quote=opt["quote"]
+            if quote not in rates:continue
             rows.append({"token":token, "pair":opt["pair"], "pair_key":opt["pair_key"],
                          "quote":quote, "prezzo_quote":str(opt["prezzo_quote"]),
                          "eur_per_quote":str(rates[quote]["eur"]),
