@@ -974,7 +974,7 @@ def render(report):
 <h2>4 · Fonti e limiti</h2><details><summary>Apri titoli di Fed, BCE e Consiglio UE</summary><p>Raccolta automatica di titoli, nessuna interpretazione causale.</p><ul>{feed or '<li>Nessun feed acquisito.</li>'}</ul></details><details><summary>Apri limiti tecnici e avvertenze</summary><ul>{warnings}</ul></details><p class="muted">Strumento sperimentale per supporto alle decisioni. Nessuna previsione o consulenza personalizzata automatica.</p></body></html>'''
 
 def prepara_dossier_aggiornamento(data, *, asset_pairs=None, wallet_override=None,
-                                  previous_dossier_override=None, futures_account_observation=None):
+                                  previous_dossier_override=None, futures_account_observation=None,periodic_frames=None,periodic_books=None):
     """Produce un dossier sullo stesso snapshot Kraken. API pubbliche soltanto.
 
     Se una fonte secondaria fallisce non scambia dati vecchi per aggiornati:
@@ -993,6 +993,8 @@ def prepara_dossier_aggiornamento(data, *, asset_pairs=None, wallet_override=Non
                 **({'previous_dossier_override': previous_dossier_override}
                    if previous_dossier_override is not None else {}),
                 **({'asset_pairs': asset_pairs} if asset_pairs is not None else {}),
+                **({'periodic_frames':periodic_frames} if periodic_frames is not None else {}),
+                **({'periodic_books':periodic_books} if periodic_books is not None else {}),
                 **({'futures_account_observation': futures_account_observation}
                    if futures_account_observation is not None else {}))
         if dossier['kraken_istantanea_utc']!=data['rilevazione_utc']:
@@ -1129,6 +1131,7 @@ def prepara_dossier_aggiornamento(data, *, asset_pairs=None, wallet_override=Non
                            'PRONTO_PER_ESAME_GPT_CON_LIMITI' if suitable else
                            'PARZIALE' if not market_complete else
                            'PRONTO_PER_ESAME_MERCATO')
+        status['riusi_periodici']=dossier.get('riusi_periodici',{})
         status['preparato_utc']=dossier['creato_utc']
     except Exception as exc:
         status['motivi_incompletezza']=[type(exc).__name__+': '+str(exc)[:180]]
@@ -1241,6 +1244,7 @@ def refresh(*, prepare_dossier=True):
     # A missing direct FX observation cannot create an invented EUR price:
     # mercati_spot.assemble omits such a market.
     markets = wallet_spot_markets(markets, markets_multi, portfolio)
+    analysis_markets, _ = multi.assemble(pairs, tickers, min_vol=num(conf.get("scanner",{}).get("volume_24h_min_eur",500000)), max_spread=num(conf.get("scanner",{}).get("spread_massimo_pct",0.8)), include_unvalued=True)
     tokens = sorted({'BTC','ETH','SOL'} |
                     {wallet_symbol(h.get('token'))[0]
                      for h in (portfolio.get('posizioni') or [])
@@ -1252,7 +1256,7 @@ def refresh(*, prepare_dossier=True):
         if canonical(tok) in ambiguous_tokens:
             trends[tok] = {'errore':'Identita mercato nativo ambigua'}
             continue
-        row = markets_multi.get(tok) or markets.get(tok)
+        row = analysis_markets.get(tok) or markets.get(tok)
         if not row:
             trends[tok] = {'errore':'Token senza mercato nativo osservato'}
             continue
@@ -1322,6 +1326,7 @@ def refresh(*, prepare_dossier=True):
         card=tactical.evaluate(row, item['categoria'], metrics, book,error=error,
                                config=conf.get('scanner',{}))
         card['percorso_usdc'] = row.get('percorso_usdc')
+        card['percorso_usdc_alternative'] = row.get('percorso_usdc_alternative',[])
         card['perche_selezionato']=item.get('perche','Solo controllo senza setup')
         card['preselezione']=item.get('preselezione')
         card['origine_scanner']={
@@ -1410,6 +1415,17 @@ def refresh(*, prepare_dossier=True):
                     "orari_book_utc":times,"osservato_utc":min(times)}
             except (KeyError,TypeError):
                 card["book_usdc_candidato"]={"token":card["token"],"stato":"BOOK_NON_VERIFICATO"}
+        alternatives=[]
+        for path in card.get("percorso_usdc_alternative",[]):
+            try:
+                legs=path["mercati_sottostanti"]
+                books=[(depth_by_pair if leg in depth_by_pair else fx_books)[leg] for leg in legs]
+                times=[depth_times[leg] for leg in legs]
+                alternatives.append({"token":card["token"],"percorso":path,"stato":"BOOK_PUBBLICO_OSSERVATO",
+                    "books_osservati":books,"orari_book_utc":times,"osservato_utc":min(times)})
+            except (KeyError,TypeError):
+                alternatives.append({"token":card["token"],"percorso":path,"stato":"BOOK_NON_VERIFICATO"})
+        if alternatives:card["alternative_percorso"]=alternatives
         available = card['costi_roundtrip']
         rate_map = {k: v['eur'] for k, v in rates.items()}
         for start_currency in ('EUR', 'USDC'):
@@ -1468,7 +1484,7 @@ def refresh(*, prepare_dossier=True):
                 'nota': 'Orari locali di osservazione, non timestamp Kraken nativi'},
             'binance_reference':binance_ref,
             'rilevazione_utc': composed_utc, 'markets': markets,
-            'mercati_analisi': {t: markets_multi[t] for t in tokens if t in markets_multi},
+            'mercati_analisi': {t: analysis_markets[t] for t in tokens if t in analysis_markets},
             'quotazioni_riesame': multi.review_market_observation(markets_multi,rates,ticker_received,composed_utc),
             'book_conversioni_usdc':cash_books,
             'n_coppie_multi': sum(x['n_coppie'] for x in markets_multi.values()),

@@ -4,19 +4,22 @@ import datetime as dt
 import math
 import statistics
 
-VERSION = "kdd11-candle-v002"
+LEGACY_VERSION = "kdd11-candle-v002"
+VERSION = "kdd11-candle-v003"
 FRAMES = {"15m": 900, "1H": 3600, "4H": 14400, "1D": 86400}
 
 
-def recognize(data, *, now=None, _history=False):
+def recognize(data, *, now=None, _history=False, version=VERSION):
     """Recompute from OHLCV; every event uses only bars available at its close."""
+    if version not in (VERSION, LEGACY_VERSION):raise ValueError("Versione figure non riconosciuta")
+    modern=version==VERSION
     import grafico_4h as charts
     now = now or dt.datetime.now(dt.timezone.utc)
     label = data["timeframe"]
     seconds = FRAMES[label]
     bars = data["candles"]
     if len(bars) < 50 or len(bars) > 200:
-        return {"schema": VERSION, "stato": "STORICO_INSUFFICIENTE",
+        return {"schema": version, "stato": "STORICO_INSUFFICIENTE",
                 "timeframe": label, "figure": [], "barre": len(bars)}
     timing = charts.temporal_consistency(data, now=now)
     previous = None
@@ -59,6 +62,10 @@ def recognize(data, *, now=None, _history=False):
                      else "RIBASSISTA" if kind in ("SHOOTING_STAR", "FALSA_ROTTURA_SUPERIORE")
                      else "NEUTRA")
         index = len(bars)-1 if event_index is None else event_index
+        if modern:
+            if kind=="ENGULFING":direction="RIALZISTA" if bars[index]["close"]>bars[index]["open"] else "RIBASSISTA"
+            elif kind=="BREAKOUT_DA_VERIFICARE":direction="RIALZISTA"
+            elif kind=="ROTTURA_RIBASSISTA_DA_VERIFICARE":direction="RIBASSISTA"
         # The event's causal context is frozen at its own closing candle.
         # Subsequent bars may resolve the event, never rewrite its context.
         if index == len(bars)-1:
@@ -112,10 +119,30 @@ def recognize(data, *, now=None, _history=False):
                  "fasi_utc": phases or [event_time or closed]}
         if level is not None:
             event["livello_testato"] = level
+        if modern:
+            first=max(0,index-(2 if kind=="POSSIBILE_MORNING_STAR" else 1 if kind=="ENGULFING" else 0))
+            determining=set(range(first,index+1))
+            for phase in event["fasi_utc"]:
+                determining.update(j for j,bar in enumerate(bars[:index+1]) if dt.datetime.fromtimestamp(bar["time"]+seconds,dt.timezone.utc).isoformat(timespec="seconds")==phase)
+            event["candele_determinanti"]=[dict(bars[j]) for j in sorted(determining)]
+            event["contesto"]["range_evento"]=bars[index]["high"]-bars[index]["low"]
+            event["contesto"]["range_mediano20_precedenti"]=statistics.median(v["high"]-v["low"] for v in bars[max(0,index-20):index])
+            threshold=level if level is not None else (min(bars[j]["low"] for j in determining) if direction=="RIALZISTA" else max(bars[j]["high"] for j in determining))
+            event["soglia_invalidazione"]=threshold if direction!="NEUTRA" else None
+            event["soglia_reazione"]=(bars[index]["high"] if direction=="RIALZISTA" else bars[index]["low"]) if direction!="NEUTRA" else None
+            if direction=="NEUTRA":
+                event["stato"]="CONFIGURAZIONE_OSSERVATA"
+                event["conferme_mancanti"]=[]
+            elif kind in ("BREAKOUT_DA_VERIFICARE","ROTTURA_RIBASSISTA_DA_VERIFICARE","RETEST_DOPO_BREAKOUT"):
+                event["conflitti"]=[v for v in event["conflitti"] if v!="TREND_ANTECEDENTE_NON_COERENTE_CON_IPOTESI_INVERSIONE"]
         # Follow only CLOSED candles strictly after the event. No future input
         # enters detection at the event's own timestamp.
         for later in bars[index+1:]:
-            if kind in ("HAMMER_PIN_BAR", "DOPPIO_TEST_LIVELLO", "RETEST_DOPO_BREAKOUT",
+            if modern:
+                bullish=direction=="RIALZISTA"
+                invalid=(later["close"]<event["soglia_invalidazione"] if bullish else later["close"]>event["soglia_invalidazione"]) if direction!="NEUTRA" else False
+                reaction=(later["close"]>event["soglia_reazione"] if bullish else later["close"]<event["soglia_reazione"]) if direction!="NEUTRA" else False
+            elif kind in ("HAMMER_PIN_BAR", "DOPPIO_TEST_LIVELLO", "RETEST_DOPO_BREAKOUT",
                         "FALSA_ROTTURA_INFERIORE", "POSSIBILE_MORNING_STAR"):
                 invalid = later["close"] < (level if level is not None else bars[index]["low"])
                 reaction = later["close"] > bars[index]["high"]
@@ -161,16 +188,16 @@ def recognize(data, *, now=None, _history=False):
     lo=min(x["low"] for x in prior20)
     if c > hi and prev["close"] <= hi:
         add("BREAKOUT_DA_VERIFICARE", "chiusura oltre massimo 20 barre precedenti",
-            "Chiusura sotto livello superato")
+            "Chiusura sotto livello superato", **({"level":hi} if modern else {}))
     if c < lo and prev["close"] >= lo:
         add("ROTTURA_RIBASSISTA_DA_VERIFICARE", "chiusura sotto minimo 20 barre precedenti",
-            "Chiusura sopra livello violato")
+            "Chiusura sopra livello violato", **({"level":lo} if modern else {}))
     if h > hi and c <= hi:
         add("FALSA_ROTTURA_SUPERIORE", "massimo oltre livello e chiusura rientrata",
-            "Nuova chiusura sopra livello")
+            "Nuova chiusura sopra livello", **({"level":hi} if modern else {}))
     if l < lo and c >= lo:
         add("FALSA_ROTTURA_INFERIORE", "minimo sotto livello e chiusura rientrata",
-            "Nuova chiusura sotto livello")
+            "Nuova chiusura sotto livello", **({"level":lo} if modern else {}))
     # A retest needs an earlier closed breakout, followed by a distinct closed bar.
     for j in range(max(21,len(bars)-6),len(bars)-1):
         prior=bars[j-20:j]
@@ -219,9 +246,10 @@ def recognize(data, *, now=None, _history=False):
                 prefix[-1]["time"]+seconds, dt.timezone.utc).isoformat(timespec="seconds")
             earlier = recognize(dict(data, candles=prefix,
                 closed_at_utc=event_end, observed_utc=event_end),
-                now=dt.datetime.fromisoformat(event_end), _history=True)
+                now=dt.datetime.fromisoformat(event_end), _history=True, version=version)
             for old in earlier["figure"]:
-                if old["figura"] not in ("HAMMER_PIN_BAR", "SHOOTING_STAR",
+                if modern and (old["contesto"]["direzione_ipotesi"]=="NEUTRA" or old["figura"] in ("DOPPIO_TEST_LIVELLO","RETEST_DOPO_BREAKOUT")):continue
+                if not modern and old["figura"] not in ("HAMMER_PIN_BAR", "SHOOTING_STAR",
                                         "POSSIBILE_MORNING_STAR", "FALSA_ROTTURA_INFERIORE",
                                         "FALSA_ROTTURA_SUPERIORE"):
                     continue
@@ -233,6 +261,10 @@ def recognize(data, *, now=None, _history=False):
                                else later["close"] > prefix[-1]["high"])
                     reaction = (later["close"] > prefix[-1]["high"] if bullish
                                 else later["close"] < prefix[-1]["low"])
+                    if modern:
+                        bullish=old["contesto"]["direzione_ipotesi"]=="RIALZISTA"
+                        invalid=later["close"]<old["soglia_invalidazione"] if bullish else later["close"]>old["soglia_invalidazione"]
+                        reaction=later["close"]>old["soglia_reazione"] if bullish else later["close"]<old["soglia_reazione"]
                     if invalid or reaction:
                         event["stato"] = "INVALIDATA" if invalid else "REAZIONE_CHIUSA_OSSERVATA"
                         event["risoluzione_utc"] = dt.datetime.fromtimestamp(
@@ -240,14 +272,14 @@ def recognize(data, *, now=None, _history=False):
                         event["conferme_mancanti"] = [] if reaction else ["IPOTESI_INVALIDATA"]
                         break
                 figures.append(event)
-    return {"schema": VERSION, "stato": "AGGIORNATO" if timing["fresh"] else "SCADUTO",
+    return {"schema": version, "stato": "AGGIORNATO" if timing["fresh"] else "SCADUTO",
             "timeframe": label, "coppia": data.get("pair"), "pair_key": data.get("pair_key"),
             "chiusura_utc": closed, "rilevazione_utc": data["observed_utc"],
             "fonte": data.get("source", "Kraken Spot OHLC"),
             "barre": len(bars), "trend_precedente": trend,
             "volume_vs_media20": ratio, "ema20": ema20, "ema50": ema50,
             "supporto_precedente": support, "resistenza_precedente": resistance,
-            "figure": figures[-8:], "limite": "Configurazioni descrittive; conferma successiva non presunta"}
+            "figure": figures if modern else figures[-8:], "limite": "Configurazioni descrittive; conferma successiva non presunta"}
 
 
 def compare_context(frames):
@@ -277,7 +309,7 @@ def compare_context(frames):
     lower = [current[k] for k in ("15m", "1H") if current[k] in ("SALITA", "DISCESA")]
     conflict = (bool(higher and lower and any(a != b for a in higher for b in lower))
                 if evaluable else None)
-    return {"schema": VERSION, "stato_confronto": "VALUTABILE" if evaluable else "NON_VALUTABILE",
+    return {"schema": LEGACY_VERSION, "stato_confronto": "VALUTABILE" if evaluable else "NON_VALUTABILE",
             "trend_per_timeframe": current,
             "trend_storici_per_timeframe": historical,
             "copertura_per_timeframe": coverage,

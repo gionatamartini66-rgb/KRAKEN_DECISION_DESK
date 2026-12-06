@@ -62,7 +62,9 @@ def from_old_4h(observation, meta, now):
         records.append({"time": v["apertura_ts_utc"], "open": v["open"],
                         "high": v["high"], "low": v["low"], "close": v["close"],
                         "volume": v["volume_base"]})
-    result = {"observed_utc": now.isoformat(timespec="seconds"),
+    stamp=observation.get("rilevazione_utc")
+    if not isinstance(stamp,str):return None
+    result = {"observed_utc": stamp,
               "closed_at_utc": dt.datetime.fromtimestamp(
                   records[-1]["time"]+14400, dt.timezone.utc).isoformat(timespec="seconds"),
               "pair": meta["pair"], "pair_key": meta["pair_key"],
@@ -336,7 +338,7 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
 
 
 def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
-                       old_4h=None, max_queries=16, pause=None):
+                       old_4h=None, max_queries=16, pause=None, archived_frames=None, observed_clock=None):
     """The existing KDD-08 chart/figure analyzers for up to four scanner assets.
 
     No wallet data, invented OHLC, independent ranking or new producer. Every
@@ -385,6 +387,7 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                 entry.update(stato='COPPIA_DIVERSA_O_NON_SPOT')
             else:
                 entry['_meta']=meta
+                entry.update(asset_base=meta['base'],valuta_quotazione=meta['quote'])
         if canonical:seen_tokens.add(canonical)
         if entry['stato']!='IN_ANALISI':
             for label,_ in LABELS:
@@ -398,6 +401,20 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
             cachekey=(meta['pair_key'],label)
             if cachekey not in cache:
                 frame=None
+                old=(archived_frames or {}).get(cachekey,{})
+                if old.get("stato")=="AGGIORNATO" and old.get("pair_key")==meta["pair_key"] and old.get("coppia")==meta["pair"] and canonical_base(old.get("asset_base"))==canonical_base(meta["base"]):
+                    try:
+                        candidate={"timeframe":label,"observed_utc":old["rilevazione_utc"],
+                                   "closed_at_utc":old["chiusura_utc"],"pair":meta["pair"],
+                                   "pair_key":meta["pair_key"],"token":meta["base"],
+                                   "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
+                                   "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
+                        if charts.temporal_consistency(candidate,now=now)["fresh"]:
+                            cache[cachekey]=analyze_frame(candidate,now)
+                            result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
+                            entry["timeframe"][label]=cache[cachekey]
+                            continue
+                    except (ValueError,TypeError,KeyError,ArithmeticError):pass
                 if label=='4H' and isinstance(old_4h,dict):
                     try:
                         frame=from_old_4h(old_4h.get(entry['token']),meta,now)
@@ -415,7 +432,7 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                                       interval=charts.TIMEFRAMES[tf][0])
                             checked=serve.checked_spot_ohlc(raw,meta)
                             frame=charts.data_from_kraken_ohlc(
-                                checked,tf,now=now,pair=meta['pair'],
+                                checked,tf,now=observed_clock() if observed_clock else now,pair=meta['pair'],
                                 token=meta['base'],pair_key=meta['pair_key'])
                         except (OSError,RuntimeError,ValueError,KeyError,
                                 TypeError,IndexError,OverflowError) as exc:
@@ -424,7 +441,7 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                         pause(.25)
                 if cachekey not in cache:
                     try:
-                        cache[cachekey]=analyze_frame(frame,now)
+                        cache[cachekey]=analyze_frame(frame,observed_clock() if observed_clock else now)
                     except (KeyError,ValueError,TypeError,IndexError,
                             OverflowError,ZeroDivisionError) as exc:
                         cache[cachekey]={'timeframe':label,'stato':'NON_VALIDO',

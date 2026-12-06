@@ -637,3 +637,135 @@ def simulate_usdc_amount(route, books, *, side, input_amount, fee_rates, consume
         result["output_esatto"]=current
         result["fee_esatte"]=exact_fees
     return result
+
+
+def simulate_operational_route(route, books, *, side, input_amount, fee_rates, consume=False):
+    """Versioned Spot route; exact arithmetic, explicit amount semantics and atomic plan.
+
+    USDC input for a buy includes its fee reserve. Manual/native fees are
+    assumed in received currency; synthetic buy fee is in USDC as in the
+    Kraken example, sell fee in USDC is an explicitly conditional model.
+    Underlying lot/tick constraints are public native constraints, not proof
+    of Kraken's internal synthetic matching/rounding or individual eligibility.
+    """
+    import copy
+    from fractions import Fraction
+    from decimal import Decimal,localcontext,ROUND_DOWN
+    from mercati_spot import operational_route_id
+    def q(v):
+        if isinstance(v,bool):raise ValueError("booleano")
+        if isinstance(v,Fraction):
+            if abs(v)>10**30:raise ValueError("scala")
+            return v
+        d=Decimal(str(v))
+        if not d.is_finite() or abs(d)>Decimal("1e30") or d.as_tuple().exponent<-30:raise ValueError("scala")
+        return Fraction(d)
+    def fmt(x):
+        with localcontext() as ctx:
+            ctx.prec=45;ctx.rounding=ROUND_DOWN
+            return format(Decimal(x.numerator)/Decimal(x.denominator),"f")
+    model=route["modello"];keys=route["pair_keys"];legs=route["mercati_sottostanti"]
+    if route["percorso_id"]!=operational_route_id(route):raise ValueError("Identita percorso")
+    synth=model=="SINTETICO_PRO_IPOTETICO"
+    if model not in ("NATIVO","MANUALE_DUE_GAMBE","SINTETICO_PRO_IPOTETICO") or side not in ("buy","sell"):raise ValueError("modello/lato")
+    if len(legs)!=len(keys) or len(set(keys))!=len(keys) or len(legs)!=len(books) or (model=="NATIVO")!=(len(legs)==1) or len(legs) not in (1,2):raise ValueError("gambe")
+    # Use original engine's strict identity and book validation, including
+    # consumed sides (empty is a legitimate exhausted side in a scenario).
+    simulate_usdc_amount(route,books,side=side,input_amount="1",fee_rates=["0"]*len(legs),consume=True)
+    rates=[q(x) for x in fee_rates]
+    if len(rates)!=(1 if synth else len(legs)) or any(not 0<=v<1 for v in rates):raise ValueError("fee")
+    n=q(input_amount)
+    if n<=0:raise ValueError("importo")
+    original=copy.deepcopy(books);remaining=copy.deepcopy(books)
+    currency=route["coppia_operativa"].split("/")[0] if side=="sell" else "USDC"
+    initial_currency=currency
+    current=n/(1+rates[0]) if synth and side=="buy" else n
+    residuals={};fees=[];executions=[]
+    def failure(reason):
+        out={"stato":reason,"modello":model,"lato":side,"valuta_input":initial_currency,
+             "input_richiesto":fmt(n),"output_netto_ipotetico":None,"gambe":[],
+             "residui":{initial_currency:fmt(n)},"nessun_fill_attestato":True,
+             "fee_personali_verificate":False}
+        if consume:out.update(books_residui=original,output_esatto=Fraction(0),fee_esatte=[],residui_esatti={initial_currency:n})
+        return out
+    conditions=route.get("condizioni")
+    if not isinstance(conditions,list) or len(conditions)!=len(legs):return failure("VINCOLI_NON_VERIFICABILI")
+    for idx in (range(len(legs)) if side=="sell" else reversed(range(len(legs)))):
+        base,quote=legs[idx].split("/")
+        action="sell" if currency==base else "buy" if currency==quote else None
+        if not action:raise ValueError("valuta gamba")
+        dest=quote if action=="sell" else base
+        ladder=remaining[idx]["bids" if action=="sell" else "asks"]
+        meta=conditions[idx]
+        try:
+            lot=meta["lot_decimals"];precision=meta["pair_decimals"]
+            if type(lot) is not int or type(precision) is not int or not 0<=lot<=30 or not 0<=precision<=30:raise ValueError("precisione")
+            step=Fraction(1,10**lot);tick=q(meta.get("tick_size",str(Decimal(1).scaleb(-precision))))
+            minimum=q(meta["ordermin"]);mincost=q(meta["costmin"])
+            if min(tick,minimum,mincost)<=0:raise ValueError("minimi")
+            levels=[(q(v[0]),q(v[1])) for v in ladder]
+            if any(price%tick for price,qty in levels):raise ValueError("tick")
+        except (ValueError,TypeError,KeyError,ArithmeticError):return failure("VINCOLI_NON_VERIFICABILI")
+        if not levels:return failure("PROFONDITA_INSUFFICIENTE")
+        best=levels[0][0]
+        if action=="sell":
+            if sum(qty for _,qty in levels)<current:return failure("PROFONDITA_INSUFFICIENTE")
+            desired=current
+        else:
+            left=current;desired=Fraction(0)
+            for price,qty in levels:
+                spent=min(left,price*qty);desired+=spent/price;left-=spent
+                if left==0:break
+            if left:return failure("PROFONDITA_INSUFFICIENTE")
+        qty=(desired//step)*step
+        if qty<minimum:return failure("MINIMO_OPERATIVO_NON_RAGGIUNTO")
+        left=qty;value=Fraction(0);rest=[]
+        for price,available in levels:
+            take=min(left,available);left-=take;value+=take*price
+            if available>take:rest.append([price,available-take])
+        if left:return failure("PROFONDITA_INSUFFICIENTE")
+        if value<mincost:return failure("MINIMO_OPERATIVO_NON_RAGGIUNTO")
+        used=qty if action=="sell" else value
+        gross=value if action=="sell" else qty
+        residual=current-used
+        if synth and idx!=(0 if side=="buy" else len(legs)-1) and currency!=initial_currency and residual:
+            return failure("ARROTONDAMENTO_INTERMEDIO_SINTETICO_NON_VERIFICABILE")
+        residuals[currency]=residuals.get(currency,Fraction(0))+residual
+        charge=Fraction(0) if synth else gross*rates[idx]
+        if not synth:fees.append((dest,charge))
+        current=gross-charge
+        remaining[idx]["bids" if action=="sell" else "asks"]=rest
+        executions.append({"coppia":legs[idx],"lato":action,"valuta_input":currency,"valuta_output":dest,
+             "input_usato":fmt(used),"input_residuo":fmt(residual),"output_lordo":fmt(gross),
+             "output_netto":fmt(current),"fee_output_ipotetica":fmt(charge),
+             "prezzo_medio_quote":fmt(value/qty),"miglior_prezzo_quote":fmt(best),
+             "slippage_pct":fmt(abs(value/qty-best)/best*100),
+             "quantita_base":fmt(qty),"controvalore_quote":fmt(value),
+             "minimo_base":fmt(minimum),"minimo_quote":fmt(mincost),
+             "lot_decimals":lot,"tick_size":fmt(tick)})
+        currency=dest
+    if synth:
+        # Fee is charged once on the final cross trade, never on a middle leg.
+        if side=="buy":
+            # Total budget, including fee, is the invariant. Preserve unused USDC.
+            spent=n/(1+rates[0])-residuals.get("USDC",Fraction(0))
+            charge=spent*rates[0]
+            residuals["USDC"]=n-spent-charge
+        else:
+            charge=current*rates[0];current-=charge
+        fees=[("USDC",charge)]
+        if side=="sell" and residuals.get(initial_currency):
+            return failure("QUANTITA_SINTETICA_NON_INTEGRALE")
+        if any(v for k,v in residuals.items() if k!=initial_currency):
+            return failure("ARROTONDAMENTO_INTERMEDIO_SINTETICO_NON_VERIFICABILE")
+    out={"stato":"SIMULAZIONE_COMPLETA_NON_APPROVATA","modello":model,"lato":side,
+         "valuta_input":initial_currency,"input_richiesto":fmt(n),"valuta_output":currency,
+         "output_netto_ipotetico":fmt(current),"residui":{k:fmt(v) for k,v in residuals.items()},
+         "gambe":executions,"commissioni":[{"valuta":k,"importo":fmt(v),"provenienza":"IPOTESI"} for k,v in fees],
+         "fee_personali_verificate":False,"nessun_fill_attestato":True,
+         "limite":("Una taker fee su cross, USDC riservati in acquisto; valuta fee vendita ipotizzata. "
+                   "Routing, MPP, precisione interna e accesso Pro non attestati." if synth else
+                   "Fee per gamba ipotizzata sull'output; minimi e precisioni pubblici, non accesso individuale.")}
+    if consume:out.update(books_residui=remaining,output_esatto=current,fee_esatte=[v for _,v in fees],
+                          fee_valute=[k for k,_ in fees],residui_esatti=residuals)
+    return out

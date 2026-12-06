@@ -65,6 +65,33 @@ class DeskTests(unittest.TestCase):
             'OUT': {'c':['3'],'o':'3','a':['3'],'b':['2.99'],'v':['8','90']}
         }
         self.now=dt.datetime(2026,10,16,12,tzinfo=dt.timezone.utc)
+    def test_g2_route_models_and_atomic_fee_reserve(self):
+        from fractions import Fraction
+        import copy
+        meta={"status":"online","lot_decimals":3,"pair_decimals":2,"ordermin":"0.001","costmin":"0.01","tick_size":"0.01"}
+        pairs={key:dict(meta,wsname=pair) for key,pair in {"AU":"AAA/USD","CU":"USDC/USD","AC":"AAA/USDC"}.items()}
+        tickers={key:{"c":[p],"o":p,"b":[p],"a":[p],"v":["1","1000"]} for key,p in {"AU":"10","CU":"1","AC":"10"}.items()}
+        rows,_=m.assemble(pairs,tickers,include_unvalued=True)
+        self.assertIsNone(rows["AAA"]["prezzo_eur"])
+        self.assertEqual(rows["AAA"]["negoziabilita_conto"],"NON_VERIFICATA")
+        routes={r["modello"]:r for r in rows["AAA"]["percorso_usdc_alternative"]}
+        self.assertEqual(set(routes),{"NATIVO","MANUALE_DUE_GAMBE","SINTETICO_PRO_IPOTETICO"})
+        books=[{"bids":[["10","100"]],"asks":[["10","100"]]}, {"bids":[["1","1000"]],"asks":[["1","1000"]]}]
+        original=copy.deepcopy(books)
+        result=cs.simulate_operational_route(routes["SINTETICO_PRO_IPOTETICO"],books,side="buy",input_amount="100.1",fee_rates=["0.001"],consume=True)
+        self.assertEqual(result["stato"],"SIMULAZIONE_COMPLETA_NON_APPROVATA")
+        self.assertEqual(result["output_esatto"],Fraction(10))
+        self.assertEqual(result["fee_esatte"],[Fraction(1,10)])
+        self.assertEqual(result["fee_valute"],["USDC"])
+        self.assertEqual(books,original)
+        limited=copy.deepcopy(books);limited[0]["asks"]=[["10","1"]]
+        failed=cs.simulate_operational_route(routes["SINTETICO_PRO_IPOTETICO"],limited,side="buy",input_amount="100.1",fee_rates=["0.001"],consume=True)
+        self.assertEqual(failed["stato"],"PROFONDITA_INSUFFICIENTE")
+        self.assertEqual(failed["books_residui"],limited)
+        self.assertEqual(failed["gambe"],[])
+        manual=cs.simulate_operational_route(routes["MANUALE_DUE_GAMBE"],books,side="buy",input_amount="100",fee_rates=["0.01","0.01"],consume=True)
+        self.assertEqual(manual["output_esatto"],Fraction(9801,1000))
+        self.assertEqual(len(manual["fee_esatte"]),2)
     def test_usdc_operating_currency_selects_native_and_preserves_native_volume(self):
         import mercati_spot as multi
         def ticker(p,b,a,vol):
