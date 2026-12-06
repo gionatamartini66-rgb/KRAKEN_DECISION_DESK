@@ -92,6 +92,21 @@ class DeskTests(unittest.TestCase):
         manual=cs.simulate_operational_route(routes["MANUALE_DUE_GAMBE"],books,side="buy",input_amount="100",fee_rates=["0.01","0.01"],consume=True)
         self.assertEqual(manual["output_esatto"],Fraction(9801,1000))
         self.assertEqual(len(manual["fee_esatte"]),2)
+        # Exact cross with fractional FX lots: explicit conditional matching.
+        cross=copy.deepcopy(books);cross[1]={"bids":[["1.03","1000"]],"asks":[["1.03","1000"]]}
+        synthetic=routes["SINTETICO_PRO_IPOTETICO"]
+        bought=cs.simulate_operational_route(synthetic,cross,side="buy",input_amount="100",fee_rates=["0.001"],consume=True)
+        self.assertEqual(bought["precisione_interna"],"IPOTESI_FX_CONTINUA_NON_ATTESTATA")
+        self.assertEqual(bought["output_esatto"],Fraction(10289,1000))
+        self.assertEqual(bought["residui_esatti"]["USDC"]+bought["fee_esatte"][0]+bought["fee_esatte"][0]*1000,Fraction(100))
+        self.assertFalse(bought["gambe"][0]["lot_nativo_rispettato"])
+        sold=cs.simulate_operational_route(synthetic,cross,side="sell",input_amount="2",fee_rates=["0.001"],consume=True)
+        self.assertEqual(sold["output_esatto"],Fraction(1998,103))
+        self.assertEqual(sold["residui_esatti"],{"AAA":Fraction(0)})
+        bad=copy.deepcopy(cross);bad[1]["asks"]=[["1.03","1"]]
+        failed=cs.simulate_operational_route(synthetic,bad,side="sell",input_amount="2",fee_rates=["0.001"],consume=True)
+        self.assertEqual(failed["stato"],"PROFONDITA_INSUFFICIENTE")
+        self.assertEqual(failed["books_residui"],bad)
     def test_usdc_operating_currency_selects_native_and_preserves_native_volume(self):
         import mercati_spot as multi
         def ticker(p,b,a,vol):

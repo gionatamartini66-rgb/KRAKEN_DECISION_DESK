@@ -17,9 +17,9 @@ class FundingBookTests(unittest.TestCase):
         from decimal import Decimal
         from copy import deepcopy
         now=[T]
-        prices={"AAAUSD":"10","AAAUSDC":"10","USDCUSD":"1","USDCEUR":"1"}
+        prices={"AAAUSD":"10","AAAUSDC":"10","USDCUSD":"1","USDCEUR":"1","USDEUR":"1"}
         pairs={key:{"wsname":name,"altname":key,"status":"online","lot_decimals":3,"pair_decimals":2,"ordermin":"0.001","costmin":"0.01","tick_size":"0.01"}
-               for key,name in {"AAAUSD":"AAA/USD","AAAUSDC":"AAA/USDC","USDCUSD":"USDC/USD","USDCEUR":"USDC/EUR"}.items()}
+               for key,name in {"AAAUSD":"AAA/USD","AAAUSDC":"AAA/USDC","USDCUSD":"USDC/USD","USDCEUR":"USDC/EUR","USDEUR":"USD/EUR"}.items()}
         calls=[]
         def fetch(ep,**kw):
             calls.append((ep,kw.get("pair")))

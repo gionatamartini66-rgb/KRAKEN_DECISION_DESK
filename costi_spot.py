@@ -690,82 +690,132 @@ def simulate_operational_route(route, books, *, side, input_amount, fee_rates, c
         return out
     conditions=route.get("condizioni")
     if not isinstance(conditions,list) or len(conditions)!=len(legs):return failure("VINCOLI_NON_VERIFICABILI")
-    for idx in (range(len(legs)) if side=="sell" else reversed(range(len(legs)))):
-        base,quote=legs[idx].split("/")
-        action="sell" if currency==base else "buy" if currency==quote else None
-        if not action:raise ValueError("valuta gamba")
-        dest=quote if action=="sell" else base
-        ladder=remaining[idx]["bids" if action=="sell" else "asks"]
-        meta=conditions[idx]
-        try:
-            lot=meta["lot_decimals"];precision=meta["pair_decimals"]
-            if type(lot) is not int or type(precision) is not int or not 0<=lot<=30 or not 0<=precision<=30:raise ValueError("precisione")
-            step=Fraction(1,10**lot);tick=q(meta.get("tick_size",str(Decimal(1).scaleb(-precision))))
-            minimum=q(meta["ordermin"]);mincost=q(meta["costmin"])
-            if min(tick,minimum,mincost)<=0:raise ValueError("minimi")
-            levels=[(q(v[0]),q(v[1])) for v in ladder]
-            if any(price%tick for price,qty in levels):raise ValueError("tick")
-        except (ValueError,TypeError,KeyError,ArithmeticError):return failure("VINCOLI_NON_VERIFICABILI")
-        if not levels:return failure("PROFONDITA_INSUFFICIENTE")
-        best=levels[0][0]
-        if action=="sell":
-            if sum(qty for _,qty in levels)<current:return failure("PROFONDITA_INSUFFICIENTE")
-            desired=current
-        else:
-            left=current;desired=Fraction(0)
-            for price,qty in levels:
-                spent=min(left,price*qty);desired+=spent/price;left-=spent
-                if left==0:break
-            if left:return failure("PROFONDITA_INSUFFICIENTE")
-        qty=(desired//step)*step
-        if qty<minimum:return failure("MINIMO_OPERATIVO_NON_RAGGIUNTO")
-        left=qty;value=Fraction(0);rest=[]
-        for price,available in levels:
-            take=min(left,available);left-=take;value+=take*price
-            if available>take:rest.append([price,available-take])
-        if left:return failure("PROFONDITA_INSUFFICIENTE")
-        if value<mincost:return failure("MINIMO_OPERATIVO_NON_RAGGIUNTO")
-        used=qty if action=="sell" else value
-        gross=value if action=="sell" else qty
-        residual=current-used
-        if synth and idx!=(0 if side=="buy" else len(legs)-1) and currency!=initial_currency and residual:
-            return failure("ARROTONDAMENTO_INTERMEDIO_SINTETICO_NON_VERIFICABILE")
-        residuals[currency]=residuals.get(currency,Fraction(0))+residual
-        charge=Fraction(0) if synth else gross*rates[idx]
-        if not synth:fees.append((dest,charge))
-        current=gross-charge
-        remaining[idx]["bids" if action=="sell" else "asks"]=rest
-        executions.append({"coppia":legs[idx],"lato":action,"valuta_input":currency,"valuta_output":dest,
-             "input_usato":fmt(used),"input_residuo":fmt(residual),"output_lordo":fmt(gross),
-             "output_netto":fmt(current),"fee_output_ipotetica":fmt(charge),
-             "prezzo_medio_quote":fmt(value/qty),"miglior_prezzo_quote":fmt(best),
-             "slippage_pct":fmt(abs(value/qty-best)/best*100),
-             "quantita_base":fmt(qty),"controvalore_quote":fmt(value),
-             "minimo_base":fmt(minimum),"minimo_quote":fmt(mincost),
-             "lot_decimals":lot,"tick_size":fmt(tick)})
-        currency=dest
     if synth:
-        # Fee is charged once on the final cross trade, never on a middle leg.
-        if side=="buy":
-            # Total budget, including fee, is the invariant. Preserve unused USDC.
-            spent=n/(1+rates[0])-residuals.get("USDC",Fraction(0))
-            charge=spent*rates[0]
-            residuals["USDC"]=n-spent-charge
-        else:
-            charge=current*rates[0];current-=charge
-        fees=[("USDC",charge)]
-        if side=="sell" and residuals.get(initial_currency):
-            return failure("QUANTITA_SINTETICA_NON_INTEGRALE")
-        if any(v for k,v in residuals.items() if k!=initial_currency):
-            return failure("ARROTONDAMENTO_INTERMEDIO_SINTETICO_NON_VERIFICABILE")
+        # Conditional cross matching: the internal FX leg is continuous, not
+        # a separately submitted order. Native lot for the final asset is a
+        # conservative proxy; actual Pro precision and MPP are not attested.
+        class Unavailable(Exception):pass
+        def walk(idx, action, amount, by_output=False, quantize=False):
+            meta=conditions[idx]
+            try:
+                lot=meta["lot_decimals"];precision=meta["pair_decimals"]
+                if type(lot) is not int or type(precision) is not int or not 0<=lot<=30 or not 0<=precision<=30:raise ValueError()
+                step=Fraction(1,10**lot);tick=q(meta.get("tick_size",str(Decimal(1).scaleb(-precision))))
+                minimum=q(meta["ordermin"]);mincost=q(meta["costmin"])
+                if min(tick,minimum,mincost)<=0:raise ValueError()
+                levels=[(q(v[0]),q(v[1])) for v in books[idx]["bids" if action=="sell" else "asks"]]
+                if any(price%tick for price,qty in levels):raise ValueError()
+            except (ValueError,TypeError,KeyError,ArithmeticError):raise Unavailable("VINCOLI_NON_VERIFICABILI")
+            if not levels:raise Unavailable("PROFONDITA_INSUFFICIENTE")
+            left=amount;qty=Fraction(0)
+            for price,available in levels:
+                unit=(price if action=="sell" else Fraction(1)) if by_output else (Fraction(1) if action=="sell" else price)
+                take=min(available,left/unit);qty+=take;left-=take*unit
+                if not left:break
+            if left:raise Unavailable("PROFONDITA_INSUFFICIENTE")
+            if quantize:qty=(qty//step)*step
+            if qty<minimum:raise Unavailable("MINIMO_OPERATIVO_NON_RAGGIUNTO")
+            left=qty;value=Fraction(0);rest=[]
+            for price,available in levels:
+                take=min(left,available);left-=take;value+=take*price
+                if available>take:rest.append([price,available-take])
+            if value<mincost:raise Unavailable("MINIMO_OPERATIVO_NON_RAGGIUNTO")
+            base,quote=legs[idx].split("/")
+            used,gross=(qty,value) if action=="sell" else (value,qty)
+            record={"coppia":legs[idx],"lato":action,"valuta_input":base if action=="sell" else quote,
+                    "valuta_output":quote if action=="sell" else base,"input_usato":fmt(used),"input_residuo":"0",
+                    "output_lordo":fmt(gross),"output_netto":fmt(gross),"fee_output_ipotetica":"0",
+                    "prezzo_medio_quote":fmt(value/qty),"miglior_prezzo_quote":fmt(levels[0][0]),
+                    "slippage_pct":fmt(abs(value/qty-levels[0][0])/levels[0][0]*100),
+                    "quantita_base":fmt(qty),"controvalore_quote":fmt(value),"minimo_base":fmt(minimum),
+                    "minimo_quote":fmt(mincost),"lot_decimals":lot,"tick_size":fmt(tick),
+                    "lot_nativo_rispettato":qty%step==0}
+            return used,gross,rest,record
+        try:
+            fxbase,fxquote=legs[1].split("/")
+            if side=="buy":
+                fxaction="sell" if fxbase=="USDC" else "buy"
+                cap=n/(1+rates[0])
+                _,quote_available,_,_=walk(1,fxaction,cap)
+                needed,gross,asset_rest,asset_record=walk(0,"buy",quote_available,quantize=True)
+                spent,intermediate,fx_rest,fx_record=walk(1,fxaction,needed,by_output=True)
+                if intermediate!=needed or spent>cap:raise Unavailable("PROFONDITA_INSUFFICIENTE")
+                charge=spent*rates[0];current=gross;residuals={"USDC":n-spent-charge}
+                executions=[fx_record,asset_record];currency=legs[0].split("/")[0]
+            else:
+                fxaction="buy" if fxbase=="USDC" else "sell"
+                spent,intermediate,asset_rest,asset_record=walk(0,"sell",n)
+                if not asset_record["lot_nativo_rispettato"]:raise Unavailable("QUANTITA_SINTETICA_NON_INTEGRALE")
+                used,gross,fx_rest,fx_record=walk(1,fxaction,intermediate)
+                if used!=intermediate:raise Unavailable("PROFONDITA_INSUFFICIENTE")
+                charge=gross*rates[0];current=gross-charge;residuals={initial_currency:Fraction(0)}
+                executions=[asset_record,fx_record];currency="USDC"
+            remaining[0]["asks" if side=="buy" else "bids"]=asset_rest
+            remaining[1]["asks" if fxaction=="buy" else "bids"]=fx_rest
+            fees=[("USDC",charge)]
+        except Unavailable as e:return failure(str(e))
+    else:
+        for idx in (range(len(legs)) if side=="sell" else reversed(range(len(legs)))):
+            base,quote=legs[idx].split("/")
+            action="sell" if currency==base else "buy" if currency==quote else None
+            if not action:raise ValueError("valuta gamba")
+            dest=quote if action=="sell" else base
+            ladder=remaining[idx]["bids" if action=="sell" else "asks"]
+            meta=conditions[idx]
+            try:
+                lot=meta["lot_decimals"];precision=meta["pair_decimals"]
+                if type(lot) is not int or type(precision) is not int or not 0<=lot<=30 or not 0<=precision<=30:raise ValueError("precisione")
+                step=Fraction(1,10**lot);tick=q(meta.get("tick_size",str(Decimal(1).scaleb(-precision))))
+                minimum=q(meta["ordermin"]);mincost=q(meta["costmin"])
+                if min(tick,minimum,mincost)<=0:raise ValueError("minimi")
+                levels=[(q(v[0]),q(v[1])) for v in ladder]
+                if any(price%tick for price,qty in levels):raise ValueError("tick")
+            except (ValueError,TypeError,KeyError,ArithmeticError):return failure("VINCOLI_NON_VERIFICABILI")
+            if not levels:return failure("PROFONDITA_INSUFFICIENTE")
+            best=levels[0][0]
+            if action=="sell":
+                if sum(qty for _,qty in levels)<current:return failure("PROFONDITA_INSUFFICIENTE")
+                desired=current
+            else:
+                left=current;desired=Fraction(0)
+                for price,qty in levels:
+                    spent=min(left,price*qty);desired+=spent/price;left-=spent
+                    if left==0:break
+                if left:return failure("PROFONDITA_INSUFFICIENTE")
+            qty=(desired//step)*step
+            if qty<minimum:return failure("MINIMO_OPERATIVO_NON_RAGGIUNTO")
+            left=qty;value=Fraction(0);rest=[]
+            for price,available in levels:
+                take=min(left,available);left-=take;value+=take*price
+                if available>take:rest.append([price,available-take])
+            if left:return failure("PROFONDITA_INSUFFICIENTE")
+            if value<mincost:return failure("MINIMO_OPERATIVO_NON_RAGGIUNTO")
+            used=qty if action=="sell" else value
+            gross=value if action=="sell" else qty
+            residual=current-used
+            residuals[currency]=residuals.get(currency,Fraction(0))+residual
+            charge=gross*rates[idx]
+            fees.append((dest,charge))
+            current=gross-charge
+            remaining[idx]["bids" if action=="sell" else "asks"]=rest
+            executions.append({"coppia":legs[idx],"lato":action,"valuta_input":currency,"valuta_output":dest,
+                 "input_usato":fmt(used),"input_residuo":fmt(residual),"output_lordo":fmt(gross),
+                 "output_netto":fmt(current),"fee_output_ipotetica":fmt(charge),
+                 "prezzo_medio_quote":fmt(value/qty),"miglior_prezzo_quote":fmt(best),
+                 "slippage_pct":fmt(abs(value/qty-best)/best*100),
+                 "quantita_base":fmt(qty),"controvalore_quote":fmt(value),
+                 "minimo_base":fmt(minimum),"minimo_quote":fmt(mincost),
+                 "lot_decimals":lot,"tick_size":fmt(tick)})
+            currency=dest
     out={"stato":"SIMULAZIONE_COMPLETA_NON_APPROVATA","modello":model,"lato":side,
          "valuta_input":initial_currency,"input_richiesto":fmt(n),"valuta_output":currency,
          "output_netto_ipotetico":fmt(current),"residui":{k:fmt(v) for k,v in residuals.items()},
          "gambe":executions,"commissioni":[{"valuta":k,"importo":fmt(v),"provenienza":"IPOTESI"} for k,v in fees],
          "fee_personali_verificate":False,"nessun_fill_attestato":True,
          "limite":("Una taker fee su cross, USDC riservati in acquisto; valuta fee vendita ipotizzata. "
-                   "Routing, MPP, precisione interna e accesso Pro non attestati." if synth else
+                   "Matching FX continuo ipotetico, lotto asset nativo come proxy; routing, MPP, precisione interna e accesso Pro non attestati." if synth else
                    "Fee per gamba ipotizzata sull'output; minimi e precisioni pubblici, non accesso individuale.")}
+    if synth:out["precisione_interna"]="IPOTESI_FX_CONTINUA_NON_ATTESTATA"
     if consume:out.update(books_residui=remaining,output_esatto=current,fee_esatte=[v for _,v in fees],
                           fee_valute=[k for k,_ in fees],residui_esatti=residuals)
     return out
