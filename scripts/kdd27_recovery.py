@@ -293,6 +293,38 @@ def heartbeat(c):
         return None
 
 
+def signal_owned(c, role):
+    """Gracefully signal a verified, guarded orphan without a PID reuse race.
+    No fallback to a global kill or a stale numeric PID.
+    """
+    owner = role_identity(c, role)
+    if not owner:
+        return False
+    try:
+        fd = os.pidfd_open(owner["pid"])
+        try:
+            current = proc(owner["pid"])
+            check = role_identity(c, role)
+            if not current or not check or current["start"] != owner["start"] or (
+                    check["pid"], check["start"]) != (owner["pid"], owner["start"]):
+                return False
+            args = current["args"]
+            if current["cwd"] != c["root"] or current["exe"] != c["python"]:
+                return False
+            expected = (role == "server" and len(args) >= 2 and
+                        args[1] == str(Path(c["root"]) / "serve.py")) or (
+                        role == "monitor" and args[1:] == ["-m", "scripts.kdd27_service", "run"]) or (
+                        args[1:] == ["-m", "scripts.kdd27_recovery", "--state", c["state"], "role", role])
+            if not expected:
+                return False
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            return True
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError):
+        return False
+
+
 def snapshot(c, ps=None):
     ps = processes() if ps is None else ps
     lead = leaders(c, ps)
@@ -444,6 +476,8 @@ def web(c):
     child = None
     failures = 0
     orphan_reported = False
+    orphan_failures = 0
+    orphan_signal_sent = False
     try:
         while not stop and permitted(c, "web"):
             if child is not None and child.poll() is not None:
@@ -454,15 +488,25 @@ def web(c):
                 if held(state / "server.lock") or not port_free(c):
                     # An orphan owned server may still be healthy. Never start a
                     # second listener or kill an unidentified process.
+                    owner = role_identity(c, "server")
+                    healthy = health(c)
                     if not orphan_reported:
-                        journal(state, "EXISTING_LISTENER", owned=bool(role_identity(c, "server")), healthy=health(c))
+                        journal(state, "EXISTING_LISTENER", owned=bool(owner), healthy=healthy)
                         orphan_reported = True
+                    orphan_failures = orphan_failures + 1 if owner and not healthy else 0
+                    if orphan_failures >= 3 and not orphan_signal_sent:
+                        result = signal_owned(c, "server")
+                        journal(state, "ORPHAN_SERVER_RECOVERY", signalled=result)
+                        orphan_signal_sent = result
+                        orphan_failures = 0
                 else:
                     child = subprocess.Popen([c["python"], "-m", "scripts.kdd27_recovery",
                                                "--state", c["state"], "role", "server"],
                                               cwd=c["root"], env=environment(c))
                     failures = 0
                     orphan_reported = False
+                    orphan_failures = 0
+                    orphan_signal_sent = False
             else:
                 failures = 0 if health(c) else failures + 1
                 if failures >= 3:
@@ -574,6 +618,14 @@ def disarm(c):
         for role in ROLES:
             if supervisors(c, processes(), role):
                 invoke(c, "exit", role)
+        # A SIGKILL of the old watchdog can leave its guarded server alive.
+        # After disarm, ask only proven residual roles to exit gracefully.
+        for r in ("monitor", "web", "server"):
+            if held(state / (r + ".lock")):
+                journal(state, "ROLLBACK_RESIDUAL_ROLE", role=r, signalled=signal_owned(c, r))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(held(state / (r + ".lock")) for r in ("monitor", "web", "server")):
+            time.sleep(.2)
         result = {r: held(state / (r + ".lock")) for r in ("monitor", "web", "server")}
         journal(state, "DISARMED", residual_roles=result)
         return result

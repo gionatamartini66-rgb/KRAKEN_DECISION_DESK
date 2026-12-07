@@ -225,6 +225,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(rc.held(self.state/"monitor.lock"))
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).hexdigest(),preserved)
 
+        # Kill the watchdog alone; the listener retains its guard across exec.
+        # runit starts another watchdog, but it must not start another listener.
+        prior_web=rc.role_identity(c,"web")
+        prior_server=rc.role_identity(c,"server")
+        os.kill(prior_web["pid"],signal.SIGKILL)
+        wait_for(lambda: rc.role_identity(c,"web") and
+                 rc.role_identity(c,"web")["pid"]!=prior_web["pid"])
+        self.assertEqual(rc.role_identity(c,"server")["pid"],prior_server["pid"])
+        self.assertTrue(rc.health(c))
         rc.disarm(c)
         wait_for(lambda: all(not rc.held(self.state/(r+".lock")) for r in ("monitor","web","server")))
         self.assertEqual(job(),"DISARMED")
@@ -233,7 +242,7 @@ class RecoveryTests(unittest.TestCase):
         records=[json.loads(line) for line in (self.state/"events.jsonl").read_text().splitlines()]
         self.assertGreaterEqual(sum(x["event"]=="SUPERVISOR_STARTED" for x in records),3)
         self.assertTrue(any(x["event"]=="CHECK_RESULT" and x["source"]=="job" for x in records))
-        print("REAL_RUNIT_CHAIN_LOSS_ORPHAN_RECOVERY_CONCURRENCY_EXPIRY_ROLLBACK_PASS")
+        print("REAL_RUNIT_CHAIN_LOSS_ORPHAN_RECOVERY_CONCURRENCY_EXPIRY_ORPHAN_ROLLBACK_PASS")
 
 
 if __name__ == "__main__":
