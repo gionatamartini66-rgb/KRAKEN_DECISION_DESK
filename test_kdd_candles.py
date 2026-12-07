@@ -159,7 +159,7 @@ class CandleEvidenceTests(unittest.TestCase):
         forged=copy.deepcopy(forming);forged["figure"][0]["stato"]="REAZIONE_CHIUSA_OSSERVATA"
         with self.assertRaises(ValueError):k.verify_forming(source,forged)
         with self.assertRaises(ValueError):k.forming(dict(source,forming_candle=dict(partial,time=self.end+self.sec)))
-        page=charts.page_from_data(source,now=self.now)
+        page=charts.page_from_data(dict(source,token="BTC"),now=self.now)
         self.assertIn("IN_FORMAZIONE",page)
         self.assertIn("C provvisorio",page)
 
