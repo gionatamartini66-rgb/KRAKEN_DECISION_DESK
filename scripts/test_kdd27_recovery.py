@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import kdd27_recovery as rc
 
@@ -145,6 +146,24 @@ class RecoveryTests(unittest.TestCase):
         p.kill()
         p.wait(timeout=5)
         self.assertFalse(rc.held(self.state/"monitor.lock"))
+
+    def test_libc_pidfd_fallback_on_own_child(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+        try:
+            # Exercise Bionic-compatible libc path on Linux as well.
+            with mock.patch.object(os, "pidfd_open", None, create=True), \
+                 mock.patch.object(signal, "pidfd_send_signal", None, create=True):
+                fd = rc.open_pidfd(p.pid)
+                try:
+                    self.assertEqual(rc.send_pidfd(fd, 0), 0)
+                    rc.send_pidfd(fd, signal.SIGTERM)
+                finally:
+                    os.close(fd)
+            self.assertEqual(p.wait(timeout=5), -signal.SIGTERM)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
 
     @unittest.skipUnless(os.environ.get("KDD_RECOVERY_RUNIT_DIR"), "real runit fixture not supplied")
     def test_real_runit_loss_orphan_concurrency_and_rollback(self):

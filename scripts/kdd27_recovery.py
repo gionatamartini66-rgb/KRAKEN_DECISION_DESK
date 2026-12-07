@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import datetime as dt
 import fcntl
 import json
@@ -293,6 +294,38 @@ def heartbeat(c):
         return None
 
 
+def open_pidfd(pid):
+    native = getattr(os, "pidfd_open", None)
+    if callable(native):
+        return native(pid, 0)
+    # Termux Python 3.14 on SM-A546B lacks the Python wrapper, but Bionic
+    # exports both APIs. Use the supported libc symbols, never raw syscall IDs.
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = libc.pidfd_open
+    fn.argtypes = (ctypes.c_int, ctypes.c_uint)
+    fn.restype = ctypes.c_int
+    fd = fn(pid, 0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
+def send_pidfd(fd, sig):
+    native = getattr(signal, "pidfd_send_signal", None)
+    if callable(native):
+        return native(fd, sig)
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = libc.pidfd_send_signal
+    fn.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    fn.restype = ctypes.c_int
+    result = fn(fd, sig, None, 0)
+    if result < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return result
+
+
 def signal_owned(c, role):
     """Gracefully signal a verified, guarded orphan without a PID reuse race.
     No fallback to a global kill or a stale numeric PID.
@@ -301,7 +334,7 @@ def signal_owned(c, role):
     if not owner:
         return False
     try:
-        fd = os.pidfd_open(owner["pid"])
+        fd = open_pidfd(owner["pid"])
         try:
             current = proc(owner["pid"])
             check = role_identity(c, role)
@@ -309,7 +342,7 @@ def signal_owned(c, role):
                     check["pid"], check["start"]) != (owner["pid"], owner["start"]):
                 return False
             args = current["args"]
-            if current["cwd"] != c["root"] or current["exe"] != c["python"]:
+            if os.path.realpath(current["cwd"]) != c["root"] or current["exe"] != c["python"]:
                 return False
             expected = (role == "server" and len(args) >= 2 and
                         args[1] == str(Path(c["root"]) / "serve.py")) or (
@@ -317,7 +350,7 @@ def signal_owned(c, role):
                         args[1:] == ["-m", "scripts.kdd27_recovery", "--state", c["state"], "role", role])
             if not expected:
                 return False
-            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            send_pidfd(fd, signal.SIGTERM)
             return True
         finally:
             os.close(fd)
@@ -606,11 +639,11 @@ def disarm(c):
         # Prefer pidfd (no PID reuse race); never signal a global supervisor.
         for p in leaders(c, processes()):
             try:
-                fd = os.pidfd_open(p["pid"])
+                fd = open_pidfd(p["pid"])
                 try:
                     current = proc(p["pid"])
                     if current and current["start"] == p["start"]:
-                        signal.pidfd_send_signal(fd, signal.SIGTERM)
+                        send_pidfd(fd, signal.SIGTERM)
                 finally:
                     os.close(fd)
             except (AttributeError, OSError):
