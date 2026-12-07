@@ -97,6 +97,7 @@ class PortfolioFourTFTests(unittest.TestCase):
         tech=rows[0]["analisi_candidato_4tf"]["timeframe"]["4H"]
         self.assertEqual(tech["evidenza_4tf"]["serie_ohlcv_chiuse"],entry["timeframe"]["4H"]["serie_ohlcv_chiuse"])
         self.assertEqual(tech["figure"],entry["timeframe"]["4H"]["figure_candlestick"]["figure"])
+        self.assertEqual(tech["evidenza_4tf"]["formazione_candlestick"],entry["timeframe"]["4H"]["formazione_candlestick"])
         packet.verified_candidate_frame(tech["evidenza_4tf"],"4H","ALT/USD","PAIRALT",later)
         bad=copy.deepcopy(tech["evidenza_4tf"]);bad["ema20"]="999"
         with self.assertRaises(packet.PacketError):packet.verified_candidate_frame(bad,"4H","ALT/USD","PAIRALT",later)
@@ -123,6 +124,7 @@ class PortfolioFourTFTests(unittest.TestCase):
         self.assertEqual(replay["candles"],frame["serie_ohlcv_chiuse"])
         self.assertEqual(replay["observed_utc"],frame["rilevazione_utc"])
         self.assertEqual(replay["source"],frame["fonte"])
+        self.assertEqual(replay["forming_candle"],frame["formazione_candlestick"]["candela"])
         stale=later+dt.timedelta(hours=4)
         self.assertIsNone(wallet_tf.from_old_4h(legacy,meta,stale))
         for bad,when in ((frame,stale),(dict(frame,coppia="OTHER/USD"),later)):

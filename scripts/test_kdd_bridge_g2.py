@@ -294,6 +294,17 @@ class BridgeG2Tests(unittest.TestCase):
         aged=bridge.read_context(bundle,now=instance.now+dt.timedelta(days=2))
         self.assertEqual(aged["quattro_tf_aggiornati"],0)
         self.assertEqual(aged["mercato"]["stato"],"DA_AGGIORNARE")
+        for row in read["copertura"]:
+            for f in row["figure_candlestick_alla_lettura"].values():
+                self.assertEqual(f["formazione_alla_lettura"]["stato"],"CAMPIONE_PROVVISORIO_DATATO")
+        for row in aged["copertura"]:
+            for f in row["figure_candlestick_alla_lettura"].values():
+                self.assertEqual(f["formazione_alla_lettura"]["stato"],"CAMPIONE_PROVVISORIO_STORICO")
+        forged=copy.deepcopy(bundle)
+        f=forged["packet"]["patrimonio"]["posizioni"][0]["analisi_4tf"]["timeframe"]["4H"]["formazione_candlestick"]
+        f["stato"]="CONFERMATA"
+        forged["packet_sha256"]=bridge.digest(forged["packet"])
+        with self.assertRaises(bridge.BridgeError):bridge.read_context(forged,now=instance.now)
         import serve
         from urllib.parse import urlencode
         snapshot=bundle["packet_sha256"]
@@ -327,8 +338,23 @@ class BridgeG2Tests(unittest.TestCase):
                         res=conn.getresponse();return res.status,res.read().decode("utf-8")
                     finally:conn.close()
                 uri="/grafico/evidenza?"+urlencode({"snapshot":snapshot,"pair":key,"tf":"4h"})
+                from scripts import kdd_drive_exchange as exchange
+                self.assertFalse((bridge.PRIVATE_ROOT/bridge.INBOX).exists())
+                code,archive=get("/gpt/grafici")
+                self.assertEqual(code,200,archive)
+                self.assertIn(snapshot,archive)
+                code,selection=get("/gpt/grafici?"+urlencode({"snapshot":snapshot}))
+                self.assertEqual(code,200,selection)
+                self.assertIn("Grafici delle evidenze originali",selection)
+                self.assertIn(uri.replace("&","&amp;"),selection)
+                self.assertEqual(get("/gpt/grafici?snapshot=wrong")[0],400)
+                self.assertEqual(get("/gpt/grafici?snapshot="+"0"*64)[0],503)
                 code,page=get(uri)
                 self.assertEqual(code,200,page)
+                self.assertIn("CAMPIONE_PROVVISORIO_STORICO",page)
+                self.assertIn("/gpt/grafici?snapshot="+snapshot,page)
+                self.assertFalse((bridge.PRIVATE_ROOT/bridge.INBOX).exists())
+                self.assertEqual(bridge.read_regular(folder/(bridge.digest(bundle)+".json"),expected_parent=folder),old_bytes+b"\n")
                 self.assertIn(snapshot,page)
                 self.assertEqual(json.loads(page.split("const rows = ",1)[1].split(";\n",1)[0]),first["timeframe"]["4H"]["serie_ohlcv_chiuse"])
                 self.assertEqual(get(uri+"&tf=1h")[0],400)

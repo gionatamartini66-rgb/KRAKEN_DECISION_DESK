@@ -906,7 +906,8 @@ def with_controls(page: str, result: str = "") -> str:
         f"<input type='hidden' name='request_id' value='{secrets.token_hex(16)}'>"
         "<button type='submit'>Prepara dossier approfondito su richiesta</button>"
         "</form><p role='status'>" + dossier_info + "</p>"
-        "<p><a href='/dossier/stato'>Stato delle richieste dossier</a></p>"
+        "<p><a href='/dossier/stato'>Stato delle richieste dossier</a> · "
+        "<a href='/gpt/grafici'>Grafici delle evidenze originali</a></p>"
         "<p><a href='/monitor/autonomia'>Autonomia e segnalazioni</a></p><p><a href='/monitor/fonti'>Copertura e freschezza delle fonti</a></p>"
         "<p><a style='font-weight:700;color:#8aceff' href='/mercati/spot'>"
         "🌐 Seleziona coppia Kraken Spot · grafici 15m / 1H / 4H / 1D</a></p>"
@@ -1502,6 +1503,8 @@ def load_evidence_chart(snapshot, pair_key, timeframe, *, now=None, bundle=None)
           "candles":f["serie_ohlcv_chiuse"],"observed_utc":f["rilevazione_utc"],
           "closed_at_utc":f["chiusura_utc"],"source":f["fonte"],"snapshot_id":snapshot,
           "figure_version":(f.get("figure_candlestick") or {}).get("schema","kdd11-candle-v002")}
+    if "formazione_candlestick" in f:
+        data["formazione_candlestick"]=f["formazione_candlestick"]
     grafico_4h.temporal_consistency(data,now=now)
     page=grafico_4h.page_from_data(data,now=now)
     link="/grafico/spot?pair="+urllib.parse.quote(pair_key,safe="")+"&tf="+timeframe
@@ -1609,6 +1612,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_html(503, "<h1>Ponte Drive non disponibile</h1>"
                                    "<p>Il KDD Spot resta accessibile.</p>")
+            return
+        if url.path == "/gpt/grafici":
+            query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
+            if query and (set(query)!={"snapshot"} or len(query["snapshot"])!=1 or
+                          not re.fullmatch(r"[a-f0-9]{64}",query["snapshot"][0])):
+                self.send_html(400,"<h1>Identita fotografia non valida</h1>")
+                return
+            try:
+                from scripts import kdd_drive_exchange as exchange
+                self.send_html(200,exchange.evidence_archive_page(query["snapshot"][0] if query else None))
+            except Exception:
+                self.send_html(503,"<h1>Archivio originali non verificabile</h1><p><a href='/gpt'>Torna al dossier</a></p>")
             return
         if url.path=="/grafico/evidenza":
             query=urllib.parse.parse_qs(url.query,keep_blank_values=True)

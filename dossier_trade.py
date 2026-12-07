@@ -133,6 +133,11 @@ def _legacy_4h_from_archive(frame, meta, token, now):
     observation.update(token=token,coppia=meta["pair"],pair_key=meta["pair_key"],
                        fonte=frame["fonte"],rilevazione_utc=frame["rilevazione_utc"],
                        conteggio_candele_scope="CAMPIONE_ARCHIVIATO")
+    if "formazione_candlestick" in frame:
+        import kdd_candles
+        kdd_candles.verify_forming(dict(data,pair=meta["pair"],pair_key=meta["pair_key"],source=frame["fonte"]),
+                                  frame["formazione_candlestick"])
+        observation["candela_in_formazione"]=frame["formazione_candlestick"]["candela"]
     if patrimonio_4tf.from_old_4h(observation,meta,clock) is None:
         return None
     return observation
@@ -185,7 +190,21 @@ def recupera_4h(source, candidates, now, *, asset_pairs=None, archived_frames=No
             response=serve.verified_ohlc_fetch(desk.kraken,catalog,"OHLC",pair=pair_key,interval=240)
             candles=next(v for k,v in response.items() if k!="last")
             observation=documenta_4h(candles,now)
-            observation["rilevazione_utc"]=desk.NOW().isoformat(timespec="seconds")
+            observed=desk.NOW()
+            observation["rilevazione_utc"]=observed.isoformat(timespec="seconds")
+            # Retain the uncommitted row only when it belongs to exactly
+            # the already recorded closed 4H sample and original clock.
+            try:
+                import grafico_4h as charts
+                parsed=charts.data_from_kraken_ohlc(response,"4h",now=observed,
+                    pair=pair,token=pair.split("/")[0],pair_key=pair_key)
+                bars=[{"time":x["apertura_ts_utc"],"open":x["open"],"high":x["high"],
+                       "low":x["low"],"close":x["close"],"volume":x["volume_base"]}
+                      for x in observation["serie_ohlcv_chiuse"]]
+                if parsed["candles"]==bars and "forming_candle" in parsed:
+                    observation["candela_in_formazione"]=parsed["forming_candle"]
+            except (ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+                pass
             results[token]=dict(observation,token=token,coppia=pair,pair_key=pair_key,
                                 fonte="Kraken Spot OHLC interval=240")
         except Exception as exc:

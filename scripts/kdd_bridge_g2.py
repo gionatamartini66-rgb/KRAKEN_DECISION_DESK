@@ -812,6 +812,9 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
             if evidence is not None:
                 observed[label]["evidenza_4tf"]=evidence
                 observed[label]["evidenza_storica"]=not fresh
+                if "formazione_candlestick" in evidence:
+                    import kdd_candles
+                    observed[label]["formazione_alla_lettura"]=kdd_candles.forming_at_read(evidence["formazione_candlestick"],moment)
         all_fresh=all(x["stato"]=="AGGIORNATO" for x in observed.values())
         # Reuse already integrated costs and primary/Trades context; never
         # ascribe a candidate's financial evidence to a different pair.
@@ -1039,12 +1042,29 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                             raise BridgeError("Figure OHLCV non verificabili: "+label) from exc
                         if original != f["figure_candlestick"]:
                             raise BridgeError("Figure OHLCV alterate: "+label)
+                    if "formazione_candlestick" in f:
+                        if f.get("figure_candlestick") is None:
+                            raise BridgeError("Formazione priva di evidenza chiusa: "+label)
+                        import kdd_candles
+                        try:
+                            kdd_candles.verify_forming({
+                                "timeframe":label,"interval_seconds":seconds,
+                                "candles":f["serie_ohlcv_chiuse"],"pair":tf.get("coppia"),
+                                "pair_key":tf.get("pair_key"),"source":f.get("fonte"),
+                                "observed_utc":f["rilevazione_utc"],"closed_at_utc":f["chiusura_utc"]},
+                                f["formazione_candlestick"])
+                            if instant(f["rilevazione_utc"]) > moment + dt.timedelta(seconds=2):
+                                raise ValueError("Formazione futura")
+                        except (ValueError,KeyError,TypeError,OverflowError) as exc:
+                            raise BridgeError("Formazione OHLCV non verificabile: "+label) from exc
                     if f.get("figure_candlestick") is not None:
                         figure_read_states[label] = {
                             "stato_alla_lettura": state,
                             "stato_alla_rilevazione": f["figure_candlestick"]["stato"],
                             "rilevazione_utc": f["figure_candlestick"]["rilevazione_utc"],
                             "storico": state != "AGGIORNATO"}
+                        if "formazione_candlestick" in f:
+                            figure_read_states[label]["formazione_alla_lettura"]=kdd_candles.forming_at_read(f["formazione_candlestick"],moment)
                     states[label] = state
         if len(states) != 4:
             states = {k: states.get(k, "NON_DISPONIBILE") for k in FRAMES}

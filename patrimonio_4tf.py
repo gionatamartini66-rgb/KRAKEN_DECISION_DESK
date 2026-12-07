@@ -84,6 +84,9 @@ def from_old_4h(observation, meta, now):
                         max(v["open"], v["close"]) <= v["high"] and v["volume"] >= 0)):
             return None
         prior = v["time"]
+    if "candela_in_formazione" in observation:
+        result["forming_candle"]=observation["candela_in_formazione"]
+        kdd_candles.forming(result)  # validate original clock and geometry
     return result
 
 
@@ -94,7 +97,7 @@ def analyze_frame(data, now):
         return description
     calculations = charts.technical_from_candles(
         data["candles"], interval_seconds=data["interval_seconds"])
-    return dict(description,
+    result = dict(description,
                 pair_key=data["pair_key"], coppia=data["pair"],
                 asset_base=data["token"],
                 valuta_quotazione=data["pair"].split("/", 1)[1],
@@ -108,6 +111,10 @@ def analyze_frame(data, now):
                     "Solo candele chiuse, non quotazione eseguibile",
                     "EMA e livelli descrittivi, nessun ordine o segnale automatico",
                     "Freschezza da ricalcolare al momento di utilizzare il pacchetto"])
+    formation = kdd_candles.forming(data)
+    if formation is not None:
+        result["formazione_candlestick"] = formation
+    return result
 
 
 def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
@@ -271,6 +278,9 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                                "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
                                "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
                     check_time=observed_clock() if observed_clock is not None else now
+                    if old.get("formazione_candlestick") is not None:
+                        kdd_candles.verify_forming(candidate,old["formazione_candlestick"])
+                        candidate["forming_candle"]=old["formazione_candlestick"]["candela"]
                     if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
                         # Preserve upstream observation and close clocks.
                         cache[cache_key]=analyze_frame(candidate,check_time)
@@ -420,6 +430,9 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                                    "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
                                    "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
                         check_time=observed_clock() if observed_clock else now
+                        if old.get("formazione_candlestick") is not None:
+                            kdd_candles.verify_forming(candidate,old["formazione_candlestick"])
+                            candidate["forming_candle"]=old["formazione_candlestick"]["candela"]
                         if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
                             cache[cachekey]=analyze_frame(candidate,check_time)
                             result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1

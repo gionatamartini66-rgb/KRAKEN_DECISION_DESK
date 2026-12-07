@@ -418,6 +418,11 @@ def technical_in_packet(row, now):
                 dict(source_data, pair=pair, pair_key=pair_key,
                      source=frame.get('fonte')), now=observation,
                 version=(frame.get("figure_candlestick") or {}).get("schema",kdd_candles.LEGACY_VERSION))
+            formation = None
+            if "formazione_candlestick" in frame:
+                formation = kdd_candles.verify_forming(
+                    dict(source_data,pair=pair,pair_key=pair_key,source=frame.get("fonte")),
+                    frame["formazione_candlestick"])
             if 'figure_candlestick' in frame and frame['figure_candlestick'] != figure:
                 raise PacketError('Figura candlestick non coerente con OHLCV: '+label)
             authoritative.update(pivot_giornaliero=extra['pivots'],
@@ -447,6 +452,8 @@ def technical_in_packet(row, now):
             'figure_candlestick': figure,
             'fonte':str(frame.get('fonte') or '')[:130],
             'limite':'Solo candele chiuse Kraken Spot; non prezzo eseguibile'}
+        if formation is not None:
+            result['timeframe'][label]['formazione_candlestick']=formation
     # Recompute higher/lower-frame contradictions from verified observations.
     # Verify the persisted comparison at its original observation time.
     # A later packet must not fail merely because previously fresh bars aged.
@@ -1036,6 +1043,8 @@ def verified_candidate_frame(frame, label, pair, pair_key, now):
     extra=charts.technical_from_candles(raw,interval_seconds=seconds)
     if kdd_candles.recognize(data,now=acquired,version=figure["schema"])!=figure:
         raise PacketError("Figure candidato incoerenti")
+    if "formazione_candlestick" in frame:
+        kdd_candles.verify_forming(data,frame["formazione_candlestick"])
     if len(raw)!=frame["candele_chiuse"] or any(amount(calc[k],k)!=frame[k] for k in ("close","ema20","ema50","volume")) or extra["pivots"]!=frame["pivot_giornaliero"] or extra["structure"]!=frame["livelli_strutturali"]:
         raise PacketError("Indicatori candidato incoerenti")
     return data,calc

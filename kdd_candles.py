@@ -9,7 +9,7 @@ VERSION = "kdd11-candle-v003"
 FRAMES = {"15m": 900, "1H": 3600, "4H": 14400, "1D": 86400}
 
 
-def recognize(data, *, now=None, _history=False, version=VERSION):
+def recognize(data, *, now=None, _history=False, version=VERSION, _forming=False):
     """Recompute from OHLCV; every event uses only bars available at its close."""
     if version not in (VERSION, LEGACY_VERSION):raise ValueError("Versione figure non riconosciuta")
     modern=version==VERSION
@@ -22,6 +22,18 @@ def recognize(data, *, now=None, _history=False, version=VERSION):
         return {"schema": version, "stato": "STORICO_INSUFFICIENTE",
                 "timeframe": label, "figure": [], "barre": len(bars)}
     timing = charts.temporal_consistency(data, now=now)
+    if _forming:
+        # The last Kraken row is uncommitted. Only geometry is evaluated on
+        # this prefix; the real closed series and its clocks remain unchanged.
+        partial = data["forming_candle"]
+        observed = timing["observed"]
+        if (version != VERSION or not _history or
+                not isinstance(partial, dict) or set(partial) != {"time","open","high","low","close","volume"} or
+                type(partial["time"]) is not int or
+                partial["time"] != bars[-1]["time"] + seconds or
+                not partial["time"] <= observed < partial["time"] + seconds):
+            raise ValueError("Candela in formazione non attribuibile alla rilevazione")
+        bars = [*bars, partial]
     previous = None
     for b in bars:
         t = b.get("time")
@@ -62,6 +74,8 @@ def recognize(data, *, now=None, _history=False, version=VERSION):
                      else "RIBASSISTA" if kind in ("SHOOTING_STAR", "FALSA_ROTTURA_SUPERIORE")
                      else "NEUTRA")
         index = len(bars)-1 if event_index is None else event_index
+        if _forming and index != len(bars)-1:
+            return  # an earlier CLOSED event is not a new provisional shape
         if modern:
             if kind=="ENGULFING":direction="RIALZISTA" if bars[index]["close"]>bars[index]["open"] else "RIBASSISTA"
             elif kind=="BREAKOUT_DA_VERIFICARE":direction="RIALZISTA"
@@ -158,6 +172,21 @@ def recognize(data, *, now=None, _history=False, version=VERSION):
                     later["time"]+seconds, dt.timezone.utc).isoformat(timespec="seconds")
                 event["conferme_mancanti"] = [] if reaction else ["IPOTESI_INVALIDATA"]
                 break
+        if _forming:
+            # Expected end is a boundary, NEVER the timestamp of a closure.
+            # Do not expose a closed reaction, invalidation or confirmation
+            # even if a provisional price crosses an earlier threshold.
+            event["stato"] = "IN_FORMAZIONE"
+            event.pop("evento_chiusura_utc")
+            event["fasi_chiuse_utc"] = [t for t in event.pop("fasi_utc") if t != closed]
+            event["candele_determinanti_chiuse"] = [
+                b for b in event.pop("candele_determinanti") if b["time"] != last["time"]]
+            event["contesto_provvisorio"] = event.pop("contesto")
+            event["soglia_invalidazione_ipotetica"] = event.pop("soglia_invalidazione")
+            event["soglia_reazione_ipotetica"] = event.pop("soglia_reazione")
+            event["conferme_mancanti"] = ["CHIUSURA_CANDELA_IN_FORMAZIONE",
+                                         "EVENTUALE_CONFERMA_SUCCESSIVA"]
+            event.pop("risoluzione_utc", None)
         figures.append(event)
     if spread > 0:
         if body/spread <= .1:
@@ -272,6 +301,14 @@ def recognize(data, *, now=None, _history=False, version=VERSION):
                         event["conferme_mancanti"] = [] if reaction else ["IPOTESI_INVALIDATA"]
                         break
                 figures.append(event)
+    if _forming:
+        return {"schema": "kdd11-formazione-v001", "stato": "IN_FORMAZIONE",
+                "timeframe": label, "coppia": data.get("pair"), "pair_key": data.get("pair_key"),
+                "rilevazione_utc": data["observed_utc"], "fonte": data.get("source"),
+                "chiusura_precedente_utc": data["closed_at_utc"],
+                "fine_intervallo_prevista_utc": closed, "candela": dict(last),
+                "figure": figures,
+                "limite": "Campione OHLCV non chiuso alla rilevazione; geometria, volume, EMA e soglie provvisori. Nessuna conferma o invalidazione chiusa."}
     return {"schema": version, "stato": "AGGIORNATO" if timing["fresh"] else "SCADUTO",
             "timeframe": label, "coppia": data.get("pair"), "pair_key": data.get("pair_key"),
             "chiusura_utc": closed, "rilevazione_utc": data["observed_utc"],
@@ -280,6 +317,35 @@ def recognize(data, *, now=None, _history=False, version=VERSION):
             "volume_vs_media20": ratio, "ema20": ema20, "ema50": ema50,
             "supporto_precedente": support, "resistenza_precedente": resistance,
             "figure": figures if modern else figures[-8:], "limite": "Configurazioni descrittive; conferma successiva non presunta"}
+
+
+def forming(data):
+    """Same recognizer; preserve separate provenance and never pretend closure."""
+    if "forming_candle" not in data:
+        return None
+    if len(data["candles"]) < 50:
+        return None
+    acquired = dt.datetime.fromisoformat(data["observed_utc"].replace("Z", "+00:00"))
+    return recognize(data, now=acquired, _history=True, _forming=True)
+
+
+def verify_forming(data, saved):
+    """Recompute at original observation. The expired interval stays provisional."""
+    if not isinstance(saved, dict) or not isinstance(saved.get("candela"), dict):
+        raise ValueError("Formazione non strutturata")
+    expected = forming(dict(data, forming_candle=saved["candela"]))
+    if expected is None or expected != saved:
+        raise ValueError("Formazione non coerente con OHLCV originale")
+    return expected
+
+
+def forming_at_read(saved, now):
+    if saved is None:
+        return {"stato": "NON_ACQUISITA"}
+    end = dt.datetime.fromisoformat(saved["fine_intervallo_prevista_utc"])
+    return {"stato": "CAMPIONE_PROVVISORIO_DATATO" if now < end else "CAMPIONE_PROVVISORIO_STORICO",
+            "osservazione": saved,
+            "limite": "Non rivalutabile come chiusura; nuova osservazione necessaria."}
 
 
 def compare_context(frames):
