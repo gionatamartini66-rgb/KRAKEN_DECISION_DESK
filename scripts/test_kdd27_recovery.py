@@ -246,12 +246,21 @@ class RecoveryTests(unittest.TestCase):
 
         # Kill the watchdog alone; the listener retains its guard across exec.
         # runit starts another watchdog, but it must not start another listener.
-        prior_web=rc.role_identity(c,"web")
-        prior_server=rc.role_identity(c,"server")
+        prior_web=wait_for(lambda: rc.role_identity(c,"web"))
+        prior_server=wait_for(lambda: rc.role_identity(c,"server"))
         os.kill(prior_web["pid"],signal.SIGKILL)
-        wait_for(lambda: rc.role_identity(c,"web") and
-                 rc.role_identity(c,"web")["pid"]!=prior_web["pid"])
-        self.assertEqual(rc.role_identity(c,"server")["pid"],prior_server["pid"])
+
+        def replacement_web():
+            current = rc.role_identity(c,"web")
+            if current and (current["pid"], current["start"]) != (prior_web["pid"], prior_web["start"]):
+                return current
+            return None
+
+        wait_for(replacement_web)
+        current_server=rc.role_identity(c,"server")
+        self.assertIsNotNone(current_server, "guarded listener disappeared during watchdog replacement")
+        self.assertEqual((current_server["pid"],current_server["start"]),
+                         (prior_server["pid"],prior_server["start"]))
         self.assertTrue(rc.health(c))
         rc.disarm(c)
         wait_for(lambda: all(not rc.held(self.state/(r+".lock")) for r in ("monitor","web","server")))
