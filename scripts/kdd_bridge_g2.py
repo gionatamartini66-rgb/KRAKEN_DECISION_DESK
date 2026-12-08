@@ -566,11 +566,14 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
         return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
     recent, stale = 0, 0
     usdc_rows=[]
+    alternatives=[]
     is_usdc=book.get("schema")=="USDC_V1"
     base_fresh = mercato_stato == "RECENTE" and saldo_stato == "RECENTE"
     for row in rows:
         if not isinstance(row, dict):
             return {"stato": "NON_VERIFICABILE", "book_recenti": 0, "book_scaduti": 0}
+        if is_usdc and row.get("alternative_percorso"):
+            alternatives.extend(wallet.alternative_books_at_read(row.get("token"),row["alternative_percorso"],None,now,snapshot_utc=packet.get("rilevazione_kdd_utc")))
         if row.get("stato") != "BOOK_PUBBLICO_OSSERVATO":
             if is_usdc:
                 usdc_rows.append({"indice":row.get("indice"),"token":row.get("token"),"stato":row.get("stato"),"stima":None})
@@ -624,7 +627,7 @@ def stato_book_150_alla_lettura(packet, now, *, mercato_stato=None, saldo_stato=
                        "SCADUTO" if stale else
                        "RECENTE_SOLO_FEE_IPOTETICA" if recent else "NESSUN_BOOK_USABILE"),
             "book_recenti": recent, "book_scaduti": stale,
-            **({"schema":"USDC_V1","righe_usdc":usdc_rows} if is_usdc else {}),
+            **({"schema":"USDC_V1","righe_usdc":usdc_rows,**({"alternative_percorso":alternatives} if alternatives else {})} if is_usdc else {}),
             "limite": "Fee, negoziabilita e bid restano da confermare prima dell'ordine manuale."}
 
 
@@ -773,6 +776,17 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
             if state=="AGGIORNATO" and tech_key is not None and (
                     frame.get("pair_key")!=tech_key):
                 raise BridgeError("Scanner OHLC con pair_key da altro mercato")
+            evidence=frame.get("evidenza_4tf")
+            if evidence is not None:
+                try:
+                    data,calc=wallet.verified_candidate_frame(evidence,label,pair,tech_key,moment)
+                    if any(frame.get(k)!=evidence.get(k) for k in ("chiusura_utc","rilevazione_utc","pivot_giornaliero","livelli_strutturali")) or frame.get("figure")!=evidence["figure_candlestick"]["figure"]:
+                        raise ValueError("Sintesi e serie discordanti")
+                    for k in ("close","ema20","ema50"):
+                        if numeric(frame.get(k))!=numeric(evidence[k]):raise ValueError("Indicatore discordante")
+                    if frame.get("orientamento")!=calc["orientamento"]:raise ValueError("Orientamento discordante")
+                except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+                    raise BridgeError("Evidenza OHLC candidato non verificabile") from exc
             source_close=frame.get("chiusura_utc")
             if source_close:
                 closed=instant(source_close)
@@ -795,6 +809,12 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                               "livelli_strutturali":frame.get("livelli_strutturali") if fresh else None,
                               "figure":frame.get("figure",[]) if fresh else [],
                               "motivo":frame.get("motivo")}
+            if evidence is not None:
+                observed[label]["evidenza_4tf"]=evidence
+                observed[label]["evidenza_storica"]=not fresh
+                if "formazione_candlestick" in evidence:
+                    import kdd_candles
+                    observed[label]["formazione_alla_lettura"]=kdd_candles.forming_at_read(evidence["formazione_candlestick"],moment)
         all_fresh=all(x["stato"]=="AGGIORNATO" for x in observed.values())
         # Reuse already integrated costs and primary/Trades context; never
         # ascribe a candidate's financial evidence to a different pair.
@@ -888,7 +908,8 @@ def economic_sources_at_read(packet,moment):
             snapshot_utc=packet["rilevazione_kdd_utc"])
         sources=[r for r in marks["righe"].values()
                  if wallet.canonical_wallet_alias(r["token"])==wallet.canonical_wallet_alias(token)]
-        candidates.append({"token":token,"quotazioni":sources,"book":book,"percorso_usdc":route})
+        candidates.append({"token":token,"quotazioni":sources,"book":book,"percorso_usdc":route,
+            **({"alternative_percorso":wallet.alternative_books_at_read(token,row["alternative_percorso"],None,moment,snapshot_utc=packet["rilevazione_kdd_utc"])} if row.get("alternative_percorso") else {})})
     return {"stato":"OSSERVATO","osservato_utc":marks["osservato_utc"],
             "fx":marks["fx"],"candidati":candidates,
             "conversioni":wallet.cash_books_at_read(packet.get("book_conversioni_usdc"),moment,
@@ -1016,17 +1037,34 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                                 "observed_utc": f["rilevazione_utc"],
                                 "closed_at_utc": f["chiusura_utc"],
                                 "source": f.get("fonte"),
-                            }, now=instant(f["rilevazione_utc"]))
+                            }, now=instant(f["rilevazione_utc"]),version=f["figure_candlestick"].get("schema",kdd_candles.LEGACY_VERSION))
                         except (ValueError, KeyError, TypeError, OverflowError) as exc:
                             raise BridgeError("Figure OHLCV non verificabili: "+label) from exc
                         if original != f["figure_candlestick"]:
                             raise BridgeError("Figure OHLCV alterate: "+label)
+                    if "formazione_candlestick" in f:
+                        if f.get("figure_candlestick") is None:
+                            raise BridgeError("Formazione priva di evidenza chiusa: "+label)
+                        import kdd_candles
+                        try:
+                            kdd_candles.verify_forming({
+                                "timeframe":label,"interval_seconds":seconds,
+                                "candles":f["serie_ohlcv_chiuse"],"pair":tf.get("coppia"),
+                                "pair_key":tf.get("pair_key"),"source":f.get("fonte"),
+                                "observed_utc":f["rilevazione_utc"],"closed_at_utc":f["chiusura_utc"]},
+                                f["formazione_candlestick"])
+                            if instant(f["rilevazione_utc"]) > moment + dt.timedelta(seconds=2):
+                                raise ValueError("Formazione futura")
+                        except (ValueError,KeyError,TypeError,OverflowError) as exc:
+                            raise BridgeError("Formazione OHLCV non verificabile: "+label) from exc
                     if f.get("figure_candlestick") is not None:
                         figure_read_states[label] = {
                             "stato_alla_lettura": state,
                             "stato_alla_rilevazione": f["figure_candlestick"]["stato"],
                             "rilevazione_utc": f["figure_candlestick"]["rilevazione_utc"],
                             "storico": state != "AGGIORNATO"}
+                        if "formazione_candlestick" in f:
+                            figure_read_states[label]["formazione_alla_lettura"]=kdd_candles.forming_at_read(f["formazione_candlestick"],moment)
                     states[label] = state
         if len(states) != 4:
             states = {k: states.get(k, "NON_DISPONIBILE") for k in FRAMES}
@@ -1096,6 +1134,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                                  row.get("percorso_usdc"),
                                  (row["percorso_usdc"].get("osservato_utc")
                                   if isinstance(row.get("percorso_usdc"),dict) else None),moment),
+                             **({"percorso_usdc_alternative":wallet.operational_routes_at_read(row.get("token"),row["percorso_usdc_alternative"],None,moment)} if row.get("percorso_usdc_alternative") else {}),
                              "stato_identita": row.get("stato_identita"),
                              "timeframe_ricalcolati": states,
                              "figure_candlestick_alla_lettura": figure_read_states,
@@ -1212,7 +1251,8 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                         "orizzonte_utc":"ISO 8601 UTC scelto prima del riesame",
                         "scenari":{"principale":{"operazioni":[{"token":"asset da evidenze osservate",
                             "lato":"buy oppure sell","input":"quantità token/valuta per sell; USDC per buy",
-                            "fee_rates":["fee ipotetica per gamba, ordine delle gambe del percorso"]}]},
+                            "percorso_id":"opzionale: ID di un percorso osservato; senza ID contratto storico",
+                            "fee_rates":["fee ipotetiche in ordine gambe; sintetico una fee USDC"]}]},
                             "alternativa":{"operazioni":"stesso contratto; lista vuota per attesa"}},
                         "altre_alternative":"ulteriori scenari nominati con lo stesso contratto"},
                     "non_calcolabile":{"stato":"NON_CALCOLABILE","motivo":"lacuna specifica da spiegare"},
@@ -1258,6 +1298,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
             **{k: view[k] for k in ("stato", "saldo_utc", "ticker_utc", "terminato_utc", "stati_saldo", "stati_book", "lacune_valutazione")},
             "posizioni": current_positions, "liquidita_spot": view["cash"],
             "quotazioni": view["marks"], "book": view["books"],
+            **({"alternative_percorso":view["alternative_books"],"stati_alternative_percorso":view["alternative_states"]} if view.get("alternative_states") else {}),
             "asset_entrati":sorted(set(view["base"])-historical_tokens),
             "asset_non_piu_in_posizioni":sorted(historical_tokens-set(view["base"])),
             "limite":"Origine conoscitiva non aggiornata; riesaminare le premesse pertinenti."}
@@ -1403,9 +1444,15 @@ def require_current_evidence(proposal, bundle, evidence=None, *, now=None):
         return
     if view["stato"] != "RECENTE" or instant(spec["orizzonte_utc"]) <= moment:
         raise BridgeError("Evidenze economiche da aggiornare prima della decisione")
-    requested = {op["token"] for row in spec["scenari"].values() for op in row["operazioni"]}
-    if not requested <= set(view["books"]):
+    requested = [op for row in spec["scenari"].values() for op in row["operazioni"]]
+    if any(not _operation_book_available(view,op) for op in requested):
         raise BridgeError("Book scaduti o mancanti: nuova quantificazione necessaria")
+
+
+def _operation_book_available(view,op):
+    if "percorso_id" not in op:return op["token"] in view["books"]
+    book=view.get("alternative_books",{}).get(op["percorso_id"])
+    return isinstance(book,dict) and book.get("token")==op["token"]
 
 
 def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidence=None):
@@ -1418,6 +1465,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
         raise BridgeError("Contratto scenari USDC non valido")
     horizon=instant(spec["orizzonte_utc"])
     if horizon<=created:raise BridgeError("Orizzonte prospettico non valido")
+    alternative_books={}
     if proposal.get("schema") in EVIDENCE_SCHEMAS:
         view=_bound_evidence(proposal,bundle,economic_evidence,created)
         if view["stato"]!="RECENTE":
@@ -1429,6 +1477,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
         reference={t:{"pair":r["source"]["pair"],"pair_key":r["source"]["pair_key"],"p":r["p"]}
                    for t,r in base.items()}
         books={}
+        alternative_books=dict(view.get("alternative_books",{}))
         for token,book in view["books"].items():
             route=book["percorso"]
             if token not in cash_assets:
@@ -1498,11 +1547,31 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
             reference[token]=dict(ref,p=_reference_mark(marks,ref,token));aliases[identity]=token
             book=row.get("book",{})
             if book.get("stato")=="BOOK_PUBBLICO_OSSERVATO":add_book(token,book)
+        for b in context.get("book_alla_lettura",{}).get("alternative_percorso",[])+[b for r in candidates for b in r.get("alternative_percorso",[])]:
+            if b.get("stato")=="BOOK_PUBBLICO_OSSERVATO":
+                alternative_books[b["percorso"]["percorso_id"]]=b
         cash_assets=set(cash)-{"USDC"}
         for row in context.get("opportunita_economiche_alla_lettura",{}).get("conversioni",[]):
             token=row.get("token")
             if token in cash_assets:
                 add_book(token,row)
+    for rid,b in alternative_books.items():
+        route=b["percorso"];token=b["token"];native=marks["righe"].get(route["pair_keys"][0])
+        if native is None or native["pair"]!=route["mercati_sottostanti"][0] or wallet.canonical_wallet_alias(native["token"])!=wallet.canonical_wallet_alias(token):
+            continue
+        if token not in reference and token not in cash_assets:
+            ref={"pair":native["pair"],"pair_key":native["pair_key"]}
+            reference[token]=dict(ref,p=_reference_mark(marks,ref,token))
+    def select_book(op):
+        if "percorso_id" not in op:return books.get(op["token"])
+        rid=op["percorso_id"]
+        if not isinstance(rid,str) or not HEX.fullmatch(rid):raise BridgeError("Identita percorso alternativa")
+        b=alternative_books.get(rid)
+        if not b or b.get("token")!=op["token"]:return None
+        route=b["percorso"];native=marks["righe"].get(route["pair_keys"][0])
+        if native is None or native["pair"]!=route["mercati_sottostanti"][0] or wallet.canonical_wallet_alias(native["token"])!=wallet.canonical_wallet_alias(op["token"]):
+            raise BridgeError("Identita percorso alternativa discordante")
+        return b
     scenarios=spec["scenari"]
     if (not isinstance(scenarios,dict) or not {"principale","alternativa"}<=set(scenarios)
             or "mantenimento" in scenarios
@@ -1513,7 +1582,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
         if not isinstance(row,dict) or set(row)!={"operazioni"} or not isinstance(row["operazioni"],list):
             raise BridgeError("Scenario incompleto")
         for op in row["operazioni"]:
-            if (not isinstance(op,dict) or set(op)!={"token","lato","input","fee_rates"}
+            if (not isinstance(op,dict) or set(op) not in ({"token","lato","input","fee_rates"},{"token","lato","input","fee_rates","percorso_id"})
                     or not isinstance(op["token"],str) or op["token"] not in (set(reference)|cash_assets)
                     or op["lato"] not in ("buy","sell")):
                 raise BridgeError("Operazione senza identita e quotazione verificabili")
@@ -1534,7 +1603,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
         q=dict(initial_q);available=dict(initial_free);c=dict(cash);free=dict(cash_free)
         pool={};proof=[];fee_eur=Fraction(0)
         for op in row["operazioni"]:
-            b=books.get(op["token"])
+            b=select_book(op)
             if b is None:raise BridgeError("Book non disponibile o scaduto: "+op["token"])
             for key,leg,levels,stamp in zip(b["percorso"]["pair_keys"],b["percorso"]["mercati_sottostanti"],
                                              b["books_osservati"],b["orari_book_utc"]):
@@ -1545,7 +1614,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                     raise BridgeError("Campioni book condiviso discordanti")
                 pool[key]=item
         for op in row["operazioni"]:
-            token=op["token"];b=books[token];side=op["lato"];route=b["percorso"];keys=route["pair_keys"]
+            token=op["token"];b=select_book(op);side=op["lato"];route=b["percorso"];keys=route["pair_keys"]
             n=_scenario_number(op["input"])
             if not n:raise BridgeError("Importo nullo")
             if side=="sell":
@@ -1553,10 +1622,13 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                     raise BridgeError("Vendita oltre disponibilita")
             elif n>free["USDC"]:raise BridgeError("Finanziamento USDC insufficiente")
             rates=op["fee_rates"]
-            if not isinstance(rates,list) or len(rates)!=len(keys):raise BridgeError("Fee per gamba non specificate")
+            modern="percorso_id" in op
+            expected_fees=1 if modern and route["modello"]=="SINTETICO_PRO_IPOTETICO" else len(keys)
+            if not isinstance(rates,list) or len(rates)!=expected_fees:raise BridgeError("Fee del percorso non specificate")
             for rate in rates:_scenario_number(rate)
             try:
-                sim=costi_spot.simulate_usdc_amount(route,[pool[k][1] for k in keys],
+                calculator=costi_spot.simulate_operational_route if modern else costi_spot.simulate_usdc_amount
+                sim=calculator(route,[pool[k][1] for k in keys],
                     side=side,input_amount=op["input"],fee_rates=rates,consume=True)
             except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
                 raise BridgeError("Simulazione book non verificabile: "+token) from exc
@@ -1573,8 +1645,15 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                 c["USDC"]-=n;free["USDC"]-=n
                 if token in cash_assets:c[token]+=out;free[token]+=out
                 else:q[token]+=out;available[token]+=out
-            for leg,exact_fee in zip(sim["gambe"],sim.pop("fee_esatte")):
-                unit=leg["valuta_output"]
+            for unit,residual in sim.pop("residui_esatti",{}).items():
+                if not residual:continue
+                if unit==token and token not in cash_assets:
+                    q[token]+=residual;available[token]+=residual
+                elif unit in c:
+                    c[unit]+=residual;free[unit]+=residual
+                else:raise BridgeError("Residuo in valuta non riconciliata")
+            fee_units=sim.pop("fee_valute",[leg["valuta_output"] for leg in sim["gambe"]])
+            for unit,exact_fee in zip(fee_units,sim.pop("fee_esatte")):
                 rate=(reference[token]["p"] if token not in cash_assets and
                     wallet.canonical_wallet_alias(unit)==wallet.canonical_wallet_alias(token)
                     else _fx_fraction(marks,unit))
@@ -1691,7 +1770,7 @@ def _futures_dependencies(view,spec):
         _scenario_number(row["trasferimento_usdc"])
         for op in row["operazioni"]:
             if not isinstance(op,dict) or not isinstance(op.get("token"),str):raise BridgeError("Operazione Spot non valida")
-            spot_books.add(op["token"])
+            if not _operation_book_available(view,op):raise BridgeError("Book Spot del percorso mancanti o scaduti")
         seen=set()
         for op in row["operazioni_futures"]:
             if not isinstance(op,dict) or set(op)!={"contratto","delta_base","fee_rate","mode","leva"} or not isinstance(op["contratto"],str) or op["contratto"] in seen or op["mode"] not in ("cross","isolated"):
@@ -1703,7 +1782,7 @@ def _futures_dependencies(view,spec):
             if delta:needed_books.add(op["contratto"])
     markets={v["contratto"]:v for v in f["mercati"]["righe"]
              if v["catalogo_stato"]=="RECENTE" and v["ticker_stato"]=="RECENTE"}
-    if not needed<=set(markets) or not needed_books<=set(f["books"]) or not spot_books<=set(view["books"]):
+    if not needed<=set(markets) or not needed_books<=set(f["books"]) :
         raise BridgeError("Fonti effettivamente utilizzate mancanti o scadute")
     for sym in needed:
         r=markets[sym]
@@ -1982,6 +2061,11 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
             parts.append("<p>Pesi Spot inclusa liquidità: "+esc(", ".join(t+" "+str(v)+"%" for t,v in row["pesi_spot_cash_incluso_pct"].items()))+"</p>")
             for operation in row["operazioni_simulate"]:
                 sim=operation["simulazione"]
+                if "modello" in sim:
+                    parts.append("<p>Percorso "+esc(sim["modello"])+" · condizioni pubbliche; fee ipotetiche; accesso conto non attestato</p>")
+                    for leg in sim["gambe"]:
+                        parts.append("<p>"+esc(leg["coppia"])+" · prezzo medio "+esc(leg["prezzo_medio_quote"])+" · slippage % "+esc(leg["slippage_pct"])+" · minimo base "+esc(leg["minimo_base"])+" · minimo quote "+esc(leg["minimo_quote"])+"</p>")
+                    parts.append("<p>Commissioni "+esc(sim["commissioni"])+" · residui "+esc(sim["residui"])+"</p>")
                 parts.append("<p>"+esc(sim["lato"]+" "+operation["token"]+" · "+sim["input_richiesto"]+" "+sim["valuta_input"]
                     +" → "+sim["output_netto_ipotetico"]+" "+sim["valuta_output"]+" · "+", ".join(operation["percorso"]["mercati_sottostanti"]))+"</p>")
     history=view.get("storico_contabile_origine")

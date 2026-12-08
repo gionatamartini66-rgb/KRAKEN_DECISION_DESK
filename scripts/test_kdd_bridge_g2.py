@@ -294,6 +294,81 @@ class BridgeG2Tests(unittest.TestCase):
         aged=bridge.read_context(bundle,now=instance.now+dt.timedelta(days=2))
         self.assertEqual(aged["quattro_tf_aggiornati"],0)
         self.assertEqual(aged["mercato"]["stato"],"DA_AGGIORNARE")
+        for row in read["copertura"]:
+            for f in row["figure_candlestick_alla_lettura"].values():
+                self.assertEqual(f["formazione_alla_lettura"]["stato"],"CAMPIONE_PROVVISORIO_DATATO")
+        for row in aged["copertura"]:
+            for f in row["figure_candlestick_alla_lettura"].values():
+                self.assertEqual(f["formazione_alla_lettura"]["stato"],"CAMPIONE_PROVVISORIO_STORICO")
+        forged=copy.deepcopy(bundle)
+        f=forged["packet"]["patrimonio"]["posizioni"][0]["analisi_4tf"]["timeframe"]["4H"]["formazione_candlestick"]
+        f["stato"]="CONFERMATA"
+        forged["packet_sha256"]=bridge.digest(forged["packet"])
+        with self.assertRaises(bridge.BridgeError):bridge.read_context(forged,now=instance.now)
+        import serve
+        from urllib.parse import urlencode
+        snapshot=bundle["packet_sha256"]
+        first=bundle["packet"]["patrimonio"]["posizioni"][0]["analisi_4tf"]
+        key=first["pair_key"]
+        old_bytes=bridge.canonical(bundle)
+        with patcher.patch.object(desk,"kraken",side_effect=AssertionError("Grafico originale: nessuna API")) as api:
+            for tf,label in (("15m","15m"),("1h","1H"),("4h","4H"),("1d","1D")):
+                f=first["timeframe"][label]
+                page=serve.load_evidence_chart(snapshot,key,tf,now=instance.now+dt.timedelta(days=2),bundle=bundle)
+                self.assertIn(json.dumps(f["serie_ohlcv_chiuse"],separators=(",",":"),allow_nan=False),page)
+                self.assertIn(f["rilevazione_utc"],page)
+                self.assertIn("EVIDENZA ARCHIVIATA "+snapshot,page)
+                self.assertIn("Acquisisci grafico aggiornato",page)
+            with self.assertRaises(ValueError):
+                serve.load_evidence_chart("0"*64,key,"4h",now=instance.now,bundle=bundle)
+            with self.assertRaises(ValueError):
+                serve.load_evidence_chart(snapshot,"UNKNOWN","4h",now=instance.now,bundle=bundle)
+            if os.name=="posix":
+                from http.server import ThreadingHTTPServer
+                import http.client,threading
+                folder=bridge.private_directory(bridge.OUTBOX,create=True)
+                bridge.exclusive_json(folder,bridge.digest(bundle)+".json",bundle)
+                server=ThreadingHTTPServer(("127.0.0.1",0),serve.Handler)
+                thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+                self.addCleanup(thread.join,1);self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+                def get(path):
+                    conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=10)
+                    try:
+                        conn.request("GET",path,headers={"Host":"127.0.0.1:8765"})
+                        res=conn.getresponse();return res.status,res.read().decode("utf-8")
+                    finally:conn.close()
+                uri="/grafico/evidenza?"+urlencode({"snapshot":snapshot,"pair":key,"tf":"4h"})
+                from scripts import kdd_drive_exchange as exchange
+                self.assertFalse((bridge.PRIVATE_ROOT/bridge.INBOX).exists())
+                code,archive=get("/gpt/grafici")
+                self.assertEqual(code,200,archive)
+                self.assertIn(snapshot,archive)
+                code,selection=get("/gpt/grafici?"+urlencode({"snapshot":snapshot}))
+                self.assertEqual(code,200,selection)
+                self.assertIn("Grafici delle evidenze originali",selection)
+                self.assertIn(uri.replace("&","&amp;"),selection)
+                self.assertEqual(get("/gpt/grafici?snapshot=wrong")[0],400)
+                self.assertEqual(get("/gpt/grafici?snapshot="+"0"*64)[0],503)
+                code,page=get(uri)
+                self.assertEqual(code,200,page)
+                self.assertIn("CAMPIONE_PROVVISORIO_STORICO",page)
+                self.assertIn("/gpt/grafici?snapshot="+snapshot,page)
+                self.assertFalse((bridge.PRIVATE_ROOT/bridge.INBOX).exists())
+                self.assertEqual(bridge.read_regular(folder/(bridge.digest(bundle)+".json"),expected_parent=folder),old_bytes+b"\n")
+                self.assertIn(snapshot,page)
+                self.assertEqual(json.loads(page.split("const rows = ",1)[1].split(";\n",1)[0]),first["timeframe"]["4H"]["serie_ohlcv_chiuse"])
+                self.assertEqual(get(uri+"&tf=1h")[0],400)
+            self.assertEqual(api.call_count,0)
+        self.assertEqual(bridge.canonical(bundle),old_bytes)
+        newer=instance.now+dt.timedelta(hours=4)
+        def new_market(ep,**kw):
+            if ep=="AssetPairs":return four.catalogue(tokens)
+            self.assertEqual(ep,"OHLC")
+            return {kw["pair"]:four.candles("4h",now=newer),"last":0}
+        page=serve.load_spot_chart(key,"4h",public_kraken=new_market,now=newer)
+        self.assertIn("Acquisizione aggiornata",page)
+        self.assertNotIn("EVIDENZA ARCHIVIATA",page)
+        self.assertNotIn(snapshot,page)
 
     def test_usdc_reference_pipeline_uses_native_candles_and_keeps_eur_valuation(self):
         from scripts import test_kdd_portfolio_4tf as four
@@ -322,18 +397,30 @@ class BridgeG2Tests(unittest.TestCase):
         source["orari_fonti"]={"kraken_ticker_risposta_utc":instance.now.isoformat()}
         (instance.root/"portafoglio.json").write_text(json.dumps(portfolio))
         (instance.root/"ultima_rilevazione.json").write_text(json.dumps(source))
+        depth_calls=[]
+        def public_fixture(endpoint,**kw):
+            if endpoint=="Depth":
+                key=kw["pair"]
+                self.assertIn(key,pairs)
+                depth_calls.append(key)
+                price=tickers[key]["c"][0]
+                return {key:{"bids":[[price,"100"]],"asks":[[price,"100"]]}}
+            return instance.net(endpoint,**kw)
         with patcher.patch.object(desk,"DIR",instance.root), \
              patcher.patch.object(desk,"NOW",return_value=instance.now), \
              patcher.patch.object(dossier,"recupera_4h",return_value={}), \
              patcher.patch.object(dossier,"global_context",return_value={}), \
              patcher.patch.object(dossier,"derivatives_context",return_value={}), \
              patcher.patch.object(dossier.time,"sleep"), \
-             patcher.patch.object(desk,"kraken",side_effect=instance.net), \
+             patcher.patch.object(desk,"kraken",side_effect=public_fixture), \
              patcher.patch.object(desk.piano_gpt,"load",return_value=None), \
              patcher.patch("verifica_piani.archivia_piano",return_value=None):
             status=desk.prepara_dossier_aggiornamento(source,asset_pairs=pairs)
             self.assertEqual(status["copertura_patrimonio_4tf"]["completate"],2)
             desk.output(source)
+        self.assertTrue(depth_calls)
+        self.assertLessEqual(len(depth_calls),4)
+        self.assertEqual(len(depth_calls),len(set(depth_calls)))
         bundle=bridge.prepare(instance.root,now=instance.now,_fixture=True)
         rows=bundle["packet"]["patrimonio"]["posizioni"]
         self.assertEqual([r["fonte_prezzo_eur"]["pair"] for r in rows],["XBT/EUR","SOL/EUR"])

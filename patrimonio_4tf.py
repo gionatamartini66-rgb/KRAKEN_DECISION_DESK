@@ -62,14 +62,17 @@ def from_old_4h(observation, meta, now):
         records.append({"time": v["apertura_ts_utc"], "open": v["open"],
                         "high": v["high"], "low": v["low"], "close": v["close"],
                         "volume": v["volume_base"]})
-    result = {"observed_utc": now.isoformat(timespec="seconds"),
+    stamp=observation.get("rilevazione_utc")
+    if not isinstance(stamp,str):return None
+    result = {"observed_utc": stamp,
               "closed_at_utc": dt.datetime.fromtimestamp(
                   records[-1]["time"]+14400, dt.timezone.utc).isoformat(timespec="seconds"),
               "pair": meta["pair"], "pair_key": meta["pair_key"],
               "token": meta["base"], "timeframe": "4H",
               "interval_seconds": 14400, "candles": records,
-              "source": "Kraken Spot 4H già verificato nel dossier corrente"}
-    charts.temporal_consistency(result, now=now)
+              "source": observation.get("fonte") or "Kraken Spot 4H già verificato nel dossier corrente"}
+    if not charts.temporal_consistency(result, now=now)["fresh"]:
+        return None
     # Validate all OHLC, continuity and completeness, not just the last bar.
     prior = None
     for v in records:
@@ -81,6 +84,9 @@ def from_old_4h(observation, meta, now):
                         max(v["open"], v["close"]) <= v["high"] and v["volume"] >= 0)):
             return None
         prior = v["time"]
+    if "candela_in_formazione" in observation:
+        result["forming_candle"]=observation["candela_in_formazione"]
+        kdd_candles.forming(result)  # validate original clock and geometry
     return result
 
 
@@ -91,7 +97,7 @@ def analyze_frame(data, now):
         return description
     calculations = charts.technical_from_candles(
         data["candles"], interval_seconds=data["interval_seconds"])
-    return dict(description,
+    result = dict(description,
                 pair_key=data["pair_key"], coppia=data["pair"],
                 asset_base=data["token"],
                 valuta_quotazione=data["pair"].split("/", 1)[1],
@@ -105,12 +111,17 @@ def analyze_frame(data, now):
                     "Solo candele chiuse, non quotazione eseguibile",
                     "EMA e livelli descrittivi, nessun ordine o segnale automatico",
                     "Freschezza da ricalcolare al momento di utilizzare il pacchetto"])
+    formation = kdd_candles.forming(data)
+    if formation is not None:
+        result["formazione_candlestick"] = formation
+    return result
 
 
 def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
             old_4h=None, max_queries=MAX_OHLC_PER_REFRESH, pause=None,
             previous=None, rotation=0, periodic=False, frame_rotation=0,
-            candidates=None, pending=None, archived_frames=None, observed_clock=None):
+            candidates=None, pending=None, archived_frames=None, observed_clock=None,
+            session_frames=None):
     """One entry PER original wallet row, independent of scanner sample size.
 
     Requests are bounded; if budget is exhausted all rows remain visible with
@@ -226,6 +237,12 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                 old=old_rows.get(key,{})
                 if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc","")) >= (old.get("chiusura_utc",""),old.get("rilevazione_utc","")):
                     old_rows[key]=frame
+    session_keys=set()
+    for key,frame in (session_frames or {}).items():
+        old=old_rows.get(key,{})
+        if (frame.get("chiusura_utc",""),frame.get("rilevazione_utc",""))>(old.get("chiusura_utc",""),old.get("rilevazione_utc","")):
+            old_rows[key]=frame
+            session_keys.add(key)
     if entries:
         rotation=int(rotation)%len(entries)
     rotated=entries[rotation:]+entries[:rotation]
@@ -261,10 +278,14 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                                "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
                                "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
                     check_time=observed_clock() if observed_clock is not None else now
+                    if old.get("formazione_candlestick") is not None:
+                        kdd_candles.verify_forming(candidate,old["formazione_candlestick"])
+                        candidate["forming_candle"]=old["formazione_candlestick"]["candela"]
                     if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
                         # Preserve upstream observation and close clocks.
                         cache[cache_key]=analyze_frame(candidate,check_time)
-                        result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
+                        reuse="riusi_sessione" if cache_key in session_keys else "riusi_chiusure"
+                        result[reuse]=result.get(reuse,0)+1
                         if periodic:completed.append(cache_key)
                         entry["timeframe"][label]=cache[cache_key]
                         continue
@@ -272,7 +293,8 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
                     pass
             if label == "4H" and isinstance(old_4h, dict):
                 try:
-                    frame = from_old_4h(old_4h.get(entry["token"]), meta, now)
+                    frame = from_old_4h(old_4h.get(entry["token"]), meta,
+                                        observed_clock() if observed_clock else now)
                 except (KeyError, ValueError, TypeError, OverflowError):
                     frame = None
                 if frame is not None:
@@ -336,7 +358,7 @@ def collect(portfolio, source, *, asset_pairs=None, fetch=None, now=None,
 
 
 def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
-                       old_4h=None, max_queries=16, pause=None):
+                       old_4h=None, max_queries=16, pause=None, archived_frames=None, observed_clock=None):
     """The existing KDD-08 chart/figure analyzers for up to four scanner assets.
 
     No wallet data, invented OHLC, independent ranking or new producer. Every
@@ -385,6 +407,7 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                 entry.update(stato='COPPIA_DIVERSA_O_NON_SPOT')
             else:
                 entry['_meta']=meta
+                entry.update(asset_base=meta['base'],valuta_quotazione=meta['quote'])
         if canonical:seen_tokens.add(canonical)
         if entry['stato']!='IN_ANALISI':
             for label,_ in LABELS:
@@ -398,9 +421,28 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
             cachekey=(meta['pair_key'],label)
             if cachekey not in cache:
                 frame=None
+                old=(archived_frames or {}).get(cachekey,{})
+                if old.get("stato")=="AGGIORNATO" and old.get("pair_key")==meta["pair_key"] and old.get("coppia")==meta["pair"] and canonical_base(old.get("asset_base"))==canonical_base(meta["base"]):
+                    try:
+                        candidate={"timeframe":label,"observed_utc":old["rilevazione_utc"],
+                                   "closed_at_utc":old["chiusura_utc"],"pair":meta["pair"],
+                                   "pair_key":meta["pair_key"],"token":meta["base"],
+                                   "interval_seconds":charts.TIMEFRAMES[tf][0]*60,
+                                   "candles":old["serie_ohlcv_chiuse"],"source":old["fonte"]}
+                        check_time=observed_clock() if observed_clock else now
+                        if old.get("formazione_candlestick") is not None:
+                            kdd_candles.verify_forming(candidate,old["formazione_candlestick"])
+                            candidate["forming_candle"]=old["formazione_candlestick"]["candela"]
+                        if charts.temporal_consistency(candidate,now=check_time)["fresh"]:
+                            cache[cachekey]=analyze_frame(candidate,check_time)
+                            result["riusi_chiusure"]=result.get("riusi_chiusure",0)+1
+                            entry["timeframe"][label]=cache[cachekey]
+                            continue
+                    except (ValueError,TypeError,KeyError,ArithmeticError):pass
                 if label=='4H' and isinstance(old_4h,dict):
                     try:
-                        frame=from_old_4h(old_4h.get(entry['token']),meta,now)
+                        frame=from_old_4h(old_4h.get(entry['token']),meta,
+                                          observed_clock() if observed_clock else now)
                     except (KeyError,ValueError,TypeError,OverflowError):
                         frame=None
                     if frame is not None:result['riusi_4h']+=1
@@ -415,7 +457,7 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                                       interval=charts.TIMEFRAMES[tf][0])
                             checked=serve.checked_spot_ohlc(raw,meta)
                             frame=charts.data_from_kraken_ohlc(
-                                checked,tf,now=now,pair=meta['pair'],
+                                checked,tf,now=observed_clock() if observed_clock else now,pair=meta['pair'],
                                 token=meta['base'],pair_key=meta['pair_key'])
                         except (OSError,RuntimeError,ValueError,KeyError,
                                 TypeError,IndexError,OverflowError) as exc:
@@ -424,7 +466,7 @@ def collect_candidates(candidates, *, asset_pairs=None, fetch=None, now=None,
                         pause(.25)
                 if cachekey not in cache:
                     try:
-                        cache[cachekey]=analyze_frame(frame,now)
+                        cache[cachekey]=analyze_frame(frame,observed_clock() if observed_clock else now)
                     except (KeyError,ValueError,TypeError,IndexError,
                             OverflowError,ZeroDivisionError) as exc:
                         cache[cachekey]={'timeframe':label,'stato':'NON_VALIDO',

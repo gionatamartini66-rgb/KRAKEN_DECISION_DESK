@@ -22,9 +22,15 @@ class CandleEvidenceTests(unittest.TestCase):
                 "source":"synthetic Kraken Spot"}
     def test_doji_and_awaiting_confirmation(self):
         b=self.bars[-1];b["close"]=b["open"]
-        result=k.recognize(self.data(),now=self.now)
+        result=k.recognize(self.data(),now=self.now,version=k.LEGACY_VERSION)
         self.assertIn("DOJI",[f["figura"] for f in result["figure"]])
         self.assertTrue(all(f["stato"]=="IN_ATTESA_CONFERMA" for f in result["figure"]))
+    def test_modern_doji_observed_not_directional(self):
+        self.bars[-1]["close"]=self.bars[-1]["open"]
+        f=next(x for x in k.recognize(self.data(),now=self.now)["figure"] if x["figura"]=="DOJI")
+        self.assertEqual(f["stato"],"CONFIGURAZIONE_OSSERVATA")
+        self.assertIsNone(f["soglia_invalidazione"])
+        self.assertEqual(f["candele_determinanti"],[self.bars[-1]])
     def test_zero_range_no_false_doji(self):
         b=self.bars[-1];b.update(high=b["open"],low=b["open"],close=b["open"])
         self.assertNotIn("DOJI",[f["figura"] for f in k.recognize(self.data(),now=self.now)["figure"]])
@@ -116,6 +122,68 @@ class CandleEvidenceTests(unittest.TestCase):
         figures=k.recognize(self.data(),now=self.now)["figure"]
         self.assertTrue(any(f["figura"]=="HAMMER_PIN_BAR" and
                             f["stato"]=="INVALIDATA" for f in figures))
+
+    def test_forming_is_not_a_closed_reaction_or_invalidation(self):
+        import copy
+        import grafico_4h as charts
+        self.bars[-1].update(open=100, high=100.25, low=99, close=100.1)
+        source=self.data()
+        before=k.recognize(source,now=self.now)
+        hammer=next(f for f in before["figure"] if f["figura"]=="HAMMER_PIN_BAR"
+                    and f["evento_chiusura_utc"]==source["closed_at_utc"])
+        self.assertEqual(hammer["stato"],"IN_ATTESA_CONFERMA")
+        partial=dict(time=self.end,open=98.8,high=99,low=97,close=98.9,volume=10)
+        source["forming_candle"]=partial
+        forming=k.forming(source)
+        self.assertEqual(forming["stato"],"IN_FORMAZIONE")
+        self.assertTrue(any(f["figura"]=="HAMMER_PIN_BAR" for f in forming["figure"]))
+        self.assertTrue(all(f["stato"]=="IN_FORMAZIONE" and
+                            "evento_chiusura_utc" not in f and "risoluzione_utc" not in f
+                            for f in forming["figure"]))
+        self.assertEqual(before,k.recognize(source,now=self.now))
+        self.assertEqual(k.verify_forming(source,forming),forming)
+        self.assertEqual(k.forming_at_read(forming,self.now)["stato"],"CAMPIONE_PROVVISORIO_DATATO")
+        self.assertEqual(k.forming_at_read(forming,self.now+dt.timedelta(days=1))["stato"],"CAMPIONE_PROVVISORIO_STORICO")
+        for state,bar in (
+            ("INVALIDATA",dict(partial)),
+            ("REAZIONE_CHIUSA_OSSERVATA",dict(partial,high=102,close=101))):
+            later=self.now+dt.timedelta(seconds=self.sec)
+            closed=dt.datetime.fromtimestamp(self.end+self.sec,dt.timezone.utc).isoformat()
+            new=dict(source,candles=[*self.bars,bar],observed_utc=later.isoformat(),closed_at_utc=closed)
+            new.pop("forming_candle")
+            found=next(f for f in k.recognize(new,now=later)["figure"]
+                       if f["figura"]=="HAMMER_PIN_BAR" and f["evento_chiusura_utc"]==hammer["evento_chiusura_utc"])
+            self.assertEqual(found["stato"],state)
+            self.assertEqual(found["risoluzione_utc"],closed)
+            self.assertEqual(found["contesto"],hammer["contesto"])
+        forged=copy.deepcopy(forming);forged["figure"][0]["stato"]="REAZIONE_CHIUSA_OSSERVATA"
+        with self.assertRaises(ValueError):k.verify_forming(source,forged)
+        with self.assertRaises(ValueError):k.forming(dict(source,forming_candle=dict(partial,time=self.end+self.sec)))
+        page=charts.page_from_data(dict(source,token="BTC"),now=self.now)
+        self.assertIn("IN_FORMAZIONE",page)
+        self.assertIn("C provvisorio",page)
+
+    def test_final_kraken_row_separate_from_closed_indicators(self):
+        import grafico_4h as charts
+        import patrimonio_4tf as portfolio
+        import copy
+        for label,seconds in k.FRAMES.items():
+            now=dt.datetime.fromtimestamp((self.end//seconds)*seconds+120,dt.timezone.utc)
+            boundary=int(now.timestamp())//seconds*seconds
+            bars=[dict(time=boundary-seconds*(60-i),open=100.,high=101.,low=99.,close=100.,volume=100.) for i in range(60)]
+            partial=dict(time=boundary,open=100.,high=100.2,low=98.,close=100.1,volume=5.)
+            raw=[[b["time"],b["open"],b["high"],b["low"],b["close"],b["close"],b["volume"],0] for b in bars+[partial]]
+            source=charts.data_from_kraken_ohlc({"PAIR":raw},label.lower(),now=now,pair="BTC/EUR",token="BTC",pair_key="PAIR")
+            self.assertEqual(source["candles"],bars)
+            self.assertEqual(source["forming_candle"],partial)
+            old=dict(source);old.pop("forming_candle")
+            original=portfolio.analyze_frame(old,now)
+            new=portfolio.analyze_frame(source,now)
+            formation=new.pop("formazione_candlestick")
+            self.assertEqual(new,original)
+            self.assertEqual(formation["candela"],partial)
+            bad=copy.deepcopy(raw);bad[-1][0]+=seconds
+            self.assertNotIn("forming_candle",charts.data_from_kraken_ohlc({"PAIR":bad},label.lower(),now=now,pair="BTC/EUR",token="BTC",pair_key="PAIR"))
 
     def test_cross_timeframe_contradiction_and_missing(self):
         frames={label:{"stato":"AGGIORNATO","figure_candlestick":{"stato":"AGGIORNATO",

@@ -107,13 +107,27 @@ def data_from_kraken_ohlc(result, timeframe, now=None, *, pair='SUI/EUR', token=
                        "close": c, "volume": volume})
     if len(closed) < 30:
         raise ValueError("Storico di candele chiuse insufficiente")
-    return {"observed_utc": now.isoformat(timespec="seconds"),
+    data = {"observed_utc": now.isoformat(timespec="seconds"),
             "pair": pair, "token": token, "pair_key": pair_key, "timeframe": label,
             "closed_at_utc": dt.datetime.fromtimestamp(
                 closed[-1]["time"] + seconds, dt.timezone.utc
             ).isoformat(timespec="seconds"),
             "candles": closed, "interval_seconds": seconds,
             "source": "Kraken Spot pubblico /0/public/OHLC"}
+    # Optional uncommitted observation from the SAME response. Invalid or
+    # delayed final rows must not corrupt or upgrade valid closed evidence.
+    try:
+        row = series[0][-1]
+        ts = row[0]
+        o, h, l, c, volume = map(float, (row[1], row[2], row[3], row[4], row[6]))
+        if (type(ts) is int and ts == closed[-1]["time"] + seconds
+                and ts <= now.timestamp() < ts + seconds
+                and all(math.isfinite(v) for v in (o,h,l,c,volume))
+                and 0 < l <= min(o,c) <= max(o,c) <= h and volume >= 0):
+            data["forming_candle"] = {"time":ts,"open":o,"high":h,"low":l,"close":c,"volume":volume}
+    except (ValueError,TypeError,KeyError,IndexError,OverflowError):
+        pass
+    return data
 
 
 def ema_points(candles, period):
@@ -377,6 +391,8 @@ def page_from_data(x, *, now=None, home_url="/"):
         raise ValueError("Chiave Kraken non valida")
     path = ("/grafico/spot?pair=" + urllib.parse.quote(key, safe="") + "&tf="
             if key else "/grafico/sui-4h?tf=")
+    if x.get("snapshot_id"):
+        path="/grafico/evidenza?snapshot="+x["snapshot_id"]+"&pair="+urllib.parse.quote(key,safe="")+"&tf="
     links = " ".join(
         '<a class="tf-link" href="' + html.escape(path + frame_key, quote=True) +
         '"' + (' aria-current="page"' if frame_key == active else "") +
@@ -384,12 +400,41 @@ def page_from_data(x, *, now=None, home_url="/"):
         for frame_key, (_, label) in TIMEFRAMES.items())
     import kdd_candles
     try:
-        candle_patterns = kdd_candles.recognize(x, now=now)
+        candle_patterns = kdd_candles.recognize(x, now=now,version=x.get("figure_version",kdd_candles.VERSION))
         names = ", ".join(item["figura"] + " (" + item["stato"] + ")"
                           for item in candle_patterns.get("figure", []))
         patterns_text = (names or "Nessuna figura attestata nelle ultime candele")
     except (ValueError, TypeError, KeyError, OverflowError):
         patterns_text = "Figure non verificabili: serie o tempi insufficienti"
+    # Full context is consultable without conflating the provisional sample
+    # with the chart's closed OHLC, EMA, pivots or structural levels.
+    formation = x.get("formazione_candlestick")
+    if formation is not None:
+        formation = kdd_candles.verify_forming(x, formation)
+    elif "forming_candle" in x:
+        formation = kdd_candles.forming(x)
+    formation_text = kdd_candles.forming_at_read(formation, now or dt.datetime.now(dt.timezone.utc))
+    esc = lambda value: html.escape(str(value), quote=True)
+    formation_html = "<p>" + esc(formation_text["stato"]) + "</p>"
+    if formation:
+        b = formation["candela"]
+        formation_html += ("<p>Rilevazione " + esc(formation["rilevazione_utc"]) +
+            " · fine intervallo prevista " + esc(formation["fine_intervallo_prevista_utc"]) +
+            " · O " + esc(b["open"]) + " H " + esc(b["high"]) + " L " + esc(b["low"]) +
+            " C provvisorio " + esc(b["close"]) + " V parziale " + esc(b["volume"]) + "</p>")
+        formation_html += "<p>" + esc(formation["limite"]) + "</p>"
+        for f in formation["figure"]:
+            formation_html += ("<details><summary>" + esc(f["figura"] + " · IN_FORMAZIONE") +
+                "</summary><pre style='white-space:pre-wrap'>" + esc(json.dumps(f,ensure_ascii=False,indent=2)) + "</pre></details>")
+        if not formation["figure"]:
+            formation_html += "<p>Nessuna geometria riconosciuta nel campione provvisorio.</p>"
+    else:
+        formation_html += "<p>Nessun campione aperto conservato; non dedurre l'assenza di figure.</p>"
+    closed_details = ""
+    if "candle_patterns" in locals():
+        for f in candle_patterns.get("figure", []):
+            closed_details += ("<details><summary>" + esc(f["figura"] + " · " + f["stato"]) +
+                "</summary><pre style='white-space:pre-wrap'>" + esc(json.dumps(f,ensure_ascii=False,indent=2)) + "</pre></details>")
     candle_json = json.dumps(x["candles"], separators=(",",":"), allow_nan=False)
     technical = technical_from_candles(x["candles"], interval_seconds=interval)
     technical_json = json.dumps(technical, separators=(",",":"), allow_nan=False)
@@ -450,6 +495,16 @@ def page_from_data(x, *, now=None, home_url="/"):
     else:
         raise ValueError("Prezzi distinti non rappresentabili entro 12 decimali")
     min_move = 10 ** (-decimal_places)
+    partial_plot = None
+    if formation:
+        b = formation["candela"]
+        original_prices = {b[k] for k in ("open","high","low","close")}
+        printed = {f"{v:.{decimal_places}f}" for v in original_prices}
+        if len(printed)==len(original_prices) and all(float(v)>0 for v in printed):
+            partial_plot=b
+            formation_html += "<p>Candela e volume ambra: campione provvisorio separato; indicatori e ultima chiusura invariati.</p>"
+        else:
+            formation_html += "<p>Campione provvisorio consultabile sopra, non disegnato: precisione insufficiente alla scala delle chiusure.</p>"
     now = now or dt.datetime.now(dt.timezone.utc)
     timing = None
     try:
@@ -470,6 +525,8 @@ def page_from_data(x, *, now=None, home_url="/"):
         raise ValueError("Destinazione navigazione non consentita")
     comparison_url = ("/analisi/spot?pair=" + urllib.parse.quote(key, safe="")
                       if key else "/analisi/sui-mtf")
+    if x.get("snapshot_id"):
+        comparison_url = "/gpt/grafici?snapshot=" + urllib.parse.quote(x["snapshot_id"],safe="")
     observed = html.escape(x["observed_utc"], quote=True)
     closed = html.escape(x["closed_at_utc"], quote=True)
     freshness_text = html.escape(freshness_text, quote=True)
@@ -547,7 +604,7 @@ La rilevazione originale non cambia; il grafico non fornisce quotazioni in tempo
 __TIMEFRAME_BUTTONS__
 </nav>
 <p class="muted">Seleziona l'intervallo reale delle candele. Zoom e scorrimento col dito.</p>
-<p><a href="__COMPARE_URL__" style="font-weight:700">🔎 Confronta 15m · 1H · 4H · 1D</a></p>
+<p><a href="__COMPARE_URL__" style="font-weight:700">🔎 __COMPARE_LABEL__</a></p>
 <div class="legend" aria-label="Livelli e indicatori">
 <label><input type="checkbox" id="show-ema20" checked> EMA20 (oro)</label>
 <label><input type="checkbox" id="show-ema50" checked> EMA50 (azzurro)</label>
@@ -599,6 +656,8 @@ I timeframe 15m, 1H, 4H e 1D sono disponibili nel selettore.</p>
 <p class="muted"><b>Figure candlestick KDD-11:</b> __PATTERNS__.
 Sono osservazioni deterministiche su candele chiuse, non segnali operativi;
 la conferma richiede eventi successivi non presunti.</p>
+__CLOSED_DETAILS__
+<h3>Configurazioni in formazione (separate dalle candele chiuse)</h3>__FORMATION__
 </section>
 <footer><a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">
 __NOTICE__</a> · Libreria gratuita Lightweight Charts 5.2.1, servita localmente.
@@ -610,6 +669,7 @@ Dati Kraken Spot pubblici, non grafico ufficiale TradingView.</footer>
 (function(){
 "use strict";
 const rows = __BARS__;
+const partial = __PARTIAL__;
 const timeframeLabel = '__TF__';
 const tech = __TECHNICAL__;
 const msg=document.getElementById('graph-status');
@@ -668,6 +728,14 @@ try {
     lastValueVisible:true});
   candleSeries.setData(rows.map(v=>({
     time:v.time,open:v.open,high:v.high,low:v.low,close:v.close})));
+  if(partial){
+    const provisional=chart.addSeries(LightweightCharts.CandlestickSeries,{
+      upColor:'#e9b64d',downColor:'#e9b64d',borderVisible:false,
+      wickUpColor:'#e9b64d',wickDownColor:'#e9b64d',priceLineVisible:false,
+      lastValueVisible:false,priceFormat:{type:'price',precision:__PRECISION__,minMove:__MIN_MOVE__}});
+    provisional.setData([{time:partial.time,open:partial.open,high:partial.high,
+      low:partial.low,close:partial.close}]);
+  }
   // EMA calcolate in Python sul medesimo campione chiuso delle candele.
   // Non introdurre qui dati nuovi o stime che non siano tracciabili.
   function addEma(points,color,selector,legendSelector){
@@ -921,6 +989,11 @@ try {
   volumeSeries.setData(rows.map(v=>({
     time:v.time,value:v.volume,
     color:v.close>=v.open?'rgba(35,187,145,0.75)':'rgba(238,107,119,0.75)'})));
+  if(partial){
+    const provisionalVolume=volumeChart.addSeries(LightweightCharts.HistogramSeries,{
+      priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:false});
+    provisionalVolume.setData([{time:partial.time,value:partial.volume,color:'rgba(233,182,77,0.75)'}]);
+  }
   chart.timeScale().fitContent();
   volumeChart.timeScale().fitContent();
   // Ricalcola l'affollamento dopo zoom e scorrimento: l'autoscale
@@ -953,6 +1026,10 @@ try {
   const byTime=new Map(rows.map(v=>[v.time,v]));
   chart.subscribeCrosshairMove(p=>{
     if(p.time && byTime.has(p.time))show(byTime.get(p.time));
+    else if(partial && p.time===partial.time){
+      show(partial);
+      stats.textContent='CAMPIONE IN FORMAZIONE ALLA RILEVAZIONE · '+stats.textContent;
+    }
   });
   const observer=new ResizeObserver(()=>{
     chart.applyOptions({width:document.getElementById('price-plot').clientWidth});
@@ -976,6 +1053,7 @@ try {
                 .replace("cinque decimali", "__DECIMALS__ decimali")
                 .replace("5 decimali", "__DECIMALS__ decimali"))
     return (template.replace("__BARS__", candle_json)
+             .replace("__PARTIAL__", json.dumps(partial_plot,separators=(",",":"),allow_nan=False))
              .replace("__FRESH_VALID__", "true" if temporal_valid else "false")
              .replace("__LAST_CLOSED_MS__",
                       str(x["candles"][-1]["time"] * 1000 + interval * 1000))
@@ -994,8 +1072,10 @@ try {
             .replace("__TOKEN_JS__", token_js)
             .replace("__QUOTE_JS__", quote_js)
             .replace("__COMPARE_URL__", html.escape(comparison_url, quote=True))
+            .replace("__COMPARE_LABEL__", "Grafici della stessa fotografia" if x.get("snapshot_id") else "Confronta 15m · 1H · 4H · 1D")
             .replace("__PRECISION__", str(decimal_places))
             .replace("__MIN_MOVE__", f"{min_move:.{decimal_places}f}")
             .replace("__DECIMALS__", str(decimal_places))
             .replace("__PATTERNS__", html.escape(patterns_text, quote=True))
-            .replace("__SOURCE__", html.escape(x.get("source", "Dossier Kraken KDD"))))
+            .replace("__CLOSED_DETAILS__", closed_details).replace("__FORMATION__", formation_html)
+            .replace("__SOURCE__", html.escape(x.get("source", "Dossier Kraken KDD") + (" · EVIDENZA ARCHIVIATA "+x["snapshot_id"] if x.get("snapshot_id") else " · Acquisizione aggiornata" if x.get("modalita")=="AGGIORNATO" else ""))))

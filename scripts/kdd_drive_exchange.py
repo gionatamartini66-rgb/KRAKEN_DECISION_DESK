@@ -626,6 +626,76 @@ def _find_origins(snapshots):
             "STOP PERSISTENZA PRIVATA: origine KDD non verificabile") from exc
 
 
+def evidence_chart_links(bundle):
+    """Same original links before and after the proposal; no market requests."""
+    import urllib.parse
+    links = []
+    p = bundle["packet"]
+    for asset in p["patrimonio"]["posizioni"] + p.get("opportunita_esterne_scanner", []):
+        tech = asset.get("analisi_4tf") or asset.get("analisi_candidato_4tf") or {}
+        key = tech.get("pair_key")
+        if not key:
+            continue
+        for label in ("4H", "15m", "1H", "1D"):
+            frame = tech.get("timeframe", {}).get(label, {})
+            f = frame.get("evidenza_4tf", frame)
+            if not f.get("serie_ohlcv_chiuse"):
+                continue
+            href = "/grafico/evidenza?" + urllib.parse.urlencode({
+                "snapshot": bundle["packet_sha256"], "pair": key, "tf": label.lower()})
+            links.append("<a href='" + html.escape(href, quote=True) + "'>" +
+                         html.escape(str(tech.get("coppia") or key) + " · " + key + " " + label) + "</a>")
+    return list(dict.fromkeys(links))
+
+
+def evidence_archive_page(snapshot=None, *, now=None):
+    """Read-only browsing of the existing private immutable outbox.
+    A proposal, remote index or current market observation is not a prerequisite.
+    """
+    import urllib.parse
+    esc = lambda value: html.escape(str(value), quote=True)
+    links = []
+    if snapshot is not None:
+        bundle = _find_origins({snapshot})[snapshot]
+        bridge.read_context(bundle, now=now)
+        links = evidence_chart_links(bundle)
+        body = ("<p>Snapshot originale " + esc(snapshot) + " · preparato " +
+                esc(bundle["preparato_utc"]) + "</p><p>" +
+                (" · ".join(links) if links else "Nessuna serie originale 4TF conservata in questa fotografia.") +
+                "</p><p><a href='/gpt/grafici'>Altre fotografie originali</a></p>")
+    else:
+        entries = {}
+        if bridge._path_present(bridge.PRIVATE_ROOT / bridge.OUTBOX):
+            outgoing = bridge.private_directory(bridge.OUTBOX)
+            for path in outgoing.iterdir():
+                if not re.fullmatch(r"[a-f0-9]{64}\.json", path.name):
+                    continue
+                original = bridge.strict_json(bridge.read_regular(path, expected_parent=outgoing))
+                origin = bridge.verify_local_origin(original)
+                if path.name != origin + ".json" or bridge.digest(original.get("packet")) != original.get("packet_sha256"):
+                    raise PrivatePersistenceError("Fotografia archiviata non coerente")
+                key = original["packet_sha256"]
+                if key in entries:
+                    raise PrivatePersistenceError("Fotografia archiviata ambigua")
+                entries[key] = bridge.instant(original["preparato_utc"])
+        for key, stamp in sorted(entries.items(), key=lambda item:(item[1],item[0]), reverse=True):
+            href = "/gpt/grafici?" + urllib.parse.urlencode({"snapshot":key})
+            links.append("<li><a href='" + esc(href) + "'>" + esc(stamp.isoformat()) +
+                         " · " + esc(key) + "</a></li>")
+        body = ("<p>Seleziona la fotografia già conservata, anche senza proposta GPT.</p><ul>" +
+                "".join(links) + "</ul>" if links else
+                "<p>Nessuna fotografia originale conservata. Usa la richiesta dossier già esistente.</p>")
+    return ("<!doctype html><html lang='it'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<title>KDD · Grafici originali</title><style>body{font:16px/1.5 system-ui;"
+            "max-width:900px;margin:auto;padding:16px;overflow-wrap:anywhere;background:#0b1120;color:#e5edf9}"
+            "a{color:#7dd3fc}li{margin:12px 0}</style></head><body>"
+            "<p><a href='/'>KDD</a> · <a href='/gpt'>Dossier e proposte GPT</a></p>"
+            "<h1>Grafici delle evidenze originali del dossier</h1>"
+            "<p>Fotografie locali immutabili; nessuna nuova acquisizione, nessuna proposta richiesta. "
+            "Orari e mercati originali restano distinti dai grafici aggiornati.</p>" + body + "</body></html>")
+
+
 def find_origin(proposal):
     """Origin is private KDD evidence, never part of FolderSync transport."""
     snapshot = proposal.get("snapshot_id") if isinstance(proposal, dict) else None
@@ -1651,6 +1721,8 @@ def render_page(token):
         review_link=("<p><a href='/gpt/riesame?versione="+sha+
                      "'>Riesame prospettico su fotografia archiviata</a></p>"
                      if proposal["schema"] in bridge.PROSPECTIVE_SCHEMAS else "")
+        chart_links=evidence_chart_links(bundle)
+        if chart_links:review_link+="<p>Grafici delle evidenze originali: "+" · ".join(dict.fromkeys(chart_links))+"</p>"
         economic_notice=""
         if evidence is not None:
             v=state["evidenze_mirate_alla_lettura"]
@@ -1805,7 +1877,7 @@ l'origine privata verificabile ed esporta una copia nella cartella FolderSync.
 Il trasporto previsto è KDD ↔ FolderSync ↔ Google Drive ↔ ChatGPT;
 la disponibilità della sincronizzazione non è attestata da questo pulsante.</p><p>""" +
         esc(latest_export()) +
-        """</p><button onclick='kddSend("/gpt/prepara","","text/plain")'>
+        """</p><p><a href="/gpt/grafici">Grafici delle evidenze originali del dossier (anche prima della proposta GPT)</a></p><button onclick='kddSend("/gpt/prepara","","text/plain")'>
 Prepara per Drive / FolderSync</button>
 <details><summary>Diagnostica locale (non trasporto operativo)</summary><p>
 La preparazione privata senza Drive è destinata a sviluppo e controprove.

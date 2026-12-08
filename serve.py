@@ -906,7 +906,8 @@ def with_controls(page: str, result: str = "") -> str:
         f"<input type='hidden' name='request_id' value='{secrets.token_hex(16)}'>"
         "<button type='submit'>Prepara dossier approfondito su richiesta</button>"
         "</form><p role='status'>" + dossier_info + "</p>"
-        "<p><a href='/dossier/stato'>Stato delle richieste dossier</a></p>"
+        "<p><a href='/dossier/stato'>Stato delle richieste dossier</a> · "
+        "<a href='/gpt/grafici'>Grafici delle evidenze originali</a></p>"
         "<p><a href='/monitor/autonomia'>Autonomia e segnalazioni</a></p><p><a href='/monitor/fonti'>Copertura e freschezza delle fonti</a></p>"
         "<p><a style='font-weight:700;color:#8aceff' href='/mercati/spot'>"
         "🌐 Seleziona coppia Kraken Spot · grafici 15m / 1H / 4H / 1D</a></p>"
@@ -1474,6 +1475,42 @@ Solo candele chiuse, niente valori inventati.</p>
             .replace("__INTRO__", html.escape(intro, quote=True)))
 
 
+def load_evidence_chart(snapshot, pair_key, timeframe, *, now=None, bundle=None):
+    """Read the exact immutable original (including outside scanner candidates)."""
+    from scripts import kdd_drive_exchange as exchange, kdd_bridge_g2 as bridge
+    if not re.fullmatch(r"[a-f0-9]{64}",snapshot) or not SPOT_KEY_RE.fullmatch(pair_key) or timeframe not in grafico_4h.TIMEFRAMES:
+        raise ValueError("Identita grafico evidenza")
+    bundle=exchange._find_origins({snapshot})[snapshot] if bundle is None else bundle
+    if bundle["packet_sha256"]!=snapshot:raise ValueError("Fotografia diversa")
+    now=now or dt.datetime.now(dt.timezone.utc)
+    bridge.read_context(bundle,now=now)
+    packet=bundle["packet"];label=grafico_4h.TIMEFRAMES[timeframe][1]
+    matches=[]
+    for row in packet["patrimonio"]["posizioni"]:
+        tech=row.get("analisi_4tf") or {}
+        if tech.get("pair_key")==pair_key:
+            f=tech.get("timeframe",{}).get(label,{})
+            if f.get("serie_ohlcv_chiuse"):matches.append((tech["coppia"],f))
+    for row in packet.get("opportunita_esterne_scanner",[]):
+        tech=row.get("analisi_candidato_4tf") or {}
+        if tech.get("pair_key")==pair_key:
+            f=tech.get("timeframe",{}).get(label,{}).get("evidenza_4tf",{})
+            if f.get("serie_ohlcv_chiuse"):matches.append((tech["coppia"],f))
+    if not matches or any(m!=matches[0] for m in matches):raise ValueError("Serie originale assente o ambigua")
+    pair,f=matches[0]
+    data={"pair":pair,"pair_key":pair_key,"token":pair.split("/")[0],"timeframe":label,
+          "interval_seconds":grafico_4h.TIMEFRAMES[timeframe][0]*60,
+          "candles":f["serie_ohlcv_chiuse"],"observed_utc":f["rilevazione_utc"],
+          "closed_at_utc":f["chiusura_utc"],"source":f["fonte"],"snapshot_id":snapshot,
+          "figure_version":(f.get("figure_candlestick") or {}).get("schema","kdd11-candle-v002")}
+    if "formazione_candlestick" in f:
+        data["formazione_candlestick"]=f["formazione_candlestick"]
+    grafico_4h.temporal_consistency(data,now=now)
+    page=grafico_4h.page_from_data(data,now=now)
+    link="/grafico/spot?pair="+urllib.parse.quote(pair_key,safe="")+"&tf="+timeframe
+    return page.replace("</body>","<p><a href='"+html.escape(link,quote=True)+"'>Acquisisci grafico aggiornato (nuova osservazione)</a></p></body>")
+
+
 def load_spot_chart(pair_key, timeframe, *, public_kraken=None, now=None):
     if timeframe not in grafico_4h.TIMEFRAMES:
         raise ValueError("Timeframe non valido")
@@ -1491,6 +1528,7 @@ def load_spot_chart(pair_key, timeframe, *, public_kraken=None, now=None):
             series["display_pair"] = shown + "/" + meta["quote"]
             series["display_token"] = shown
             series["source"] += " · Kraken usa " + meta["base"] + " per " + shown
+        series["modalita"]="AGGIORNATO"
         home = "http://127.0.0.1:8765/" if PORT != 8765 else "/"
         return grafico_4h.page_from_data(series, now=now, home_url=home)
     except (ValueError, TypeError, KeyError, IndexError) as exc:
@@ -1574,6 +1612,26 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_html(503, "<h1>Ponte Drive non disponibile</h1>"
                                    "<p>Il KDD Spot resta accessibile.</p>")
+            return
+        if url.path == "/gpt/grafici":
+            query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
+            if query and (set(query)!={"snapshot"} or len(query["snapshot"])!=1 or
+                          not re.fullmatch(r"[a-f0-9]{64}",query["snapshot"][0])):
+                self.send_html(400,"<h1>Identita fotografia non valida</h1>")
+                return
+            try:
+                from scripts import kdd_drive_exchange as exchange
+                self.send_html(200,exchange.evidence_archive_page(query["snapshot"][0] if query else None))
+            except Exception:
+                self.send_html(503,"<h1>Archivio originali non verificabile</h1><p><a href='/gpt'>Torna al dossier</a></p>")
+            return
+        if url.path=="/grafico/evidenza":
+            query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
+            if set(query)!={"snapshot","pair","tf"} or any(len(v)!=1 for v in query.values()):
+                self.send_html(400,"<h1>Identita grafico evidenza non valida</h1>")
+                return
+            try:self.send_html(200,load_evidence_chart(query["snapshot"][0],query["pair"][0],query["tf"][0]))
+            except Exception:self.send_html(503,"<h1>Serie originale non verificabile</h1><p><a href='/gpt'>Archivio GPT</a></p>")
             return
         if url.path in ("/mercati/spot", "/grafico/spot", "/analisi/spot"):
             query = urllib.parse.parse_qs(url.query, keep_blank_values=True)

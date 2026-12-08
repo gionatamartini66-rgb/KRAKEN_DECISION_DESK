@@ -1117,7 +1117,7 @@ def _real_dossier_producer(store, request_id, now):
         contract=cached_status.get("periodic_inputs_used")
         pinned={r["family"]:r for r in frozen["manifest"]["families"]}
         if (not isinstance(contract,dict) or
-                any(name not in ("market_catalog","fundamentals","network_defi","futures_account")
+                any(name not in ("market_catalog","fundamentals","network_defi","futures_account","portfolio_4tf","spot_book")
                     or not isinstance(row,dict) or name not in pinned
                     or row.get("observation_id")!=pinned[name].get("observation_id")
                     or row.get("sha256")!=pinned[name].get("sha256")
@@ -1154,8 +1154,17 @@ def _real_dossier_producer(store, request_id, now):
             options["asset_pairs"]=asset_pairs
         if futures_observation is not None:
             options["futures_account_observation"]=futures_observation
+        for family,kw in (("portfolio_4tf","periodic_frames"),("spot_book","periodic_books")):
+            item=inputs.get(family,{})
+            if item.get("stato")=="RECENTE" and isinstance(item.get("osservazione"),dict):
+                options[kw]=item["osservazione"]
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
+        for family in ("portfolio_4tf","spot_book"):
+            if quality.get("riusi_periodici",{}).get(family,0)>0:
+                used_roles[family]="EVIDENZE_PERIODICHE_RIVALIDATE"
+                used_families.add(family)
+                used_ids.append(inputs[family]["observation_id"])
         quality["observations_consumed"]=used_ids
         pinned={r["family"]:r for r in frozen["manifest"]["families"]}
         quality["periodic_inputs_used"]={name:{"observation_id":pinned[name]["observation_id"],

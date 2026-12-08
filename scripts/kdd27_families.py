@@ -346,6 +346,19 @@ def collect(store, family, now=None, *, overrides=None):
             meta=catalog.get(row.get("pair_key"))
             if meta and meta["pair"]==row.get("pair"):
                 roster[meta["pair_key"]]=meta
+        if family=="spot_book":
+            tokens={multi.canonical_base(row.get("token")) for row in deps["wallet_spot"]["wallet"].get("posizioni",[]) if isinstance(row,dict)}
+            tokens.update(multi.canonical_base(row.get("token")) for row in (scan or {}).get("payload",{}).get("shortlist",[]) if isinstance(row,dict))
+            observed,_=multi.assemble(cat,deps["market_catalog"]["tickers"],include_unvalued=True)
+            for token in tokens:
+                market=observed.get(token,{})
+                # Native observation is independent of an available USDC path.
+                for option in market.get("alternative",[]):
+                    key=option["pair_key"]
+                    if catalog.get(key,{}).get("pair")==option["pair"]:roster[key]=catalog[key]
+                for route in market.get("percorso_usdc_alternative",[]):
+                    for key,leg in zip(route["pair_keys"],route["mercati_sottostanti"]):
+                        if catalog.get(key,{}).get("pair")==leg:roster[key]=catalog[key]
         keys=sorted(roster)
         last=(store.get_cursor(family) or {}).get("last")
         pos=next((i+1 for i,k in enumerate(keys) if k==last),0)
