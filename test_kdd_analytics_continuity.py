@@ -108,3 +108,89 @@ class AnalyticsTests(unittest.TestCase):
         self.assertIsNone(r["lettura_per_asset"][0]["orientamento_4h_1d"])
         self.assertTrue(r["lettura_per_asset"][0]["contrari"])
         self.assertTrue(r["lettura_per_asset"][0]["lacune"])
+
+    def test_two_successive_archived_spot_pages_use_persisted_cursor(self):
+        import decision_desk as desk, sqlite3, zlib
+        from scripts import kdd27_families as fam
+        with tempfile.TemporaryDirectory() as d:
+            store=rt.Store(Path(d))
+            start=rt.instant()-dt.timedelta(minutes=3)
+            store.setup_families("A",start,enable=True)
+            pairs={KEY:{"wsname":PAIR,"status":"online","altname":KEY}}
+            ticks={KEY:{"a":["2"],"b":["2"],"c":["2"],"o":"2","v":["10","1000"]}}
+            for name,payload in (("wallet_spot",{"wallet":{"posizioni":[{"token":"NEW"}]}}),
+                                 ("market_catalog",{"pairs":pairs,"tickers":ticks})):
+                raw=rt.encode(payload);stamp=rt.iso(start);dig=rt.sha(raw)
+                with store.connection() as c:
+                    c.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
+                              (rt.sha(rt.encode(["fixture",name,stamp,dig])),"fixture",name,stamp,stamp,dig,
+                               sqlite3.Binary(zlib.compress(raw)),len(raw),"OSSERVATO"))
+            with store.connection() as c:c.execute("DELETE FROM jobs WHERE name!='spot_trades'")
+            called=[]
+            for n,ids in enumerate(([1,2,3],[3,4,5])):
+                at=start+dt.timedelta(seconds=10+n*10)
+                # Same overlap ID has identical economic contents and time.
+                def fetch(endpoint,**kw):
+                    self.assertEqual(endpoint,"Trades");called.append(kw.get("since"))
+                    return {KEY:[["2","3",str(start.timestamp()+i),"b" if i%2 else "s","m","",i] for i in ids],
+                            "last":str(1000+n)}
+                with store.connection() as c:c.execute("UPDATE jobs SET next_due_s=? WHERE name='spot_trades'",(int(at.timestamp()),))
+                with patch.object(desk,"NOW",return_value=at):
+                    res=store.run_due(lambda name,rid,due:fam.collect(store,name,at,
+                        overrides={"kraken":fetch,"max_calls":1}),at)
+                self.assertEqual(res[0]["status"],"RIUSCITO")
+            self.assertEqual(called,[None,"1000"])
+            self.assertEqual(store.get_cursor("spot_trades")["tape_cursors"][KEY]["cursor"],"1001")
+            h=rt.spot_history(PAIR,KEY,start,rt.instant(),root=Path(d))
+            self.assertEqual(len(h["provenienza"]),2)
+            self.assertEqual(h["segmenti"][0]["cvd_relativo"],{"n":5,"delta_base":"3","delta_quote":"6"})
+            self.assertEqual(h["lacune_tra_segmenti"],0)
+            from scripts import kdd_drive_exchange as ex
+            q={"storico":["1"],"da":[start.date().isoformat()],"a":[start.date().isoformat()],
+               "pair":[PAIR],"key":[KEY],"token":[""],"famiglia":["mercati"]}
+            page=ex.analytic_archive_page(q,now=rt.instant(),root=Path(d))
+            self.assertIn("SEGMENTI_ATTESTATI",page)
+            self.assertIn("1000",str(called))
+            self.assertIn("Nessun nuovo dato",page)
+            self.assertEqual(store.status()["dossiers"],{})
+            print("KDD102_SPOT_CONTINUITY",{"calls":called,"unique_fills":5,"archive_observations":2})
+
+    def test_uk_official_news_source_and_at_read_legacy(self):
+        import hashlib,json
+        raw=json.dumps({"results":[{"title":"UK announces new financial sanctions",
+          "link":"/government/news/uk-announces-new-financial-sanctions","public_timestamp":"2026-12-07T10:00:00Z"},
+          {"title":"Unrelated story","link":"/government/news/unrelated","public_timestamp":"2026-12-07T10:00:00Z"}]})
+        events=sources._uk_macro_news(raw,NOW)
+        self.assertEqual(len(events),1)
+        self.assertIsNone(events[0]["efficacia_confermata_utc"])
+        def empty(spec):return {"id":spec[0],"fonte":spec[1],"categoria":spec[2],"stato":"RINVIATO_BUDGET","eventi":[],"acquisito_utc":None}
+        legacy=[empty(x) for x in sources.MACRO_RELEASE_FEEDS]
+        self.assertEqual(len(sources._macro_release_read(legacy,NOW)),2)
+        uk=dict(empty(sources.UK_MACRO_RELEASE_FEED),stato="OSSERVATO",eventi=events,acquisito_utc=NOW.isoformat(),
+                sha256_feed_originale=hashlib.sha256(raw.encode()).hexdigest(),
+                stato_acquisizione="RISPOSTA_PUBBLICA_RICEVUTA_DAL_PRODUTTORE")
+        self.assertEqual(sources._macro_release_read(legacy+[uk],NOW)[-1]["stato_alla_lettura"],"OSSERVATO")
+        uk["eventi"][0]["fonte"]="https://example.test/government/news/uk-announces-new-financial-sanctions"
+        with self.assertRaises(ValueError):sources._macro_release_read(legacy+[uk],NOW)
+
+    def test_macro_periodic_uses_original_clock_and_source(self):
+        import dossier_trade as producer
+        import decision_desk as desk
+        name,url,_=desk.FEEDS[0]
+        link="https://www.federalreserve.gov/newsevents/pressreleases/monetary20261207a.htm"
+        acquired=NOW-dt.timedelta(minutes=10)
+        g={"fonte":producer.URL_GLOBAL,"aggiornato_sorgente_utc":acquired.timestamp(),
+           "capitalizzazione_totale_usd":1000,"volume_24h_usd":10,"var_capitalizzazione_24h_pct":1}
+        data={"global":g,"feed":[{"fonte":name,"link":link,"titolo":"FOMC statement",
+                 "data":(NOW-dt.timedelta(days=1)).isoformat()}],
+                 "fonti":[{"fonte":url,"stato":"OSSERVATO","osservato_utc":acquired.isoformat()}]}
+        ext,src,reused=producer.periodic_macro_context({"feed":[]},data,NOW)
+        self.assertTrue(reused)
+        self.assertIs(ext["coingecko_global"],g)
+        self.assertEqual(src["feed"][0]["link"],link)
+        bad=copy.deepcopy(data);bad["global"]["aggiornato_sorgente_utc"]=(NOW-dt.timedelta(hours=3)).timestamp()
+        bad["fonti"][0]["stato"]="NON_DISPONIBILE"
+        ext,src,reused=producer.periodic_macro_context({"feed":[]},bad,NOW)
+        self.assertFalse(reused)
+        self.assertEqual(ext,{})
+        self.assertEqual(src["feed"],[])

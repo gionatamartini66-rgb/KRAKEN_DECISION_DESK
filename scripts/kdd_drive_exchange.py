@@ -701,16 +701,55 @@ def evidence_archive_page(snapshot=None, *, now=None):
             "Orari e mercati originali restano distinti dai grafici aggiornati.</p>" + body + "</body></html>")
 
 
-def analytic_archive_page():
-    import decision_desk as desk
+def analytic_archive_page(query=None, *, now=None, root=None):
+    """Select a bounded past interval from the original public archive.
+    No dossier, proposal, Drive transfer, current wallet or acquisition needed.
+    """
     from scripts import kdd27_runtime as rt
-    raw=desk.load("dossier_multifonte.json",{}) or {}
-    history=rt.analytic_archive_for_dossier(raw,rt.instant())
+    import datetime as dt
+    from html import escape
+    q=query or {"storico":["1"]}
+    allowed={"storico","da","a","pair","key","token","famiglia"}
+    if set(q)-allowed or any(not isinstance(v,list) or len(v)!=1 for v in q.values()) or q.get("storico")!=["1"]:
+        raise ValueError("Parametri storico")
+    current=rt.instant(now)
+    def val(k,default=""):return q.get(k,[default])[0]
+    start=val("da");end=val("a")
+    pair=val("pair");key=val("key");token=val("token");family=val("famiglia","mercati")
+    form=("<form action='/gpt/grafici' method='get'><input type='hidden' name='storico' value='1'>"
+          "<p>Periodo UTC (fino a tre giorni, anche molto precedenti): "
+          "<label>Dal <input required type='date' name='da' value='"+escape(start,quote=True)+"'></label> "
+          "<label>Al <input required type='date' name='a' value='"+escape(end,quote=True)+"'></label></p>"
+          "<p><label>Famiglia <select name='famiglia'>"+''.join(
+              "<option value='"+f+"'"+(" selected" if family==f else "")+">"+label+"</option>"
+              for f,label in (("mercati","Spot / Futures"),("primary_events","Eventi primari"),("macro_context","Macro"),("network_defi","Rete / DeFi")))+
+          "</select></label></p><p><label>Coppia Spot nativa <input name='pair' placeholder='BTC/USD' value='"+escape(pair,quote=True)+"'></label> "
+          "<label>Chiave REST <input name='key' placeholder='XXBTZUSD' value='"+escape(key,quote=True)+"'></label></p>"
+          "<p><label>Asset Futures <input name='token' placeholder='BTC' value='"+escape(token,quote=True)+"'></label></p>"
+          "<button>Consulta originali storici</button></form>")
+    body=""
+    if start or end:
+        if not (re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",start) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}",end)):
+            raise ValueError("Date UTC")
+        lo=dt.datetime.combine(dt.date.fromisoformat(start),dt.time(),tzinfo=dt.timezone.utc)
+        hi=min(dt.datetime.combine(dt.date.fromisoformat(end)+dt.timedelta(days=1),dt.time(),tzinfo=dt.timezone.utc)-dt.timedelta(microseconds=1),current)
+        if not lo<hi or hi-lo>dt.timedelta(days=3):raise ValueError("Periodo non valido: massimo tre giorni")
+        if family=="mercati":
+            if bool(pair)!=bool(key) or (pair and not re.fullmatch(r"[A-Z0-9._-]{1,20}/[A-Z0-9._-]{1,20}",pair)) or (key and not re.fullmatch(r"[A-Za-z0-9_.-]{2,48}",key)) or (token and not re.fullmatch(r"[A-Z0-9._-]{1,20}",token)) or not (pair or token):
+                raise ValueError("Indicare coppia e chiave native, oppure asset Futures")
+            data=rt.analytic_archive_context([(pair,key)] if pair else [],[token] if token else [],hi,
+                                             root=root,since=lo,limit=500)
+        elif family in ("primary_events","macro_context","network_defi"):
+            obs=rt.read_analytic_history(family,lo,hi,root=root,limit=12)
+            data={"stato":"STORICO_NON_ATTESTA_FRESCHEZZA","famiglia":family,"osservazioni":obs,
+                  "limite":"Ultime 12 osservazioni del periodo; restringere le date per consultarne altre."}
+        else:raise ValueError("Famiglia non valida")
+        raw=json.dumps(data,ensure_ascii=False,indent=2)
+        if len(raw.encode())>8_000_000:body="<p>Risposta troppo ampia: restringere il periodo.</p>"
+        else:body="<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"+escape(raw)+"</pre>"
     return ("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
-            "<h1>Osservazioni storiche Spot e Futures</h1><p><a href='/gpt/grafici'>Archivio</a></p>"
-            "<p>Perimetro dell'ultimo dossier; nessuna nuova acquisizione e nessuna attestazione di freschezza.</p>"
-            "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"+
-            html.escape(json.dumps(history,ensure_ascii=False,indent=2))+"</pre>")
+            "<h1>Osservazioni storiche dell'archivio periodico</h1><p><a href='/gpt/grafici'>Archivio</a></p>"
+            "<p>Nessun nuovo dato, dossier o proposta necessari. I periodi sono UTC; le evidenze storiche non certificano la freschezza.</p>"+form+body)
 
 def find_origin(proposal):
     """Origin is private KDD evidence, never part of FolderSync transport."""

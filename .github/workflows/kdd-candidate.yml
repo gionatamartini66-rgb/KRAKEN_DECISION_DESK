@@ -20,6 +20,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: PR 99/102 consumer exact sources (candidate only, not installation)
+        if: github.event.pull_request.number == 99 || github.event.pull_request.number == 102
+        run: |
+          git archive --format=zip --prefix=sorgenti/ --output="$RUNNER_TEMP/kdd-candidate-consumer-sources.zip" HEAD -- \
+            costi_spot.py grafico_4h.py kdd_candles.py kdd_capital_flow.py \
+            kdd_economic_sources.py kdd_economics.py kdd_futures_economics.py kdd_futures_flow.py \
+            kdd_network_defi.py kdd_project_catalog.json kraken_futures_readonly.py mercati_spot.py piano_gpt.py \
+            scripts/kdd_bridge_g2.py scripts/kdd_drive_connector.py scripts/kdd_drive_index.py \
+            scripts/kdd_gpt_drive_retriever.py scripts/kdd_wallet_packet_g0.py
+      - name: Preserve candidate consumer source snapshot
+        if: github.event.pull_request.number == 99 || github.event.pull_request.number == 102
+        uses: actions/upload-artifact@v4
+        with:
+          name: kdd${{ github.event.pull_request.number }}-consumer-sources
+          path: ${{ runner.temp }}/kdd-candidate-consumer-sources.zip
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Core KDD regressions
         run: python -B -m unittest -q test_decision_desk
       - name: KDD-27 first tranche deterministic scheduler / dossier / crash / telemetry
@@ -56,23 +74,6 @@ jobs:
         run: python -B scripts/test_kdd_aggiorna.py
       - name: Authentic public primary-source smoke (never private wallet)
         run: PYTHONPATH=. python -B -u scripts/kdd_primary_live_smoke.py
-      - name: PR 99 consumer exact sources (candidate only, not installation)
-        if: github.event.pull_request.number == 99
-        run: |
-          git archive --format=zip --prefix=sorgenti/ --output="$RUNNER_TEMP/kdd99-consumer-sources.zip" HEAD -- \
-            costi_spot.py grafico_4h.py kdd_candles.py kdd_capital_flow.py \
-            kdd_economic_sources.py kdd_economics.py kdd_futures_economics.py kdd_futures_flow.py \
-            kdd_network_defi.py kdd_project_catalog.json kraken_futures_readonly.py mercati_spot.py piano_gpt.py \
-            scripts/kdd_bridge_g2.py scripts/kdd_drive_connector.py scripts/kdd_drive_index.py \
-            scripts/kdd_gpt_drive_retriever.py scripts/kdd_wallet_packet_g0.py
-      - name: Preserve candidate consumer source snapshot
-        if: github.event.pull_request.number == 99
-        uses: actions/upload-artifact@v4
-        with:
-          name: kdd99-consumer-sources
-          path: ${{ runner.temp }}/kdd99-consumer-sources.zip
-          retention-days: 7
-          if-no-files-found: error
 
   r5-historical-reference:
     runs-on: ubuntu-latest

@@ -1557,7 +1557,7 @@ def macro_primary_context(primary, published_feed, now):
     previous_titles=published_feed.get("fonti_ufficiali") or []
     duplicate_links=len({row.get("url") for row in previous_titles
                          if isinstance(row,dict) and row.get("url") in urls})
-    geo=[v for v in facts if v.get("tipo")=="UE_COMUNICATO_SANZIONI"]
+    geo=[v for v in facts if v.get("tipo") in ("UE_COMUNICATO_SANZIONI","UK_COMUNICATO_SANZIONI")]
     monetary=[v for v in facts if v.get("tipo")=="FED_COMUNICATO_MONETARIO"]
     monetary+= [v for v in facts if v.get("tipo") in (
         "ECB_DEPOSIT_RATE","ECB_MAIN_REFI_RATE","EA_HICP","EA_M3_GROWTH","US_FEDFUNDS","US_FED_ASSETS","US_TREASURY_10Y","US_CPI_NSA")]

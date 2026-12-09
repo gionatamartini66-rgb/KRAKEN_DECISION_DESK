@@ -1257,6 +1257,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
             "mercati_futures_alla_lettura": futures_markets,
             "partecipazione_futures_multicontratto":kdd_futures_flow.participation_context(futures_markets),
             "flussi_spot_patrimonio_alla_lettura":spot_holdings,
+            **({"provenienza_economica_periodica":wallet.periodic_economic_provenance(multifonte["provenienza_economica_periodica"],moment)} if isinstance(multifonte,dict) and "provenienza_economica_periodica" in multifonte else {}),
             **({"storico_analitico":wallet.historic_analytics(multifonte["storico_analitico"],rows,pkt.get("opportunita_esterne_scanner") or [],moment)} if isinstance(multifonte,dict) and "storico_analitico" in multifonte else {}),
             "rete_defi_alla_lettura": network_at_read,
             "circolazione_capitale_vs_spot": capital_market_context(

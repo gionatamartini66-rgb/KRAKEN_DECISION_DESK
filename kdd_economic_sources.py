@@ -50,6 +50,36 @@ MACRO_RELEASE_FEEDS=(
     ("EU_COUNCIL_RSS","https://www.consilium.europa.eu/en/rss/pressreleases.ashx",
      "PROVVEDIMENTI_GEOPOLITICI_UE"),
 )
+UK_MACRO_RELEASE_FEED=("UK_SANCTIONS_NEWS",
+    "https://www.gov.uk/api/search.json?filter_content_store_document_type=news_story&q=sanctions&order=-public_timestamp&count=10",
+    "PROVVEDIMENTI_GEOPOLITICI_UK")
+
+def _uk_sanctions_title(title):
+    low=title.lower()
+    return ("sanction" in low and any(w in low for w in
+        ("target","impos","announce","restrict","lift","remove","extend","designat","regime","package","round","trade","financial","export")))
+
+def _uk_macro_news(raw,now):
+    try:
+        x=json.loads(raw);rows=x["results"]
+        if not isinstance(rows,list) or len(rows)>10:return None
+        seen=set();out=[]
+        for r in rows:
+            title=r["title"];path=r["link"];published=_time(r["public_timestamp"])
+            if (not isinstance(title,str) or not _uk_sanctions_title(title)
+                    or not isinstance(path,str) or not re.fullmatch(r"/government/news/[a-z0-9-]+",path)
+                    or not published or published>now+dt.timedelta(minutes=2)
+                    or now-published>dt.timedelta(days=45) or path in seen):continue
+            seen.add(path)
+            out.append({"tipo":"UK_COMUNICATO_SANZIONI","categoria":UK_MACRO_RELEASE_FEED[2],
+                "titolo":title[:260],"fonte":"https://www.gov.uk"+path,"pubblicato_utc":_iso(published),
+                "aggiornato_fonte_utc":None,"precisione_pubblicazione":"PUBLIC_TIMESTAMP_GOVUK",
+                "efficacia_confermata_utc":None,"efficacia_programmata_utc":None,
+                "stato_fatto":"PUBBLICAZIONE_UFFICIALE","impatto_mercato":"NON_ATTESTATO",
+                "limite":"Data public_timestamp del catalogo GOV.UK; titolo non dimostra efficacia, destinatari o effetti."})
+        return sorted(out,key=lambda r:(r["pubblicato_utc"],r["fonte"]),reverse=True)[:MAX_MACRO_RELEASE_ITEMS]
+    except (ValueError,TypeError,KeyError,AttributeError):return None
+
 MAX_MACRO_RELEASE_ITEMS=5
 
 MAX_SAMPLES = 96
@@ -730,10 +760,11 @@ def _macro_official_rss(raw, spec, now):
 
 def _macro_release_read(raw,now):
     """Source and publication integrity at every packet/bridge reread."""
-    if not isinstance(raw,list) or len(raw)!=len(MACRO_RELEASE_FEEDS):
+    if not isinstance(raw,list) or len(raw) not in (len(MACRO_RELEASE_FEEDS),len(MACRO_RELEASE_FEEDS)+1):
         raise ValueError("Macro releases source list")
+    specs=MACRO_RELEASE_FEEDS+((UK_MACRO_RELEASE_FEED,) if len(raw)>len(MACRO_RELEASE_FEEDS) else ())
     out=[]
-    for row,spec in zip(raw,MACRO_RELEASE_FEEDS):
+    for row,spec in zip(raw,specs):
         key,url,category=spec
         if (not isinstance(row,dict) or row.get("id")!=key or
                 row.get("fonte")!=url or row.get("categoria")!=category):
@@ -774,7 +805,7 @@ def _macro_release_read(raw,now):
                         or published>now+dt.timedelta(minutes=2)
                         or e.get("categoria")!=category
                         or e.get("tipo")!=("FED_COMUNICATO_MONETARIO"
-                            if key=="FED_MONETARY_RSS" else "UE_COMUNICATO_SANZIONI")
+                            if key=="FED_MONETARY_RSS" else "UK_COMUNICATO_SANZIONI" if key=="UK_SANCTIONS_NEWS" else "UE_COMUNICATO_SANZIONI")
                         or e.get("stato_fatto")!="PUBBLICAZIONE_UFFICIALE"
                         or e.get("impatto_mercato")!="NON_ATTESTATO"
                         or e.get("efficacia_confermata_utc") is not None
@@ -796,6 +827,12 @@ def _macro_release_read(raw,now):
                                 "minutes of the federal open market committee",
                                 "discount rate meetings"))):
                         raise ValueError("Fed press attribution")
+                elif key=="UK_SANCTIONS_NEWS":
+                    if (parsed.hostname!="www.gov.uk" or not re.fullmatch(r"/government/news/[a-z0-9-]+",parsed.path)
+                            or e.get("precisione_pubblicazione")!="PUBLIC_TIMESTAMP_GOVUK"
+                            or e.get("aggiornato_fonte_utc") is not None
+                            or not _uk_sanctions_title(e["titolo"])):
+                        raise ValueError("UK sanctions attribution")
                 else:
                     m=re.fullmatch(
                         r"/en/press/press-releases/([0-9]{4})/([0-9]{2})/([0-9]{2})/[a-z0-9-]+/",
@@ -2141,7 +2178,8 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
                 "limite":"Documento aggiornato; non prova rilascio, circolazione o vendita"})
     # Two first-party Statuspage endpoints, one public GET per real refresh.
     # Do not invent a listing event from AssetPairs alone.
-    cycle=KRAKEN_STATUS_FEEDS+FINANCIAL_FEEDS+MACRO_RELEASE_FEEDS
+    macro_specs=MACRO_RELEASE_FEEDS+((UK_MACRO_RELEASE_FEED,) if analytics_extended else ())
+    cycle=KRAKEN_STATUS_FEEDS+FINANCIAL_FEEDS+macro_specs
     status_names=[feed[0] for feed in cycle]
     status_cursor=(_eligible_cursor(cursors,"prossima_fonte_esterna",status_names)
                    or _eligible_cursor(cursors,"prossimo_kraken_status",status_names))
@@ -2266,7 +2304,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
     old_macro_releases={x.get("id"):x for x in old.get("eventi_macro_ufficiali",[])
                         if isinstance(x,dict)}
     macro_releases=[]
-    for feed in MACRO_RELEASE_FEEDS:
+    for feed in macro_specs:
         fid,url,category=feed
         previous=old_macro_releases.get(fid)
         result={"id":fid,"fonte":url,"categoria":category,
@@ -2276,7 +2314,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
             used+=1
             macro_digest={}
             raw,error=_fetch(fetch,url,json_data=False,digest_out=macro_digest)
-            events=_macro_official_rss(raw,feed,now) if not error else None
+            events=(_uk_macro_news(raw,now) if fid=="UK_SANCTIONS_NEWS" else _macro_official_rss(raw,feed,now)) if not error else None
             if events is not None:
                 result.update(stato="OSSERVATO" if events else "NESSUN_EVENTO_PERTINENTE_NEL_CAMPIONE",
                               eventi=events,acquisito_utc=_iso(now),

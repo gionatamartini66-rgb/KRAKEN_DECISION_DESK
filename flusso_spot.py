@@ -142,16 +142,28 @@ def _ids(rows):
 
 
 def fetch(pair, pair_key, now=None, chiusura_15m_utc=None, *, fetcher=None,
-          aliases=(), max_pages=1, retain_tape=False):
+          aliases=(), max_pages=1, retain_tape=False, since_cursor=None):
     """Recent sample plus bounded forward pages, joined only by exact IDs.
     An incomplete backfill never replaces the original recent sample.
     """
     try:
         get=fetcher or desk.kraken
-        result=get('Trades',pair=pair_key,count=MAX_ROWS)
+        params={"pair":pair_key,"count":MAX_ROWS}
+        if since_cursor is not None:
+            if not isinstance(since_cursor,str) or not since_cursor.isdecimal() or len(since_cursor)>30:
+                raise ValueError("Cursore Trades non valido")
+            params["since"]=since_cursor
+        result=get('Trades',**params)
+        if since_cursor is not None and (not str(result.get("last","")).isdecimal()
+                or int(result["last"])<int(since_cursor)):
+            raise ValueError("Cursore Trades retrogrado")
         observed=desk.NOW().timestamp() if now is None else now
         trades=_market_trades(result,pair_key,aliases)
         outcome=analyze(trades,observed,pair,chiusura_15m_utc=chiusura_15m_utc)
+        if since_cursor is not None and len(trades)==MAX_ROWS:
+            outcome.update(stato="PAGINA_STORICA_DA_CURSORE",finestra_4h_completa=False,
+                finestra_15m_completa=False,delta_4h=None,delta_15m=None,profilo_volumi_4h=None,
+                candela_15m_chiusa={"stato":"NON_COPERTA"})
         if trades and all(len(r)>=7 for r in trades):_ids(trades)
         pages=1
         coverage="CAMPIONE_RECENTE"
@@ -205,6 +217,7 @@ def fetch(pair, pair_key, now=None, chiusura_15m_utc=None, *, fetcher=None,
         if retain_tape and trades:
             try:
                 outcome["pair_key"]=pair_key
+                outcome["cursore_richiesto"]=since_cursor
                 outcome["tape"] = execution_tape(trades,pair,pair_key,result.get("last"),observed)
             except (ValueError,TypeError,KeyError,ArithmeticError):
                 outcome["tape_stato"]="IDENTITA_O_CONTINUITA_NON_ATTESTATA"

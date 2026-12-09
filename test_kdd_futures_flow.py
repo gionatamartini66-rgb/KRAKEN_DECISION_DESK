@@ -592,6 +592,18 @@ class FuturesFlowTests(unittest.TestCase):
         self.assertTrue(reused["riuso_periodico"])
         self.assertEqual(reused["richieste"],0)
         self.assertEqual(calls,[])
+        partial=copy.deepcopy(source)
+        partial["righe"][1]["approfondimento"]["metriche"].pop("cvd")
+        calls.clear()
+        out=flow.collect_markets(tokens[1:],periodic=partial,request=request,clock=lambda:now)
+        self.assertEqual(out["richieste"],1)
+        self.assertEqual(len(calls),1)
+        self.assertIn("/cvd?",calls[0])
+        # A missing contract must not force another 20 deep calls.
+        calls.clear()
+        incomplete=flow.collect_markets(tokens[1:]+["UNKNOWN"],periodic=source,request=request,clock=lambda:now)
+        self.assertLessEqual(incomplete["richieste"],2)
+        self.assertTrue(incomplete["riuso_periodico"])
         history=flow.historical_markets([
             {"osservato_utc":now.isoformat(),"payload":source,"observation_id":"a"*64},
             {"osservato_utc":now.isoformat(),"payload":source,"observation_id":"b"*64}],tokens,now)

@@ -1615,10 +1615,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/gpt/grafici":
             query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
-            if query=={"storico":["1"]}:
+            if query.get("storico")==["1"]:
                 try:
                     from scripts import kdd_drive_exchange as exchange
-                    self.send_html(200,exchange.analytic_archive_page())
+                    self.send_html(200,exchange.analytic_archive_page(query))
+                except ValueError:self.send_html(400,"<h1>Parametri storico non validi</h1><p><a href='/gpt/grafici?storico=1'>Riprova</a></p>")
                 except Exception:self.send_html(503,"<h1>Archivio analitico non verificabile</h1><p><a href='/gpt/grafici'>Archivio</a></p>")
                 return
             if query and (set(query)!={"snapshot"} or len(query["snapshot"])!=1 or

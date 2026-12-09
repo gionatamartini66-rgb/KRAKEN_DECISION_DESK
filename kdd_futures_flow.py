@@ -509,10 +509,14 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
         result["richieste"]+=1
         return _read(endpoint,request)
     reused_rows=None
+    compatible={}
     if isinstance(periodic,dict) and not include_catalog:
         checked=markets_at_read(periodic,targets,_moment(clock()))
         indexed={r["token"]:r for r in checked.get("righe",[]) if r.get("contratto")}
         originals={r["token"]:r for r in periodic.get("righe",[]) if isinstance(r,dict) and r.get("token")}
+        compatible=indexed
+        if catalog_observation is None:
+            catalog_observation=periodic.get("catalog_observation")
         if all(t in indexed and indexed[t].get("ticker",{}).get("stato")=="OSSERVATO"
                and _fresh(_date(indexed[t]["catalogo_utc"]),_moment(clock())) for t in targets):
             reused_rows=indexed
@@ -541,37 +545,44 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
             if not isinstance(catalogue.get("instruments"),list) or not isinstance(tickers.get("tickers"),list):
                 raise ValueError("catalogo o ticker assenti")
         except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
-            result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
-            return result
-        from kdd_futures_economics import contract_catalog
-        result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time,acquired_ticker=tick_received)
-        if include_catalog:
-            result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
-            result["catalog_riusato"]=reused
-        eligible={}
-        for raw in catalogue["instruments"]:
-            try:
-                row=_contract(raw)
-                eligible.setdefault(row["token"],[]).append(row)
-            except (ValueError,TypeError,AttributeError,ArithmeticError):
-                continue
-        if include_catalog:
-            targets.extend(t for t in sorted(eligible) if t not in targets)
-        for token in targets:
-            matches=eligible.get(token,[])
-            row={"token":token,"stato":"CONTRATTO_NON_TROVATO" if not matches else "IDENTITA_AMBIGUA"}
-            if len(matches)==1:
-                contract=matches[0];symbol=contract["strumento"]
-                if sum(isinstance(r,dict) and r.get("symbol")==symbol for r in catalogue["instruments"])==1:
-                    row.update(stato="CATALOGO_OSSERVATO",contratto=contract,catalogo_utc=_stamp(cat_time))
-                    tt=[t for t in tickers["tickers"] if isinstance(t,dict) and t.get("symbol")==symbol]
-                    try:
-                        if len(tt)!=1:raise ValueError("ticker non univoco")
-                        row["ticker"]=_ticker_multi(tt[0],contract,tick_time,_moment(clock()))
-                    except (ValueError,TypeError,KeyError,ArithmeticError):
-                        row["ticker"]={"stato":"NON_VERIFICATO"}
-                    row["approfondimento"]={"stato":"RINVIATO_BUDGET"}
-            result["righe"].append(row)
+            fallback={t:r for t,r in compatible.items() if _fresh(_date(r["catalogo_utc"]),_moment(clock()))}
+            if not fallback:
+                result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
+                return result
+            result["righe"]=[dict(fallback[t],approfondimento={"stato":"RINVIATO_BUDGET"}) if t in fallback
+                             else {"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
+            result["riuso_periodico"]=True
+            reused_rows=fallback
+        if reused_rows is None:
+            from kdd_futures_economics import contract_catalog
+            result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time,acquired_ticker=tick_received)
+            if include_catalog:
+                result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
+                result["catalog_riusato"]=reused
+            eligible={}
+            for raw in catalogue["instruments"]:
+                try:
+                    row=_contract(raw)
+                    eligible.setdefault(row["token"],[]).append(row)
+                except (ValueError,TypeError,AttributeError,ArithmeticError):
+                    continue
+            if include_catalog:
+                targets.extend(t for t in sorted(eligible) if t not in targets)
+            for token in targets:
+                matches=eligible.get(token,[])
+                row={"token":token,"stato":"CONTRATTO_NON_TROVATO" if not matches else "IDENTITA_AMBIGUA"}
+                if len(matches)==1:
+                    contract=matches[0];symbol=contract["strumento"]
+                    if sum(isinstance(r,dict) and r.get("symbol")==symbol for r in catalogue["instruments"])==1:
+                        row.update(stato="CATALOGO_OSSERVATO",contratto=contract,catalogo_utc=_stamp(cat_time))
+                        tt=[t for t in tickers["tickers"] if isinstance(t,dict) and t.get("symbol")==symbol]
+                        try:
+                            if len(tt)!=1:raise ValueError("ticker non univoco")
+                            row["ticker"]=_ticker_multi(tt[0],contract,tick_time,_moment(clock()))
+                        except (ValueError,TypeError,KeyError,ArithmeticError):
+                            row["ticker"]={"stato":"NON_VERIFICATO"}
+                        row["approfondimento"]={"stato":"RINVIATO_BUDGET"}
+                result["righe"].append(row)
     valid=[r for r in result["righe"] if r.get("contratto")]
     others=[r for r in valid if r["token"]!="BTC"]
     cursor=previous.get("ultimo_approfondito") if isinstance(previous,dict) else None
@@ -586,11 +597,13 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
         symbol=row["contratto"]["strumento"]
         deep={"stato":"CAMPIONATO","strumento":symbol,"metriche":{}}
         row["approfondimento"]=deep
-        prior_deep=(reused_rows or {}).get(row["token"],{}).get("approfondimento") or {}
+        prior=(reused_rows or compatible).get(row["token"],{})
+        prior_deep=prior.get("approfondimento",{}) if prior.get("contratto")==row["contratto"] else {}
         for metric in METRICS:
             prior_metric=(prior_deep.get("metriche") or {}).get(metric,{})
             if prior_metric.get("stato")=="OSSERVATO" and prior_metric.get("fine_utc")==_stamp(dt.datetime.fromtimestamp(end,UTC)):
                 deep["metriche"][metric]=prior_metric
+                result["riuso_periodico"]=True
                 continue
             url=CHARTS+symbol+"/"+metric+"?"+urllib.parse.urlencode(
                 {"since":end-86400,"to":end,"interval":3600})
@@ -603,6 +616,7 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
                 deep["metriche"][metric]={"stato":"NON_DISPONIBILE","fonte":url}
         if (prior_deep.get("esecuzioni") or {}).get("stato")=="CAMPIONE_RECENTE":
             deep["esecuzioni"]=prior_deep["esecuzioni"]
+            result["riuso_periodico"]=True
             continue
         try:
             raw=call("history?symbol="+symbol)

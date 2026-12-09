@@ -56,7 +56,7 @@ class UpdateTests(unittest.TestCase):
             # unittest exit 5 for an empty fake module is a real STOP, not
             # an acceptable placeholder in this packaging fixture.
             for name in ('test_kdd_economic_sources.py',
-                         'test_kdd_futures_flow.py', 'test_kdd_network_defi.py'):
+                         'test_kdd_futures_flow.py', 'test_kdd_network_defi.py', 'test_kdd_analytics_continuity.py'):
                 (directory / name).write_text(
                     'import pathlib, unittest\n'
                     'class PackageProbe(unittest.TestCase):\n'
@@ -465,7 +465,7 @@ class UpdateTests(unittest.TestCase):
         import subprocess
         expected=('test_decision_desk','test_kdd_candles','test_kdd_economics',
                   'test_kdd_economic_sources','test_kdd_futures_flow',
-                  'test_kdd_network_defi')
+                  'test_kdd_network_defi','test_kdd_analytics_continuity')
         observed=[]
         def bounded(args, *, cwd, timeout=120):
             selected=[part for part in args if part in expected]
@@ -596,7 +596,7 @@ class UpdateTests(unittest.TestCase):
         clock = {'seconds': 0.0}
         modules = ('test_decision_desk', 'test_kdd_candles', 'test_kdd_economics',
                    'test_kdd_economic_sources', 'test_kdd_futures_flow',
-                   'test_kdd_network_defi')
+                   'test_kdd_network_defi', 'test_kdd_analytics_continuity')
         observed = []
         def synthetic_command(args, *, cwd, timeout=120):
             module = next((m for m in modules if m in args), None)
@@ -621,12 +621,12 @@ class UpdateTests(unittest.TestCase):
         before = [x for x in observed if x[0] == 'preflight']
         after = [x for x in observed if x[0] == 'postflight']
         self.assertEqual([x[1] for x in before], [x[1] for x in after])
-        self.assertEqual(len(before), 12, 'six core + five packet + R5 mandatory checks')
+        self.assertEqual(len(before), 13, 'seven core + five packet + R5 mandatory checks')
         self.assertEqual(measurements['test_decision_desk'], 138)
         self.assertEqual(before[0][2], 210)
         self.assertGreater(after[0][2], 180)
         self.assertLessEqual(after[0][2], 300)
-        self.assertTrue(all(x[2] == 120 for x in after[6:]))
+        self.assertTrue(all(x[2] == 120 for x in after[7:]))
         self.assertIn('138', capture.getvalue())
         self.assertIn('180', capture.getvalue())
         self.assertNotIn('DO_NOT_PRINT_PRIVATE_VALUES', capture.getvalue())
@@ -744,7 +744,7 @@ class UpdateTests(unittest.TestCase):
         clock = {'time': 0.0}
         core = ('test_decision_desk', 'test_kdd_candles',
                 'test_kdd_economics', 'test_kdd_economic_sources',
-                'test_kdd_futures_flow', 'test_kdd_network_defi')
+                'test_kdd_futures_flow', 'test_kdd_network_defi', 'test_kdd_analytics_continuity')
         calls = []
         def synthetic_run(args, *, cwd, timeout=120):
             module = next((m for m in core if m in args), None)
@@ -763,9 +763,9 @@ class UpdateTests(unittest.TestCase):
              patch.object(kdd, 'command', side_effect=synthetic_run), \
              contextlib.redirect_stdout(out):
             durations = kdd.isolated_test(self.root, phase='preflight')
-        self.assertEqual([m for m, _ in calls[:6]], list(core))
-        self.assertEqual([t for _, t in calls[:6]], [210] + [150] * 5)
-        self.assertEqual([t for _, t in calls[6:]], [120] * 6)
+        self.assertEqual([m for m, _ in calls[:7]], list(core))
+        self.assertEqual([t for _, t in calls[:7]], [210] + [150] * 6)
+        self.assertEqual([t for _, t in calls[7:]], [120] * 6)
         self.assertEqual(durations['test_decision_desk'], 175.0)
         self.assertEqual(kdd.postflight_budget(durations['test_decision_desk']), 300)
         self.assertNotIn('PRIVATE_KDD_BALANCE', out.getvalue())
@@ -1065,12 +1065,12 @@ print('ISOLATION_SENTINELS_AND_DESCENDANT_OK')
         self.assertEqual(len(seen), 2)
         pre, post = list(seen.values())
         self.assertEqual([a for a, _ in pre], [a for a, _ in post])
-        self.assertEqual(len(pre), 12)
+        self.assertEqual(len(pre), 13)
         self.assertEqual(pre[0][1], 210)
-        self.assertTrue(all(t == 120 for _, t in pre[6:] + post[6:]))
+        self.assertTrue(all(t == 120 for _, t in pre[7:] + post[7:]))
         self.assertTrue(all(not p.exists() for p in seen))
         self.assertEqual(inventory(), before)
-        print('ISOLATION_AUTHENTIC_BOTH_FLIGHTS_PASS: 12+12 suites, sentinels unchanged')
+        print('ISOLATION_AUTHENTIC_BOTH_FLIGHTS_PASS: 13+13 suites, sentinels unchanged')
 
     def test_isolation_workspace_removed_on_timeout(self):
         import subprocess

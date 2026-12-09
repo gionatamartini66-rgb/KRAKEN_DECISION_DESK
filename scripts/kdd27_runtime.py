@@ -115,16 +115,18 @@ def futures_history(tokens, since, until, *, root=None):
         read_analytic_history("futures_public",since,until,root=root),tokens,until)
 
 
-def analytic_archive_context(pairs,tokens,until,*,root=None,intervals=None):
+def analytic_archive_context(pairs,tokens,until,*,root=None,intervals=None,since=None,limit=48):
     """Bounded historical consultation from the original archive; never current evidence.
     One scan per family, no refresh, no proposal prerequisite.
     """
     import flusso_spot,kdd_futures_flow
-    until=instant(until);since=until-dt.timedelta(days=3);limit=48
+    until=instant(until);since=instant(since) if since is not None else until-dt.timedelta(days=3)
+    if not since<until or until-since>dt.timedelta(days=3) or type(limit) is not int or not 1<=limit<=500:
+        raise ValueError("Periodo storico massimo 72 ore per consultazione; selezionare un periodo precedente")
     pairs=sorted(set((pair,key) for pair,key in pairs if isinstance(pair,str) and pair.count("/")==1 and isinstance(key,str) and key))[:204]
     tokens=sorted(set(t for t in tokens if isinstance(t,str)))[:204]
-    obs=read_analytic_history("spot_trades",since,until,root=root,limit=limit)
-    futures=read_analytic_history("futures_public",since,until,root=root,limit=limit)
+    obs=read_analytic_history("spot_trades",since,until,root=root,limit=limit) if pairs else []
+    futures=read_analytic_history("futures_public",since,until,root=root,limit=limit) if tokens else []
     samples={k:[] for k in pairs}
     provenance={k:[] for k in pairs}
     for o in obs:
@@ -139,7 +141,7 @@ def analytic_archive_context(pairs,tokens,until,*,root=None,intervals=None):
             "da_utc":iso(since),"fino_utc":iso(until),"limite_osservazioni_per_famiglia":limit,
             "n_spot":len(obs),"n_futures":len(futures),"spot":spot,"futures":future,
             "provenienza_futures":[{k:o[k] for k in ("observation_id","sha256","osservato_utc")} for o in futures],
-            "limite":"Ultime 48 osservazioni per famiglia entro 72h; non copertura universale. Sintesi produttore da originali SQLite verificati; non attestazione indipendente del consumer."}
+            "limite":f"Ultime {limit} osservazioni per famiglia nel periodo scelto (massimo 72h); non copertura universale. Sintesi produttore da originali SQLite verificati; non attestazione indipendente del consumer."}
 
 
 def analytic_archive_for_dossier(dossier,until,*,root=None):
@@ -1218,7 +1220,7 @@ def _real_dossier_producer(store, request_id, now):
         contract=cached_status.get("periodic_inputs_used")
         pinned={r["family"]:r for r in frozen["manifest"]["families"]}
         if (not isinstance(contract,dict) or
-                any(name not in ("market_catalog","fundamentals","network_defi","futures_account","portfolio_4tf","spot_book","spot_trades","futures_public")
+                any(name not in ("market_catalog","fundamentals","network_defi","futures_account","portfolio_4tf","spot_book","spot_trades","futures_public","primary_events","macro_context")
                     or not isinstance(row,dict) or name not in pinned
                     or row.get("observation_id")!=pinned[name].get("observation_id")
                     or row.get("sha256")!=pinned[name].get("sha256")
@@ -1255,13 +1257,13 @@ def _real_dossier_producer(store, request_id, now):
             options["asset_pairs"]=asset_pairs
         if futures_observation is not None:
             options["futures_account_observation"]=futures_observation
-        for family,kw in (("portfolio_4tf","periodic_frames"),("spot_book","periodic_books"),("spot_trades","periodic_spot"),("futures_public","periodic_futures")):
+        for family,kw in (("portfolio_4tf","periodic_frames"),("spot_book","periodic_books"),("spot_trades","periodic_spot"),("futures_public","periodic_futures"),("primary_events","periodic_primary"),("macro_context","periodic_macro")):
             item=inputs.get(family,{})
             if item.get("stato")=="RECENTE" and isinstance(item.get("osservazione"),dict):
                 options[kw]=item["osservazione"]
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
-        for family in ("portfolio_4tf","spot_book","spot_trades","futures_public"):
+        for family in ("portfolio_4tf","spot_book","spot_trades","futures_public","primary_events","macro_context"):
             if quality.get("riusi_periodici",{}).get(family,0)>0:
                 used_roles[family]="EVIDENZE_PERIODICHE_RIVALIDATE"
                 used_families.add(family)
@@ -1275,6 +1277,11 @@ def _real_dossier_producer(store, request_id, now):
         dossier=desk.load("dossier_multifonte.json",{})
         if not isinstance(dossier,dict) or not dossier.get("kraken_istantanea_utc"):
             raise ValueError("DOSSIER_NON_PRODOTTO")
+        used_economics={k:dict(v,osservato_utc=pinned[k]["osservato_utc"]) for k,v in quality["periodic_inputs_used"].items()
+                        if k in ("primary_events","macro_context")}
+        if used_economics:
+            dossier["provenienza_economica_periodica"]=used_economics
+            desk.save("dossier_multifonte.json",dossier)
         try:
             history=analytic_archive_for_dossier(
                 dossier,instant(dt.datetime.fromisoformat(frozen["manifest"]["produced_at"])),root=store.root)

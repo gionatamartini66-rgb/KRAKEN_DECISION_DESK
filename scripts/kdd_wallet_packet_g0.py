@@ -1405,6 +1405,17 @@ def spot_flow_evidence(flow, pair, now, pair_key=None):
     return spot
 
 
+def periodic_economic_provenance(raw,now):
+    if not isinstance(raw,dict) or not set(raw)<={"primary_events","macro_context"}:
+        raise PacketError("Provenienza economica periodica")
+    for name,row in raw.items():
+        if (not isinstance(row,dict) or row.get("role")!="EVIDENZE_PERIODICHE_RIVALIDATE"
+                or any(not re.fullmatch(r"[a-f0-9]{64}",str(row.get(k,""))) for k in ("observation_id","sha256"))
+                or when(row["osservato_utc"],name)>now+dt.timedelta(minutes=2)):
+            raise PacketError("Identita economica periodica")
+    return raw
+
+
 def historic_analytics(raw,positions,shortlist,now):
     def _history_time(v):return when(v,"storico analitico")
     if raw is None:return None
@@ -1673,6 +1684,7 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
         spot_holdings.append(row)
     return {"stato": "EVIDENZE_CON_LIMITI",
             **({"capacita_analitiche_v2":True} if dossier.get("capacita_analitiche_v2") is True else {}),
+            **({"provenienza_economica_periodica":periodic_economic_provenance(dossier["provenienza_economica_periodica"],now)} if "provenienza_economica_periodica" in dossier else {}),
             **({"storico_analitico":historic_analytics(dossier["storico_analitico"],positions,shortlist,now)} if "storico_analitico" in dossier else {}),
             "flussi_spot_patrimonio":spot_holdings,
             "benchmark_copertura": {"fonte": "Binance Spot pubblico", **bn_time,

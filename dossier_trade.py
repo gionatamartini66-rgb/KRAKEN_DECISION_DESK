@@ -756,7 +756,7 @@ def finanziamento_150_book(source, portfolio, *, saldo_recente, kraken_client=No
 
 
 def economic_evidence(source, wallet, four, candidates, now, *,
-                      asset_pairs=None, previous=None, requested=None):
+                      asset_pairs=None, previous=None, requested=None, periodic_primary=None):
     """Patrimonio dinamico: catalogo Kraken reale, progetti curati o ricerca incrociata.
 
     The previous dossier is a dated, local public-evidence cache, never a
@@ -1239,24 +1239,38 @@ def economic_evidence(source, wallet, four, candidates, now, *,
     # The primary-source follow-up belongs to the same economic dossier and
     # uses the same verified identity roster, prior public cache and refresh.
     import kdd_economic_sources as primary
-    monitoring = primary.collect(
-        now, items, prior.get("monitor_fonti"),
-        lambda url: desk.request(url, timeout=10),
-        # CoinGecko HTTP 429 stops only requests to CoinGecko. Official
-        # schedules, repository documents and the Solana RPC have their own
-        # independent bounded budget: suppressing them would turn a single
-        # aggregator outage into loss of ALL primary tokenomics evidence.
-        network_allowed=_PRIMARY_REAL_REFRESH.get(),
-        skipped_reason="FUORI_REFRESH",
-        asset_pairs=asset_pairs,
-        rpc_fetch=onchain._http,collect_project_issues=True,analytics_extended=True,
-        collect_kraken_status=_PRIMARY_REAL_REFRESH.get())
+    monitoring=None
+    reused_primary=False
+    if isinstance(periodic_primary,dict):
+        try:
+            checked=primary.at_read(periodic_primary,items,now)
+            # Do not rewind the rotation already advanced by a dossier.
+            old_stamp=econ.stamp((prior.get("monitor_fonti") or {}).get("acquisito_utc"))
+            new_stamp=econ.stamp(checked["acquisito_utc"])
+            if new_stamp and dt.timedelta(0)<=now-new_stamp<=dt.timedelta(days=1) and (not old_stamp or new_stamp>=old_stamp):
+                monitoring=periodic_primary
+                reused_primary=True
+        except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):pass
+    if monitoring is None:
+        monitoring = primary.collect(
+            now, items, prior.get("monitor_fonti"),
+            lambda url: desk.request(url, timeout=10),
+            # CoinGecko HTTP 429 stops only requests to CoinGecko. Official
+            # schedules, repository documents and the Solana RPC have their own
+            # independent bounded budget: suppressing them would turn a single
+            # aggregator outage into loss of ALL primary tokenomics evidence.
+            network_allowed=_PRIMARY_REAL_REFRESH.get(),
+            skipped_reason="FUORI_REFRESH",
+            asset_pairs=asset_pairs,
+            rpc_fetch=onchain._http,collect_project_issues=True,analytics_extended=True,
+            collect_kraken_status=_PRIMARY_REAL_REFRESH.get())
     btc = next((r for r in four_rows if isinstance(r, dict) and r.get("token") == "BTC"), {})
     return {"schema": econ.VERSION, "acquisito_utc": now.isoformat(timespec="seconds"),
             "posizioni": items["posizioni"], "candidati": items["candidati"],
             "richiesti": items["richiesti"],
             "macro": econ.macro(source.get("feed"), now),
             "monitor_fonti": monitoring,
+            **({"riuso_primary_events":True} if reused_primary else {}),
             "regime": econ.regime(btc, (source.get("coingecko_global") or {}), now),
             "fonti_economiche": econ.sources_matrix(),
             "identita_dinamiche": dynamic_cache,
@@ -1289,8 +1303,48 @@ def economic_evidence(source, wallet, four, candidates, now, *,
             "richieste_effettuate": discovery_calls+batch_calls+cg_calls+release_calls,
             "limite": "Risoluzione pubblica incrociata, non prova chain/contract, unlock, acquisti o ordini"}
 
+def periodic_macro_context(source,periodic_macro,now):
+    """Reuse only independently dated, compatible periodic global/feed data."""
+    external={}
+    macro_reused=False
+    if isinstance(periodic_macro,dict):
+        # Use the actual provider clock, never the outer archive receipt.
+        g=periodic_macro.get("global")
+        try:
+            t=dt.datetime.fromtimestamp(g["aggiornato_sorgente_utc"],dt.timezone.utc)
+            if (g["fonte"]==URL_GLOBAL and dt.timedelta(0)<=now-t<=dt.timedelta(hours=2)
+                    and all(type(g[k]) in (int,float) and math.isfinite(g[k]) for k in ("capitalizzazione_totale_usd","volume_24h_usd","var_capitalizzazione_24h_pct"))
+                    and 0<g["volume_24h_usd"]<=10*g["capitalizzazione_totale_usd"]):
+                external["coingecko_global"]=g;macro_reused=True
+        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):pass
+        # The snapshot feed can be more recent. Preserve its entries and add
+        # only validated, non-duplicate dated official entries from the archive.
+        import kdd_economics as econ_macro
+        old_feed=periodic_macro.get("feed",[])
+        validated_sources={}
+        for f in periodic_macro.get("fonti",[]):
+            if not isinstance(f,dict) or f.get("stato")!="OSSERVATO":continue
+            t=econ_macro.stamp(f.get("osservato_utc"))
+            if t and dt.timedelta(0)<=now-t<=dt.timedelta(days=1):
+                validated_sources[f.get("fonte")]=t
+        names={name:url for name,url,_ in desk.FEEDS if url in validated_sources}
+        valid=econ_macro.macro([r for r in old_feed if isinstance(r,dict)
+                 and r.get("fonte") in names
+                 and econ_macro.stamp(r.get("data")) is not None
+                 and econ_macro.stamp(r["data"])<=validated_sources[names[r["fonte"]]]+dt.timedelta(minutes=2)],now).get("fonti_ufficiali",[])
+        current=list(source.get("feed") or [])
+        known={x.get("link") or x.get("url") for x in current if isinstance(x,dict)}
+        additions=[]
+        for row in valid:
+            if row["stato"]=="VERIFICATO" and row["url"] not in known:
+                additions.append({"fonte":row["fonte"],"titolo":row["titolo"],"link":row["url"],"data":row["pubblicato_utc"]})
+                known.add(row["url"])
+        if additions and len(current)<12:
+            source=dict(source,feed=(current+additions)[:12]);macro_reused=True
+    return external,source,macro_reused
+
 def collect(source=None, *, asset_pairs=None, portfolio_override=None,
-            previous_dossier_override=None, futures_account_observation=None, periodic_frames=None, periodic_books=None, periodic_spot=None, periodic_futures=None):
+            previous_dossier_override=None, futures_account_observation=None, periodic_frames=None, periodic_books=None, periodic_spot=None, periodic_futures=None, periodic_primary=None, periodic_macro=None):
     """Prepara il dossier sullo snapshot appena acquisito, senza iniziare un'analisi GPT."""
     now=desk.NOW()
     if source is None:
@@ -1408,9 +1462,10 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             row["flusso_spot_kraken"]={
                 "stato":"NON_DISPONIBILE",
                 "motivo":"Coppia candidata non riconciliata con AssetPairs"}
-    external={}
-    try: external["coingecko_global"]=global_context()
-    except Exception as exc: external["coingecko_global"]={"errore":type(exc).__name__+": "+str(exc)[:80]}
+    external,source,macro_reused=periodic_macro_context(source,periodic_macro,now)
+    if "coingecko_global" not in external:
+        try: external["coingecko_global"]=global_context()
+        except Exception as exc: external["coingecko_global"]={"errore":type(exc).__name__+": "+str(exc)[:80]}
     # Same D1/D2 validation as dashboard, applied to this actual wallet read.
     # A market snapshot time is not proof of wallet identity or freshness.
     portafoglio = (portfolio_override if portfolio_override is not None
@@ -1462,7 +1517,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
     requested=(config.get("analisi_asset_richiesti") if isinstance(config,dict) else None)
     economic = economic_evidence(source, portafoglio, analisi_patrimonio, candidates, now,
                                  asset_pairs=asset_pairs, previous=previous_economic,
-                                 requested=requested)
+                                 requested=requested,periodic_primary=periodic_primary)
     # Global market data is obtained independently and may be unavailable.
     import kdd_economics as econ
     btc = next((r for r in (analisi_patrimonio.get("posizioni") or [])
@@ -1514,7 +1569,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         "flussi_spot_patrimonio":spot_portfolio,
         "profondita_book_pubblica":finanziamento_book,
         "capacita_analitiche_v2":True,
-        "riusi_periodici":{"futures_public":int(bool((derivatives.get("mercati") or {}).get("riuso_periodico"))),"portfolio_4tf":cand_4tf.get("riusi_chiusure",0)+analisi_patrimonio.get("riusi_chiusure",0)+sum(x.get("conteggio_candele_scope")=="CAMPIONE_ARCHIVIATO" for x in quattro_ore.values()),"spot_book":finanziamento_book.get("riusi_periodici",0),"spot_trades":sum((r.get("flusso_spot_kraken") or {}).get("acquisizione_trades")=="RIUSO_PERIODICO" for r in candidates)+sum((r.get("flusso") or {}).get("acquisizione_trades")=="RIUSO_PERIODICO" and r.get("stato")!="RIUSO_CANDIDATO" for r in spot_portfolio.get("righe",[]))},
+        "riusi_periodici":{"primary_events":int(bool(economic.get("riuso_primary_events"))),"macro_context":int(macro_reused),"futures_public":int(bool((derivatives.get("mercati") or {}).get("riuso_periodico"))),"portfolio_4tf":cand_4tf.get("riusi_chiusure",0)+analisi_patrimonio.get("riusi_chiusure",0)+sum(x.get("conteggio_candele_scope")=="CAMPIONE_ARCHIVIATO" for x in quattro_ore.values()),"spot_book":finanziamento_book.get("riusi_periodici",0),"spot_trades":sum((r.get("flusso_spot_kraken") or {}).get("acquisizione_trades")=="RIUSO_PERIODICO" for r in candidates)+sum((r.get("flusso") or {}).get("acquisizione_trades")=="RIUSO_PERIODICO" and r.get("stato")!="RIUSO_CANDIDATO" for r in spot_portfolio.get("righe",[]))},
         "ricerca_setup":source.get("ricerca_setup",{}),
         "approfondimento_candidati_4tf":{
             "fonte":cand_4tf["fonte"],"richieste_ohlc":cand_4tf["richieste_ohlc"],
