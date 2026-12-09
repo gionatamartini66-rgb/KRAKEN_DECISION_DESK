@@ -375,7 +375,7 @@ def collect(store, family, now=None, *, overrides=None):
                 if family=="spot_trades":
                     outcome=flusso_spot.fetch(row["pair"],key,now=None,
                         fetcher=count,aliases=flusso_spot.catalog_aliases(cat,key,row["pair"]),
-                        max_pages=1)
+                        max_pages=1,retain_tape=True)
                 else:
                     raw=count("Depth",pair=key,count=10)
                     import costi_spot
@@ -497,7 +497,7 @@ def collect(store, family, now=None, *, overrides=None):
         result=kdd_economic_sources.collect(
            now,items,previous,http,network_allowed=True,
            asset_pairs=deps["market_catalog"]["pairs"],
-           rpc_fetch=overrides.get("rpc_fetch"),collect_project_issues=True,
+           rpc_fetch=overrides.get("rpc_fetch"),collect_project_issues=True,analytics_extended=True,
            collect_kraken_status=True)
         count.calls=result.get("richieste_pubbliche",0)
         cursor=result.get("cursori")
@@ -516,7 +516,7 @@ def collect(store, family, now=None, *, overrides=None):
         candidates=[{"token":r.get("token"),"coppia_analisi":r.get("coppia_analisi")} for r in economic.get("candidati",[])]
         result=kdd_network_defi.collect(
             now,owned,candidates,fetch=overrides.get("onchain_fetch"),
-            economics=economic,previous=prior,defi_extended=True)
+            economics=economic,previous=prior,defi_extended="v002")
         if not (any(isinstance(row,dict) and row.get("stato")=="OSSERVATO"
                    for row in (result.get("fonti") or {}).values()) or
                 any(r.get("stato")=="OSSERVATO" for r in (result.get("asset_reti") or {}).get("fonti_native",{}).values()) or

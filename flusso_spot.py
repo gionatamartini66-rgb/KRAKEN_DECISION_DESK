@@ -5,6 +5,7 @@ derivati, tutti gli exchange, ordini a book, né previsione di direzione.
 """
 import datetime as dt
 import math
+from decimal import Decimal, InvalidOperation
 import decision_desk as desk
 
 FULL_SECONDS=4*3600
@@ -141,7 +142,7 @@ def _ids(rows):
 
 
 def fetch(pair, pair_key, now=None, chiusura_15m_utc=None, *, fetcher=None,
-          aliases=(), max_pages=1):
+          aliases=(), max_pages=1, retain_tape=False):
     """Recent sample plus bounded forward pages, joined only by exact IDs.
     An incomplete backfill never replaces the original recent sample.
     """
@@ -188,7 +189,7 @@ def fetch(pair, pair_key, now=None, chiusura_15m_utc=None, *, fetcher=None,
                         if (expanded.get("finestra_4h_completa") or
                                 expanded.get("finestra_15m_completa") or
                                 expanded.get("candela_15m_chiusa",{}).get("stato")=="COMPLETA"):
-                            outcome=expanded;coverage="PAGINE_CONTIGUE"
+                            outcome=expanded;coverage="PAGINE_CONTIGUE";trades=merged
                         break
                     nxt=int(page["last"])
                     if nxt<=since:raise ValueError("cursore non progressivo")
@@ -201,6 +202,12 @@ def fetch(pair, pair_key, now=None, chiusura_15m_utc=None, *, fetcher=None,
         outcome["acquisizione_trades"]=coverage
         if coverage=="PAGINE_CONTIGUE":
             outcome["nota"]="Delta da pagine contigue con ID Kraken verificati; non CVD globale o previsione."
+        if retain_tape and trades:
+            try:
+                outcome["pair_key"]=pair_key
+                outcome["tape"] = execution_tape(trades,pair,pair_key,result.get("last"),observed)
+            except (ValueError,TypeError,KeyError,ArithmeticError):
+                outcome["tape_stato"]="IDENTITA_O_CONTINUITA_NON_ATTESTATA"
         return outcome
     except Exception as exc:
         return {'stato':'NON_DISPONIBILE','coppia':pair,
@@ -219,7 +226,7 @@ def catalog_aliases(asset_pairs, pair_key, pair):
     return ()
 
 
-def portfolio_context(positions, candidates, *, asset_pairs, previous=None, fetcher=None, pause=None):
+def portfolio_context(positions, candidates, *, asset_pairs, previous=None, fetcher=None, pause=None, periodic=None):
     """Same native market as 4TF; reuse candidate requests, rotate three new holdings."""
     import serve
     out={"righe":[],"nuovi_mercati_massimi":3,"richieste_trades":0,"ultimo_approfondito":None}
@@ -247,10 +254,40 @@ def portfolio_context(positions, candidates, *, asset_pairs, previous=None, fetc
     for row,pos in (eligible[start:]+eligible[:start])[:3]:
         meta=catalog[row["pair_key"]]
         close=(pos.get("timeframe",{}).get("15m") or {}).get("chiusura_utc")
-        flow=fetch(row["coppia"],row["pair_key"],chiusura_15m_utc=close,
-                   aliases=(meta["altname"],) if meta["altname"] else (),max_pages=3,fetcher=fetcher)
+        flow=fetch_or_reuse(row["coppia"],row["pair_key"],periodic=periodic,chiusura_15m_utc=close,
+                   aliases=(meta["altname"],) if meta["altname"] else (),max_pages=3,fetcher=fetcher,retain_tape=True)
         row.update(stato="CAMPIONATO",flusso=flow)
         out["richieste_trades"]+=flow.get("richieste_trades",1)
         out["ultimo_approfondito"]=row["token"]
         if pause:pause(.35)
     return out
+
+
+def execution_tape(rows,pair,pair_key,cursor,observed):
+    from scripts.kdd_wallet_packet_g0 import spot_execution_tape
+    return spot_execution_tape(rows,pair,pair_key,cursor,observed)
+
+
+def continuity(samples,pair,pair_key,*,intervals=()):
+    from scripts.kdd_wallet_packet_g0 import spot_continuity
+    return spot_continuity(samples,pair,pair_key,intervals=intervals)
+
+
+def fetch_or_reuse(pair,pair_key,*,periodic=None,now=None,chiusura_15m_utc=None,**kwargs):
+    moment=desk.NOW().timestamp() if now is None else now
+    for sample in (periodic or {}).get("coppie",[]):
+        if sample.get("pair_key")!=pair_key or sample.get("coppia")!=pair:continue
+        try:
+            tape=sample["tape"];observed=float(Decimal(tape["osservato_epoch"]))
+            if not 0<=moment-observed<=MAX_LAG_SECONDS:continue
+            if continuity([sample],pair,pair_key)["stato"]!="SEGMENTI_ATTESTATI":continue
+            trades=[[p,q,t,side,"","",i] for i,t,p,q,side in tape["rows"]]
+            result=analyze(trades,observed,pair,chiusura_15m_utc,max_rows=3*MAX_ROWS)
+            # If the existing sample does not cover the requested interval,
+            # retain the usual bounded backfill rather than claiming coverage.
+            if not result.get("finestra_4h_completa"):continue
+            if chiusura_15m_utc and result.get("candela_15m_chiusa",{}).get("stato")!="COMPLETA":continue
+            return dict(result,pair_key=pair_key,tape=tape,osservato_utc=tape["osservato_utc"],
+                        richieste_trades=0,acquisizione_trades="RIUSO_PERIODICO")
+        except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):continue
+    return fetch(pair,pair_key,now=now,chiusura_15m_utc=chiusura_15m_utc,**kwargs)

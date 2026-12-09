@@ -690,7 +690,7 @@ def capital_market_context(network, wallet_rows, spot_readings):
     return out
 
 
-def spot_flow_at_read(spot, moment, market_recent):
+def spot_flow_at_read(spot, moment, market_recent, pair_key=None):
     spot=spot if isinstance(spot,dict) else {}
     flow_current=market_recent and spot.get("stato")=="DISPONIBILE"
     short_current=market_recent and (spot.get("delta_15m_mobile") or {}).get("stato")=="DISPONIBILE"
@@ -702,7 +702,7 @@ def spot_flow_at_read(spot, moment, market_recent):
         short_current=short_current and -120<=age<=900
         closed_current=closed_current and -120<=age<=900
     else:flow_current=short_current=closed_current=False
-    return {
+    out = {
                 "coppia":spot.get("coppia"),"osservato_utc":obsflow,"unita":spot.get("unita"),
                 "stato":"DISPONIBILE" if flow_current else
                         "PARZIALE_15M" if short_current or closed_current else
@@ -714,6 +714,13 @@ def spot_flow_at_read(spot, moment, market_recent):
                 "acquisizione_trades":spot.get("acquisizione_trades"),
                 "richieste_trades":spot.get("richieste_trades"),
                 "limite":"Trades pubblici della singola coppia, non CVD storico"}
+    if spot.get("tape") and spot.get("pair_key"):
+        if pair_key!=spot["pair_key"]:raise BridgeError("Tape Spot da altra coppia nativa")
+        recalc=wallet.spot_continuity([spot],spot.get("coppia"),spot["pair_key"])
+        if recalc!=spot.get("sequenza_esecuzioni") or recalc["stato"]!="SEGMENTI_ATTESTATI":
+            raise BridgeError("Sequenza Spot non coerente")
+        out["sequenza_esecuzioni"]=dict(recalc,tipo="STORICO_NON_ATTESTA_FRESCHEZZA")
+    return out
 
 
 def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
@@ -852,7 +859,7 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                         "NON_ACQUISITO" if not costs else "SCADUTO_O_NON_VERIFICATO",
                 "righe":cost_rows,
                 "limite":"Fee ipotetiche e book campionato, nessuna esecuzione"},
-            "flusso_spot":spot_flow_at_read(spot,moment,market_recent),
+            "flusso_spot":spot_flow_at_read(spot,moment,market_recent,tech_key or origin_key),
             "fondamentali":{
                 "stato":"DISPONIBILE" if fund_current else
                         "NON_ACQUISITO" if not fundamentals else "SCADUTO_O_NON_VERIFICATO",
@@ -1204,11 +1211,33 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                     and observed.get("coppia")==tech.get("coppia") and tech.get("coppia")
                     and observed.get("pair_key")==tech.get("pair_key") and tech.get("pair_key")):
                 base.update(coppia=tech["coppia"],pair_key=tech["pair_key"],stato=observed.get("stato"),
-                            flusso=spot_flow_at_read(observed.get("flusso"),moment,market_status["stato"]=="RECENTE"))
+                            flusso=spot_flow_at_read(observed.get("flusso"),moment,market_status["stato"]=="RECENTE",tech["pair_key"]))
         spot_holdings.append(base)
     scanner_read=scanner_candidates_at_read(
         pkt.get("opportunita_esterne_scanner") or [],snapshot=snap,moment=moment,
         multifonte=multifonte)
+    if isinstance(economic_read,dict) and isinstance(multifonte,dict) and (
+            multifonte.get("capacita_analitiche_v2") is True or "storico_analitico" in multifonte or any((r.get("flusso") or {}).get("sequenza_esecuzioni") for r in spot_holdings)):
+        participation=kdd_futures_flow.participation_context(futures_markets)
+        by_token={r["token"]:r for r in participation["contratti_con_oi_cvd_4h"]}
+        assets=[]
+        def fundamentals(token,group):
+            return next((r.get("fondamentali",{}).get("stato") for r in economic_read.get(group,[]) if r.get("token")==token),None)
+        for r,obs,flow in zip(rows,observations,spot_holdings):
+            tf=r.get("analisi_4tf") or {}
+            trends={k:(v.get("figure_candlestick") or {}).get("trend_precedente") for k,v in (tf.get("timeframe") or {}).items()
+                    if obs["timeframe_ricalcolati"].get(k)=="AGGIORNATO"}
+            assets.append({"token":r.get("token"),"coppia":tf.get("coppia"),"scope":"PATRIMONIO",
+                "trend":trends,"spot":flow.get("flusso"),"futures":by_token.get(r.get("token")),
+                "fondamentali":fundamentals(r.get("token"),"posizioni")})
+        for r in scanner_read:
+            trends={k:((v.get("evidenza_4tf") or {}).get("figure_candlestick") or {}).get("trend_precedente")
+                    for k,v in r["quattro_tf"]["timeframe"].items() if v.get("stato")=="AGGIORNATO"}
+            assets.append({"token":r["token"],"coppia":r["coppia_analisi"],"scope":"CANDIDATO",
+                "trend":trends,"spot":r["evidenze_complementari"]["flusso_spot"],
+                "futures":by_token.get(r["token"]),"fondamentali":fundamentals(r["token"],"candidati")})
+        macro=economic_read.get("contesto_macro_primario") or {}
+        economic_read["regime_motivato"]=kdd_economics.regime_integrato(economic_read.get("regime"),macro,moment,asset_evidence=assets)
     book_read=stato_book_150_alla_lettura(pkt,moment,
         mercato_stato=market_status["stato"],saldo_stato=bal_status["stato"])
     result = {"schema": "kdd_gpt_read_context_v001", "snapshot_id": digest(pkt),
@@ -1228,6 +1257,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
             "mercati_futures_alla_lettura": futures_markets,
             "partecipazione_futures_multicontratto":kdd_futures_flow.participation_context(futures_markets),
             "flussi_spot_patrimonio_alla_lettura":spot_holdings,
+            **({"storico_analitico":wallet.historic_analytics(multifonte["storico_analitico"],rows,pkt.get("opportunita_esterne_scanner") or [],moment)} if isinstance(multifonte,dict) and "storico_analitico" in multifonte else {}),
             "rete_defi_alla_lettura": network_at_read,
             "circolazione_capitale_vs_spot": capital_market_context(
                 network_at_read, rows, observations),

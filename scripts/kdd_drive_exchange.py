@@ -657,12 +657,16 @@ def evidence_archive_page(snapshot=None, *, now=None):
     links = []
     if snapshot is not None:
         bundle = _find_origins({snapshot})[snapshot]
-        bridge.read_context(bundle, now=now)
+        read=bridge.read_context(bundle, now=now)
         links = evidence_chart_links(bundle)
         body = ("<p>Snapshot originale " + esc(snapshot) + " · preparato " +
                 esc(bundle["preparato_utc"]) + "</p><p>" +
                 (" · ".join(links) if links else "Nessuna serie originale 4TF conservata in questa fotografia.") +
                 "</p><p><a href='/gpt/grafici'>Altre fotografie originali</a></p>")
+        for label,key in (("Serie Spot/Futures storiche","storico_analitico"),("Regime, fondamentali, macro, eventi","evidenze_economiche_alla_lettura"),
+                          ("Flussi Spot","flussi_spot_patrimonio_alla_lettura"),("Futures","mercati_futures_alla_lettura"),("Rete e DeFi","rete_defi_alla_lettura")):
+            if read.get(key) is not None:
+                body+="<details><summary>"+esc(label)+"</summary><pre style='white-space:pre-wrap'>"+esc(json.dumps(read[key],ensure_ascii=False,indent=2))+"</pre></details>"
     else:
         entries = {}
         if bridge._path_present(bridge.PRIVATE_ROOT / bridge.OUTBOX):
@@ -692,9 +696,21 @@ def evidence_archive_page(snapshot=None, *, now=None):
             "a{color:#7dd3fc}li{margin:12px 0}</style></head><body>"
             "<p><a href='/'>KDD</a> · <a href='/gpt'>Dossier e proposte GPT</a></p>"
             "<h1>Grafici delle evidenze originali del dossier</h1>"
+            "<p><a href='/gpt/grafici?storico=1'>Consulta osservazioni Spot/Futures dell'archivio periodico (senza refresh)</a></p>"
             "<p>Fotografie locali immutabili; nessuna nuova acquisizione, nessuna proposta richiesta. "
             "Orari e mercati originali restano distinti dai grafici aggiornati.</p>" + body + "</body></html>")
 
+
+def analytic_archive_page():
+    import decision_desk as desk
+    from scripts import kdd27_runtime as rt
+    raw=desk.load("dossier_multifonte.json",{}) or {}
+    history=rt.analytic_archive_for_dossier(raw,rt.instant())
+    return ("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
+            "<h1>Osservazioni storiche Spot e Futures</h1><p><a href='/gpt/grafici'>Archivio</a></p>"
+            "<p>Perimetro dell'ultimo dossier; nessuna nuova acquisizione e nessuna attestazione di freschezza.</p>"
+            "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"+
+            html.escape(json.dumps(history,ensure_ascii=False,indent=2))+"</pre>")
 
 def find_origin(proposal):
     """Origin is private KDD evidence, never part of FolderSync transport."""

@@ -100,8 +100,9 @@ def _http(url, payload=None):
     with urllib.request.urlopen(request, timeout=9) as response:
         if response.geturl() != url:
             raise ValueError("public source redirect rejected")
-        raw = response.read(MAX_RESPONSE+1)
-    if len(raw) > MAX_RESPONSE:
+        limit=3_000_000 if payload is None and url in {"https://api.llama.fi/protocol/"+d["slug"] for d in _protocol_descriptors().values()} else MAX_RESPONSE
+        raw = response.read(limit+1)
+    if len(raw) > limit:
         raise ValueError("response exceeds bound")
     return json.loads(raw.decode("utf-8"))
 
@@ -827,7 +828,8 @@ def collect(now, positions, candidates, *, fetch=None, economics=None, previous=
             economics, old, fetch or _http)
         if defi_extended:
             original["contesto_defi"]=defi_collect(_now(now),original["asset_reti"],
-                previous.get("contesto_defi") if isinstance(previous,dict) else None,fetch or _http)
+                previous.get("contesto_defi") if isinstance(previous,dict) else None,fetch or _http,
+                version=2 if defi_extended=="v002" else 1)
     return original
 
 
@@ -888,6 +890,7 @@ def _read_assets(raw, owned, candidates, economic, now, *, historical_economics=
 # Use validated project identity, not symbol matching. A chain aggregate is
 # never attributed to a holder or to a protocol token's cash flow.
 DEFI_SCHEMA = "kdd-defi-context-v001"
+DEFI_SCHEMA_V2 = "kdd-defi-context-v002"
 DEFI_CHAINS = {"ethereum":("Ethereum","eth"),"bsc":("BSC","bsc"),
                "near":("Near","near"),"solana":("Solana","solana"),
                "sui":("Sui","sui"),"avalanche":("Avalanche","avax")}
@@ -899,8 +902,30 @@ DEFI_LIMIT = ("Dati aggregati USD; TVL varia anche per prezzo, fees sono incassi
               "revenue non equivale a ricavo del tokenholder. Pool campionati, non profondita eseguibile.")
 
 
-def _defi_targets(rows):
+def _protocol_descriptors():
+    import kdd_economics
+    out={}
+    for token,row in kdd_economics._CURATED.items():
+        d=row.get("defi_protocol")
+        if not isinstance(d,dict):continue
+        if (not re.fullmatch(r"[a-z0-9.-]{1,80}",str(d.get("slug","")))
+                or not re.fullmatch(r"[a-z0-9.-]{1,80}",str(d.get("response_slug","")))
+                or not isinstance(d.get("id"),str)
+                or d.get("gecko_id") not in (row["id"],None)
+                or not isinstance(d.get("url"),str) or not d["url"].startswith("https://")
+                or not isinstance(d.get("chains"),list) or any(c not in DEFI_CHAINS for c in d["chains"])
+                or not isinstance(d.get("metrics"),list)
+                or not set(d["metrics"])<={"fees","revenue","tvl","dex","pools"}):continue
+        pool=d.get("pool")
+        if "pools" in d["metrics"] and (not isinstance(pool,list) or len(pool)!=2
+                or pool[0] not in DEFI_CHAINS or not _contract_address(pool[0],pool[1])):continue
+        out[row["id"]]=d
+    return out
+
+
+def _defi_targets(rows,version=1):
     chains=set();protocols=set()
+    descriptors=_protocol_descriptors() if version==2 else {}
     for family in ("posizioni","candidati"):
         for r in rows.get(family,[]):
             if not isinstance(r,dict):continue
@@ -908,12 +933,34 @@ def _defi_targets(rows):
             native=NATIVE_IDS.get(project)
             if native and native[0]==r.get("token") and native[1] in DEFI_CHAINS:
                 chains.add(native[1])
-            if project in DEFI_PROTOCOLS:
+            if version==1 and project in DEFI_PROTOCOLS:
                 protocols.add(project);chains.add(DEFI_PROTOCOLS[project][1])
+            elif version==2 and project in descriptors:
+                protocols.add(project);chains.update(descriptors[project]["chains"])
+            if version==2:
+                chains.update(c for c in r.get("reti_possibili",[]) if c in DEFI_CHAINS)
     return sorted(chains),sorted(protocols)
 
 
-def _defi_url(target, metric):
+def _metric_targets(rows,version):
+    chains,protocols=_defi_targets(rows,version)
+    chain_metrics=("tvl","fees","revenue","dex","pools","bridge") if version==1 else ("tvl","fees","revenue","dex","pools","bridge_in","bridge_out")
+    descriptors=_protocol_descriptors() if version==2 else {}
+    return ([(c,m) for c in chains for m in chain_metrics]+
+            [(p,"protocol_"+m) for p in protocols for m in
+             (("fees","revenue") if version==1 else descriptors[p]["metrics"])])
+
+
+def _defi_url(target, metric,version=1):
+    if version==2 and metric.startswith("protocol_"):
+        d=_protocol_descriptors()[target];slug=d["slug"]
+        if metric=="protocol_tvl":return "https://api.llama.fi/protocol/"+slug
+        if metric=="protocol_dex":return "https://api.llama.fi/summary/dexs/"+slug+"?"+DEFI_QUERY
+        if metric=="protocol_pools":
+            chain,address=d["pool"]
+            return "https://api.geckoterminal.com/api/v2/networks/"+DEFI_CHAINS[chain][1]+"/tokens/"+address+"/pools?page=1"
+        typ="dailyFees" if metric=="protocol_fees" else "dailyRevenue"
+        return "https://api.llama.fi/summary/fees/"+slug+"?dataType="+typ+"&"+DEFI_QUERY
     if metric in ("protocol_fees","protocol_revenue"):
         slug,_=DEFI_PROTOCOLS[target]
         typ="dailyFees" if metric=="protocol_fees" else "dailyRevenue"
@@ -923,6 +970,8 @@ def _defi_url(target, metric):
     if metric=="dex":return "https://api.llama.fi/overview/dexs/"+name+"?"+DEFI_QUERY
     if metric=="pools":return "https://api.geckoterminal.com/api/v2/networks/"+network+"/pools?page=1"
     if metric=="bridge":return "https://bridges.llama.fi/bridgevolume/"+name
+    if metric in ("bridge_in","bridge_out"):
+        return "https://api.llama.fi/overview/bridges/"+name+"?dataType="+("dailyIncomingVolume" if metric=="bridge_in" else "dailyOutgoingVolume")+"&"+DEFI_QUERY
     if metric in ("fees","revenue"):
         typ="dailyFees" if metric=="fees" else "dailyRevenue"
         return "https://api.llama.fi/overview/fees/"+name+"?"+DEFI_QUERY+"&dataType="+typ
@@ -950,10 +999,39 @@ def _defi_tvl(raw, now):
             "tvl_7g_fa_usd":points.get(earlier)}
 
 
-def _defi_parse(target,metric,raw,now):
+def _protocol_identity(target,raw,metric):
+    d=_protocol_descriptors()[target]
+    if (str(raw.get("id"))!=d["id"] or raw.get("gecko_id")!=d["gecko_id"]
+            or raw.get("url","").rstrip("/")!=d["url"].rstrip("/")
+            or (metric!="protocol_tvl" and raw.get("slug")!=d["response_slug"])):
+        raise ValueError("protocol identity")
+
+
+def _pool_binding(row,network,expected=None):
+    if not isinstance(row,dict):raise ValueError("pool binding")
+    if row.get("tipo")!="COPPIA_INDICIZZATA":raise ValueError("pool binding")
+    tokens=(row.get("base_token"),row.get("quote_token"))
+    if any(not isinstance(t,str) or not re.fullmatch(re.escape(network)+r"_[A-Za-z0-9_-]{1,128}",t) for t in tokens) or tokens[0]==tokens[1]:
+        raise ValueError("pool tokens")
+    if expected is not None and network+"_"+expected not in tokens:raise ValueError("pool token estraneo")
+    dex=row.get("dex")
+    if not isinstance(dex,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}",dex):raise ValueError("pool dex")
+    return dict(row)
+
+
+def _defi_parse(target,metric,raw,now,version=1):
+    if metric=="protocol_tvl":
+        _protocol_identity(target,raw,metric)
+        end=int(now.timestamp())//86400*86400
+        return _defi_tvl([{"date":r["date"],"tvl":r["totalLiquidityUSD"]}
+                          for r in raw["tvl"] if type(r.get("date")) is int and r["date"]<end],now)
     if metric=="tvl":return _defi_tvl(raw,now)
-    if metric=="pools":
-        rows=raw["data"]; network=DEFI_CHAINS[target][1]
+    if metric in ("pools","protocol_pools"):
+        expected=None
+        if metric=="protocol_pools":
+            chain,expected=_protocol_descriptors()[target]["pool"];network=DEFI_CHAINS[chain][1]
+        else:network=DEFI_CHAINS[target][1]
+        rows=raw["data"]
         if not isinstance(rows,list) or not 1<=len(rows)<=20:raise ValueError("pool page")
         pools=[]
         for r in rows:
@@ -962,14 +1040,21 @@ def _defi_parse(target,metric,raw,now):
                     not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",address)
                     or ident!=network+"_"+address or any(p["id"]==ident for p in pools)):
                 raise ValueError("pool identity")
-            pools.append({"id":ident,"riserva_usd":str(_number(a["reserve_in_usd"])),
-                          "volume_24h_usd":str(_number(a["volume_usd"]["h24"]))})
+            pool={"id":ident,"riserva_usd":str(_number(a["reserve_in_usd"])),
+                  "volume_24h_usd":str(_number(a["volume_usd"]["h24"]))}
+            if version==2:
+                rel=r.get("relationships") or {}
+                pool["composizione"]=_pool_binding({"tipo":"COPPIA_INDICIZZATA",
+                    **{k:(rel.get(k,{}).get("data") or {}).get("id") for k in ("base_token","quote_token","dex")}},network,expected)
+            pools.append(pool)
         return {"pools":pools}
     if metric=="bridge":
         # Current free endpoint returns HTTP 402; even a 200 must not be
         # interpreted until its schema and transfer direction are verified.
         raise ValueError("bridge schema non attestato")
-    if metric.startswith("protocol_"):
+    if metric.startswith("protocol_") and version==2:
+        _protocol_identity(target,raw,metric)
+    elif metric.startswith("protocol_"):
         slug,_=DEFI_PROTOCOLS[target]
         if raw.get("gecko_id")!=target or raw.get("slug")!=slug:
             raise ValueError("protocol identity")
@@ -982,8 +1067,8 @@ def _defi_parse(target,metric,raw,now):
     return values
 
 
-def _defi_view(target,metric,values,now):
-    if metric=="tvl":
+def _defi_view(target,metric,values,now,version=1):
+    if metric in ("tvl","protocol_tvl"):
         day=dt.date.fromisoformat(values["giorno_utc"]);current=_number(values["tvl_usd"])
         if not 0<(now.date()-day).days<=3:raise ValueError("closed TVL day")
         prior=values["tvl_7g_fa_usd"];old_day=values["giorno_precedente_utc"]
@@ -991,8 +1076,12 @@ def _defi_view(target,metric,values,now):
         old=_number(prior) if prior is not None else None
         if old is not None and (day-dt.date.fromisoformat(old_day)).days!=7:raise ValueError("TVL lag")
         return dict(values,variazione_7g_pct=str(((current/old-1)*100).quantize(Decimal(".0001"))) if old else None)
-    if metric=="pools":
-        rows=values["pools"];network=DEFI_CHAINS[target][1]
+    if metric in ("pools","protocol_pools"):
+        expected=None
+        if metric=="protocol_pools":
+            chain,expected=_protocol_descriptors()[target]["pool"];network=DEFI_CHAINS[chain][1]
+        else:network=DEFI_CHAINS[target][1]
+        rows=values["pools"]
         if not isinstance(rows,list) or not 1<=len(rows)<=20:raise ValueError("pool page")
         ids=set();pools=[]
         for row in rows:
@@ -1000,8 +1089,10 @@ def _defi_view(target,metric,values,now):
             if not isinstance(ident,str) or not re.fullmatch(re.escape(network)+r"_[A-Za-z0-9_-]{1,128}",ident) or ident in ids:
                 raise ValueError("pool ID")
             ids.add(ident)
-            pools.append({"id":ident,"riserva_usd":str(_number(row["riserva_usd"])),
-                          "volume_24h_usd":str(_number(row["volume_24h_usd"]))})
+            pool={"id":ident,"riserva_usd":str(_number(row["riserva_usd"])),
+                  "volume_24h_usd":str(_number(row["volume_24h_usd"]))}
+            if version==2:pool["composizione"]=_pool_binding(row["composizione"],network,expected)
+            pools.append(pool)
         return {"pools":pools,"n_pool":len(pools),
                 "somma_riserve_campione_usd":str(sum(_number(r["riserva_usd"]) for r in pools)),
                 "somma_volume_campione_24h_usd":str(sum(_number(r["volume_24h_usd"]) for r in pools)),
@@ -1014,28 +1105,43 @@ def _defi_view(target,metric,values,now):
     return dict(clean,variazione_7g_su_7g_pct=str(((_number(clean["total7d"])/prev-1)*100).quantize(Decimal(".0001"))) if prev else None)
 
 
-def defi_collect(now, rows, previous, fetch):
-    chains,protocols=_defi_targets(rows)
+def defi_collect(now, rows, previous, fetch,version=1):
+    chains,protocols=_defi_targets(rows,version)
     previous=previous if isinstance(previous,dict) else {}
     prior=previous.get("prossima_chain")
     chosen=next((c for c in chains if isinstance(prior,str) and c>=prior),chains[0] if chains else None)
     prior_p=previous.get("prossimo_protocollo")
     protocol=next((p for p in protocols if isinstance(prior_p,str) and p>=prior_p),protocols[0] if protocols else None)
-    targets=[(c,m) for c in chains for m in ("tvl","fees","revenue","dex","pools","bridge")]
-    targets += [(p,m) for p in protocols for m in ("protocol_fees","protocol_revenue")]
+    targets=_metric_targets(rows,version)
+    offset=0;selected_v2=set()
+    if version==2 and targets:
+        cursor=previous.get("prossima_metrica")
+        offset=next((i for i,k in enumerate(targets) if list(k)==cursor),0)
+        selected_v2=set((targets[offset:]+targets[:offset])[:DEFI_BUDGET])
     old={(r.get("target"),r.get("metrica")):r for r in previous.get("righe",[]) if isinstance(r,dict)} if isinstance(previous.get("righe",[]),list) else {}
     output=[];calls=0
     for target,metric in targets:
-        url=_defi_url(target,metric)
-        selected=target==protocol if metric.startswith("protocol_") else target==chosen
+        url=_defi_url(target,metric,version)
+        selected=((target,metric) in selected_v2 if version==2 else
+                  target==protocol if metric.startswith("protocol_") else target==chosen)
         row={"target":target,"metrica":metric,"fonte":url,"stato":"RINVIATO_BUDGET","acquisito_utc":None,"valori":None}
+        previous_row=old.get((target,metric),{})
+        if version==2:
+            try:
+                when=_timestamp(previous_row["acquisito_utc"])
+                if (previous_row["fonte"]==url and previous_row["stato"]=="OSSERVATO"
+                        and dt.timedelta(0)<=now-when<=dt.timedelta(minutes=30)):
+                    _defi_view(target,metric,previous_row["valori"],when,version)
+                    output.append(dict(previous_row,riuso=True))
+                    continue
+            except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):pass
         if metric=="bridge" and old.get((target,metric),{}).get("motivo")=="HTTP_402":
             row.update(stato="FONTE_NON_DISPONIBILE",motivo="HTTP_402")
         elif selected:
             calls+=1
             try:
-                values=_defi_parse(target,metric,fetch(url),now)
-                _defi_view(target,metric,values,now)
+                values=_defi_parse(target,metric,fetch(url),now,version)
+                _defi_view(target,metric,values,now,version)
                 row.update(stato="OSSERVATO",acquisito_utc=now.isoformat(timespec="seconds"),valori=values)
             except (OSError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError) as exc:
                 row.update(stato="FONTE_NON_DISPONIBILE",motivo="HTTP_"+str(exc.code) if hasattr(exc,"code") else type(exc).__name__)
@@ -1044,28 +1150,28 @@ def defi_collect(now, rows, previous, fetch):
             try:
                 when=_timestamp(last["acquisito_utc"])
                 if last["fonte"]==url and last["stato"] in ("OSSERVATO","STORICO_NON_AGGIORNATO") and dt.timedelta(0)<=now-when<=dt.timedelta(days=7):
-                    _defi_view(target,metric,last["valori"],when)
+                    _defi_view(target,metric,last["valori"],when,version)
                     row.update(stato="STORICO_NON_AGGIORNATO",acquisito_utc=last["acquisito_utc"],valori=last["valori"])
             except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):pass
         output.append(row)
-    return {"schema":DEFI_SCHEMA,"righe":output,"richieste":calls,"budget":DEFI_BUDGET,
+    return {"schema":DEFI_SCHEMA_V2 if version==2 else DEFI_SCHEMA,"righe":output,"richieste":calls,"budget":DEFI_BUDGET,
+            **({"prossima_metrica":list(targets[(offset+len(selected_v2))%len(targets)]) if targets else None} if version==2 else {}),
             "prossima_chain":chains[(chains.index(chosen)+1)%len(chains)] if chosen else None,
             "prossimo_protocollo":protocols[(protocols.index(protocol)+1)%len(protocols)] if protocol else None}
 
 
 def defi_read(raw, rows, now):
-    chains,protocols=_defi_targets(rows)
-    if not isinstance(raw,dict) or raw.get("schema")!=DEFI_SCHEMA:
+    if not isinstance(raw,dict) or raw.get("schema") not in (DEFI_SCHEMA,DEFI_SCHEMA_V2):
         return {"schema":DEFI_SCHEMA,"stato":"NON_ACQUISITO","righe":[]}
-    targets={(c,m) for c in chains for m in ("tvl","fees","revenue","dex","pools","bridge")}
-    targets|={(p,m) for p in protocols for m in ("protocol_fees","protocol_revenue")}
+    version=2 if raw["schema"]==DEFI_SCHEMA_V2 else 1
+    targets=set(_metric_targets(rows,version))
     rr=raw.get("righe")
     if (not isinstance(rr,list) or len(rr)!=len(targets) or type(raw.get("richieste")) is not int
             or not 0<=raw["richieste"]<=DEFI_BUDGET):raise ValueError("DeFi roster/budget")
     out=[];seen=set()
     for r in rr:
         target,metric=r["target"],r["metrica"];key=(target,metric)
-        if key not in targets or key in seen or r["fonte"]!=_defi_url(*key):raise ValueError("DeFi identity")
+        if key not in targets or key in seen or r["fonte"]!=_defi_url(*key,version):raise ValueError("DeFi identity")
         seen.add(key)
         state=r["stato"];values=r["valori"];observed=r["acquisito_utc"]
         item={"target":target,"metrica":metric,"fonte":r["fonte"],"stato":state,
@@ -1074,11 +1180,14 @@ def defi_read(raw, rows, now):
             when=_timestamp(observed)
             if when>now:raise ValueError("future DeFi observation")
             if metric=="bridge":raise ValueError("bridge schema unsupported")
-            view=_defi_view(target,metric,values,when)
+            view=_defi_view(target,metric,values,when,version)
             fresh=state=="OSSERVATO" and now-when<=dt.timedelta(minutes=30)
             item.update(stato="OSSERVATO_CON_LIMITI" if fresh else "STORICO_NON_AGGIORNATO",
                         valori=view if fresh else None,
                         periodo_storico_utc=observed if not fresh else None)
+            if version==2 and not fresh:item["valori_storici"]=view
+            if metric in ("bridge_in","bridge_out"):
+                item["limite"]="Volume USD riportato dai bridge coperti, direzione rispetto alla chain; non flusso netto o acquisto del token."
         elif state in ("RINVIATO_BUDGET","FONTE_NON_DISPONIBILE"):
             if observed is not None or values is not None:raise ValueError("invented DeFi measurement")
             item["motivo"]=r.get("motivo")
@@ -1087,7 +1196,7 @@ def defi_read(raw, rows, now):
     bindings=[]
     for family in ("posizioni","candidati"):
         for r in rows.get(family,[]):
-            c,p=_defi_targets({family:[r]})
+            c,p=_defi_targets({family:[r]},version)
             expired = r.get("identita_alla_lettura") == "NON_VERIFICATO"
             if expired:
                 c,p=[],[]
@@ -1096,7 +1205,7 @@ def defi_read(raw, rows, now):
                              "protocollo_contesto":p,
                              "limite":("Identita storica: attribuzione economica corrente non verificata."
                                        if expired else "Contesto di rete/protocollo, non ricavo del possessore.")})
-    return {"schema":DEFI_SCHEMA,"stato":"EVIDENZE_CON_LIMITI","righe":out,
+    return {"schema":raw["schema"],"stato":"EVIDENZE_CON_LIMITI","righe":out,
             "associazioni_asset":bindings,
             "richieste":raw["richieste"],"budget":DEFI_BUDGET,
             "metodologia":DEFI_DOC,"limite":DEFI_LIMIT,

@@ -587,6 +587,19 @@ class FuturesFlowTests(unittest.TestCase):
         bad=copy.deepcopy(source)
         bad["righe"][0]["contratto"]["base"]="ETH"
         self.assertEqual(flow.markets_at_read(bad,tokens,now)["righe"][0]["stato"],"NON_VERIFICATO")
+        calls.clear()
+        reused=flow.collect_markets(tokens[1:],periodic=source,request=request,clock=lambda:now)
+        self.assertTrue(reused["riuso_periodico"])
+        self.assertEqual(reused["richieste"],0)
+        self.assertEqual(calls,[])
+        history=flow.historical_markets([
+            {"osservato_utc":now.isoformat(),"payload":source,"observation_id":"a"*64},
+            {"osservato_utc":now.isoformat(),"payload":source,"observation_id":"b"*64}],tokens,now)
+        historic_btc=next(r for r in history["righe"] if r["contratto"]["token"]=="BTC")
+        segment=historic_btc["metriche"]["cvd"]["segmenti"][0]
+        self.assertEqual(segment["n_barre"],24)
+        self.assertEqual(float(segment["delta_cvd_relativo"]),48.0)
+        self.assertEqual(len(historic_btc["ticker"]),1)
         rotated=flow.collect_markets(tokens[1:],previous=source,request=request,clock=lambda:now)
         self.assertEqual(rotated["righe"][4]["approfondimento"]["stato"],"CAMPIONATO")
         self.assertEqual(rotated["richieste"],22)

@@ -11,11 +11,40 @@
     "FET": {
       "id": "fetch-ai",
       "name": "Artificial Superintelligence Alliance",
-      "caveat": "FET/ASI: controllare le migrazioni Kraken e chain/contract; non presumere conversioni."
+      "caveat": "FET/ASI: controllare le migrazioni Kraken e chain/contract; non presumere conversioni.",
+      "project_rss": {
+        "url": "https://superintelligence.io/feed/",
+        "tipo": "COMUNICATI_PROGETTO"
+      }
     },
     "JUP": {
       "id": "jupiter-exchange-solana",
-      "name": "Jupiter"
+      "name": "Jupiter",
+      "defi_protocol": {
+        "slug": "jupiter",
+        "response_slug": "jupiter",
+        "id": "parent#jupiter",
+        "gecko_id": "jupiter-exchange-solana",
+        "url": "https://jup.ag",
+        "chains": [
+          "solana"
+        ],
+        "metrics": [
+          "fees",
+          "revenue",
+          "tvl",
+          "dex",
+          "pools"
+        ],
+        "pool": [
+          "solana",
+          "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"
+        ]
+      },
+      "project_rss": {
+        "url": "https://discuss.jup.ag/latest.rss",
+        "tipo": "FORUM_GOVERNANCE"
+      }
     },
     "RENDER": {
       "id": "render-token",
@@ -28,7 +57,22 @@
     },
     "PUMP": {
       "id": "pump-fun",
-      "name": "Pump.fun"
+      "name": "Pump.fun",
+      "defi_protocol": {
+        "slug": "pump-fun",
+        "response_slug": "pump.fun",
+        "id": "4449",
+        "gecko_id": null,
+        "url": "https://www.pump.fun/",
+        "chains": [
+          "solana"
+        ],
+        "metrics": [
+          "fees",
+          "revenue",
+          "dex"
+        ]
+      }
     },
     "BTC": {
       "id": "bitcoin",
@@ -52,6 +96,10 @@
         "ref": "main",
         "path": "content/docs/airdrop-eligibility-distribution.mdx",
         "homepage": "https://docs.arbitrum.foundation/airdrop-eligibility-distribution"
+      },
+      "project_rss": {
+        "url": "https://forum.arbitrum.foundation/latest.rss",
+        "tipo": "FORUM_GOVERNANCE"
       }
     },
     "ADA": {
@@ -69,7 +117,11 @@
     "NEAR": {
       "id": "near",
       "name": "NEAR Protocol",
-      "release_repository": "near/nearcore"
+      "release_repository": "near/nearcore",
+      "project_rss": {
+        "url": "https://gov.near.org/latest.rss",
+        "tipo": "FORUM_GOVERNANCE"
+      }
     },
     "STRK": {
       "id": "starknet",
@@ -101,7 +153,20 @@
     },
     "ONDO": {
       "id": "ondo-finance",
-      "name": "Ondo"
+      "name": "Ondo",
+      "defi_protocol": {
+        "slug": "ondo-finance",
+        "response_slug": "ondo-finance",
+        "id": "parent#ondo-finance",
+        "gecko_id": "ondo-finance",
+        "url": "https://ondo.finance",
+        "chains": [],
+        "metrics": [
+          "fees",
+          "revenue",
+          "tvl"
+        ]
+      }
     },
     "KAS": {
       "id": "kaspa",

@@ -215,11 +215,11 @@ def recupera_4h(source, candidates, now, *, asset_pairs=None, archived_frames=No
     return results
 
 
-def derivatives_context(now, *, tokens=None, candidates=(), previous=None):
+def derivatives_context(now, *, tokens=None, candidates=(), previous=None, periodic=None):
     if tokens is not None:
         import kdd_futures_flow as f
         multi=f.collect_markets(tokens,candidates=candidates,previous=previous,
-                                request=desk.request,clock=desk.NOW)
+                                request=desk.request,clock=desk.NOW,**({"periodic":periodic} if periodic is not None else {}))
         out={"strumento":"PF_XBTUSD","copertura":"Solo benchmark BTC; NON aggregato cross-exchange",
              "mercati":multi}
         btc=next((r for r in multi["righe"] if r.get("token")=="BTC"),{})
@@ -1249,7 +1249,7 @@ def economic_evidence(source, wallet, four, candidates, now, *,
         network_allowed=_PRIMARY_REAL_REFRESH.get(),
         skipped_reason="FUORI_REFRESH",
         asset_pairs=asset_pairs,
-        rpc_fetch=onchain._http,collect_project_issues=True,
+        rpc_fetch=onchain._http,collect_project_issues=True,analytics_extended=True,
         collect_kraken_status=_PRIMARY_REAL_REFRESH.get())
     btc = next((r for r in four_rows if isinstance(r, dict) and r.get("token") == "BTC"), {})
     return {"schema": econ.VERSION, "acquisito_utc": now.isoformat(timespec="seconds"),
@@ -1290,7 +1290,7 @@ def economic_evidence(source, wallet, four, candidates, now, *,
             "limite": "Risoluzione pubblica incrociata, non prova chain/contract, unlock, acquisti o ordini"}
 
 def collect(source=None, *, asset_pairs=None, portfolio_override=None,
-            previous_dossier_override=None, futures_account_observation=None, periodic_frames=None, periodic_books=None):
+            previous_dossier_override=None, futures_account_observation=None, periodic_frames=None, periodic_books=None, periodic_spot=None, periodic_futures=None):
     """Prepara il dossier sullo snapshot appena acquisito, senza iniziare un'analisi GPT."""
     now=desk.NOW()
     if source is None:
@@ -1396,10 +1396,10 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         match=row.get("kraken_pair_key")
         if same and match:
             try:
-                row["flusso_spot_kraken"]=flusso_spot.fetch(
-                    row["coppia_analisi"],match,
+                row["flusso_spot_kraken"]=flusso_spot.fetch_or_reuse(
+                    row["coppia_analisi"],match,periodic=periodic_spot,
                     aliases=flusso_spot.catalog_aliases(asset_pairs,match,row["coppia_analisi"]),
-                    max_pages=3,chiusura_15m_utc=(row.get("livelli_15m") or {}).get("ultima_chiusura_utc"))
+                    max_pages=3,retain_tape=True,chiusura_15m_utc=(row.get("livelli_15m") or {}).get("ultima_chiusura_utc"))
                 time.sleep(.8)
             except (OSError,RuntimeError,TypeError,ValueError,KeyError) as exc:
                 row["flusso_spot_kraken"]={"stato":"NON_DISPONIBILE",
@@ -1442,14 +1442,14 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
     derivatives=derivatives_context(now.timestamp(),
         tokens=[r.get("token") for r in raw_positions if isinstance(r,dict)] if isinstance(raw_positions,list) else [],
         candidates=[r.get("token") for r in candidates],
-        previous=old_deriv.get("mercati"))
+        previous=old_deriv.get("mercati"),periodic=periodic_futures)
     analisi_patrimonio = patrimonio_4tf.collect(
         portafoglio, source, asset_pairs=asset_pairs,
         now=desk.NOW(), old_4h=quattro_ore,archived_frames=archived_frames,
         session_frames=session_frames,observed_clock=desk.NOW)
     spot_portfolio=flusso_spot.portfolio_context(
         analisi_patrimonio.get("posizioni",[]),candidates,asset_pairs=asset_pairs,
-        previous=(previous_dossier or {}).get("flussi_spot_patrimonio"),pause=time.sleep)
+        previous=(previous_dossier or {}).get("flussi_spot_patrimonio"),pause=time.sleep,periodic=periodic_spot)
     funding_source = dict(source, _verified_asset_pairs=asset_pairs)
     if isinstance(source.get("mercati_analisi"),dict):
         finanziamento_book = liquidabilita_usdc_book(
@@ -1494,7 +1494,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             for row in candidates if isinstance(row, dict)]
         network_defi = kdd_network_defi.collect(
             now, holdings_for_sources, candidates_for_sources,
-            economics=economic,defi_extended=True,
+            economics=economic,defi_extended="v002",
             previous=(previous_dossier or {}).get("evidenze_rete_defi")
             if isinstance(previous_dossier, dict) else None)
     dossier={
@@ -1513,7 +1513,8 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
         "patrimonio_4tf":analisi_patrimonio,
         "flussi_spot_patrimonio":spot_portfolio,
         "profondita_book_pubblica":finanziamento_book,
-        "riusi_periodici":{"portfolio_4tf":cand_4tf.get("riusi_chiusure",0)+analisi_patrimonio.get("riusi_chiusure",0)+sum(x.get("conteggio_candele_scope")=="CAMPIONE_ARCHIVIATO" for x in quattro_ore.values()),"spot_book":finanziamento_book.get("riusi_periodici",0)},
+        "capacita_analitiche_v2":True,
+        "riusi_periodici":{"futures_public":int(bool((derivatives.get("mercati") or {}).get("riuso_periodico"))),"portfolio_4tf":cand_4tf.get("riusi_chiusure",0)+analisi_patrimonio.get("riusi_chiusure",0)+sum(x.get("conteggio_candele_scope")=="CAMPIONE_ARCHIVIATO" for x in quattro_ore.values()),"spot_book":finanziamento_book.get("riusi_periodici",0),"spot_trades":sum((r.get("flusso_spot_kraken") or {}).get("acquisizione_trades")=="RIUSO_PERIODICO" for r in candidates)+sum((r.get("flusso") or {}).get("acquisizione_trades")=="RIUSO_PERIODICO" and r.get("stato")!="RIUSO_CANDIDATO" for r in spot_portfolio.get("righe",[]))},
         "ricerca_setup":source.get("ricerca_setup",{}),
         "approfondimento_candidati_4tf":{
             "fonte":cand_4tf["fonte"],"richieste_ohlc":cand_4tf["richieste_ohlc"],

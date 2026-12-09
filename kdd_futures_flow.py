@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 from decimal import Decimal, InvalidOperation
 import json
+import re
 
 BASE = "https://futures.kraken.com/derivatives/api/v3/"
 SYMBOL = "PF_XBTUSD"
@@ -484,7 +485,7 @@ def _metric_summary(metric, rows, end):
     return base
 
 
-def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock=None, deep_limit=DEEP_LIMIT, include_catalog=False, catalog_observation=None):
+def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock=None, deep_limit=DEEP_LIMIT, include_catalog=False, catalog_observation=None, periodic=None):
     """Shared ticker for every relevant asset; four detailed contracts per dossier.
     Rotate the non-BTC slots across dossier requests using last selected contract.
     No extra scheduled work; public observations only.
@@ -507,58 +508,70 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
     def call(endpoint):
         result["richieste"]+=1
         return _read(endpoint,request)
-    try:
-        catalogue=None
-        if isinstance(catalog_observation,dict):
-            try:
-                candidate=catalog_observation["raw"]
-                cat_time=_server_time(candidate,_moment(clock()))
-                if _fresh(cat_time,_moment(clock())) and isinstance(candidate.get("instruments"),list):
-                    catalogue=candidate
-            except (ValueError,TypeError,KeyError,ArithmeticError):pass
-        reused=catalogue is not None
-        if catalogue is None:
-            catalogue=call("instruments")
-            cat_time=_server_time(catalogue,_moment(clock()))
-        tickers=call("tickers")
-        tick_received=_moment(clock())
-        tick_time=_server_time(tickers,tick_received)
-        if not _fresh(cat_time,_moment(clock())):
-            raise ValueError("catalogo scaduto")
-        if not isinstance(catalogue.get("instruments"),list) or not isinstance(tickers.get("tickers"),list):
-            raise ValueError("catalogo o ticker assenti")
-    except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
-        result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
-        return result
-    from kdd_futures_economics import contract_catalog
-    result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time,acquired_ticker=tick_received)
-    if include_catalog:
-        result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
-        result["catalog_riusato"]=reused
-    eligible={}
-    for raw in catalogue["instruments"]:
+    reused_rows=None
+    if isinstance(periodic,dict) and not include_catalog:
+        checked=markets_at_read(periodic,targets,_moment(clock()))
+        indexed={r["token"]:r for r in checked.get("righe",[]) if r.get("contratto")}
+        originals={r["token"]:r for r in periodic.get("righe",[]) if isinstance(r,dict) and r.get("token")}
+        if all(t in indexed and indexed[t].get("ticker",{}).get("stato")=="OSSERVATO"
+               and _fresh(_date(indexed[t]["catalogo_utc"]),_moment(clock())) for t in targets):
+            reused_rows=indexed
+            result["righe"]=[{**originals[t],"approfondimento":{"stato":"RINVIATO_BUDGET"}} for t in targets]
+            result["contratti_v001"]=periodic.get("contratti_v001")
+            result["riuso_periodico"]=True
+    if reused_rows is None:
         try:
-            row=_contract(raw)
-            eligible.setdefault(row["token"],[]).append(row)
-        except (ValueError,TypeError,AttributeError,ArithmeticError):
-            continue
-    if include_catalog:
-        targets.extend(t for t in sorted(eligible) if t not in targets)
-    for token in targets:
-        matches=eligible.get(token,[])
-        row={"token":token,"stato":"CONTRATTO_NON_TROVATO" if not matches else "IDENTITA_AMBIGUA"}
-        if len(matches)==1:
-            contract=matches[0];symbol=contract["strumento"]
-            if sum(isinstance(r,dict) and r.get("symbol")==symbol for r in catalogue["instruments"])==1:
-                row.update(stato="CATALOGO_OSSERVATO",contratto=contract,catalogo_utc=_stamp(cat_time))
-                tt=[t for t in tickers["tickers"] if isinstance(t,dict) and t.get("symbol")==symbol]
+            catalogue=None
+            if isinstance(catalog_observation,dict):
                 try:
-                    if len(tt)!=1:raise ValueError("ticker non univoco")
-                    row["ticker"]=_ticker_multi(tt[0],contract,tick_time,_moment(clock()))
-                except (ValueError,TypeError,KeyError,ArithmeticError):
-                    row["ticker"]={"stato":"NON_VERIFICATO"}
-                row["approfondimento"]={"stato":"RINVIATO_BUDGET"}
-        result["righe"].append(row)
+                    candidate=catalog_observation["raw"]
+                    cat_time=_server_time(candidate,_moment(clock()))
+                    if _fresh(cat_time,_moment(clock())) and isinstance(candidate.get("instruments"),list):
+                        catalogue=candidate
+                except (ValueError,TypeError,KeyError,ArithmeticError):pass
+            reused=catalogue is not None
+            if catalogue is None:
+                catalogue=call("instruments")
+                cat_time=_server_time(catalogue,_moment(clock()))
+            tickers=call("tickers")
+            tick_received=_moment(clock())
+            tick_time=_server_time(tickers,tick_received)
+            if not _fresh(cat_time,_moment(clock())):
+                raise ValueError("catalogo scaduto")
+            if not isinstance(catalogue.get("instruments"),list) or not isinstance(tickers.get("tickers"),list):
+                raise ValueError("catalogo o ticker assenti")
+        except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
+            result["righe"]=[{"token":t,"stato":"FONTE_NON_DISPONIBILE"} for t in targets]
+            return result
+        from kdd_futures_economics import contract_catalog
+        result["contratti_v001"]=contract_catalog(catalogue,tickers,observed_catalog=cat_time,observed_ticker=tick_time,acquired_ticker=tick_received)
+        if include_catalog:
+            result["catalog_observation"]={"raw":catalogue,"osservato_utc":_stamp(cat_time)}
+            result["catalog_riusato"]=reused
+        eligible={}
+        for raw in catalogue["instruments"]:
+            try:
+                row=_contract(raw)
+                eligible.setdefault(row["token"],[]).append(row)
+            except (ValueError,TypeError,AttributeError,ArithmeticError):
+                continue
+        if include_catalog:
+            targets.extend(t for t in sorted(eligible) if t not in targets)
+        for token in targets:
+            matches=eligible.get(token,[])
+            row={"token":token,"stato":"CONTRATTO_NON_TROVATO" if not matches else "IDENTITA_AMBIGUA"}
+            if len(matches)==1:
+                contract=matches[0];symbol=contract["strumento"]
+                if sum(isinstance(r,dict) and r.get("symbol")==symbol for r in catalogue["instruments"])==1:
+                    row.update(stato="CATALOGO_OSSERVATO",contratto=contract,catalogo_utc=_stamp(cat_time))
+                    tt=[t for t in tickers["tickers"] if isinstance(t,dict) and t.get("symbol")==symbol]
+                    try:
+                        if len(tt)!=1:raise ValueError("ticker non univoco")
+                        row["ticker"]=_ticker_multi(tt[0],contract,tick_time,_moment(clock()))
+                    except (ValueError,TypeError,KeyError,ArithmeticError):
+                        row["ticker"]={"stato":"NON_VERIFICATO"}
+                    row["approfondimento"]={"stato":"RINVIATO_BUDGET"}
+            result["righe"].append(row)
     valid=[r for r in result["righe"] if r.get("contratto")]
     others=[r for r in valid if r["token"]!="BTC"]
     cursor=previous.get("ultimo_approfondito") if isinstance(previous,dict) else None
@@ -573,7 +586,12 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
         symbol=row["contratto"]["strumento"]
         deep={"stato":"CAMPIONATO","strumento":symbol,"metriche":{}}
         row["approfondimento"]=deep
+        prior_deep=(reused_rows or {}).get(row["token"],{}).get("approfondimento") or {}
         for metric in METRICS:
+            prior_metric=(prior_deep.get("metriche") or {}).get(metric,{})
+            if prior_metric.get("stato")=="OSSERVATO" and prior_metric.get("fine_utc")==_stamp(dt.datetime.fromtimestamp(end,UTC)):
+                deep["metriche"][metric]=prior_metric
+                continue
             url=CHARTS+symbol+"/"+metric+"?"+urllib.parse.urlencode(
                 {"since":end-86400,"to":end,"interval":3600})
             try:
@@ -583,6 +601,9 @@ def collect_markets(tokens, *, candidates=(), previous=None, request=None, clock
                 deep["metriche"][metric]={"fonte":url,"barre":bars,**_metric_summary(metric,bars,end)}
             except (OSError,ValueError,TypeError,KeyError,RuntimeError,ArithmeticError):
                 deep["metriche"][metric]={"stato":"NON_DISPONIBILE","fonte":url}
+        if (prior_deep.get("esecuzioni") or {}).get("stato")=="CAMPIONE_RECENTE":
+            deep["esecuzioni"]=prior_deep["esecuzioni"]
+            continue
         try:
             raw=call("history?symbol="+symbol)
             deep["esecuzioni"]=_history(raw,_moment(clock()))
@@ -669,6 +690,18 @@ def markets_at_read(source, tokens, now):
                         out["metriche"][metric]={"stato":"NON_DISPONIBILE"}
                 try:
                     out["esecuzioni"]=_read_history(deep.get("esecuzioni"),moment)
+                    if out["esecuzioni"].get("stato")=="CAMPIONE_RECENTE":
+                        tape=out["esecuzioni"]["trade_normalizzati"]
+                        liquidation=[x for x in tape if x["type"]=="liquidation"]
+                        bands={}
+                        for x in liquidation:
+                            price=str(_number(x["price"],positive=True));size=_number(x["size"],positive=True)
+                            total,count=bands.get(price,(Decimal(0),0));bands[price]=(total+size,count+1)
+                        out["concentrazione_liquidazioni_osservate"]={"n":len(liquidation),
+                            "livelli":[{"prezzo_usd":p,"size_grezza":str(v[0]),"n":v[1]}
+                                       for p,v in sorted(bands.items(),key=lambda x:x[1][0],reverse=True)[:5]],
+                            "unita":"Size grezza Kraken del singolo contratto",
+                            "limite":"Solo esecuzioni liquidation effettivamente presenti nel campione; non livelli futuri, non heatmap."}
                 except (ValueError,TypeError,KeyError,ArithmeticError):
                     out["esecuzioni"]={"stato":"NON_VERIFICATO"}
         except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
@@ -840,3 +873,96 @@ def targeted_at_read(raw, now):
         result["raccordo_kdd03"]=raw.get("raccordo_kdd03")
     elif "raccordo_kdd03" in raw:raise ValueError("Raccordo KDD03 senza storico")
     return result
+
+
+def historical_markets(observations,tokens,until):
+    """Use archived public observations, retaining gaps and exact instrument identity."""
+    until=_moment(until)
+    allowed=set()
+    for t in tokens:
+        try:allowed.add(_asset(t))
+        except ValueError:continue
+    groups={}
+    for obs in observations:
+        observed=_date(obs["osservato_utc"])
+        source=obs["payload"]
+        if observed>until or source.get("schema")!=MULTI_VERSION:continue
+        for row in source.get("righe",[]):
+            if row.get("token") not in allowed:continue
+            c=row.get("contratto") or {}
+            try:
+                symbol=c["strumento"]
+                if (c["token"]!=row["token"] or _asset(c["base"])!=c["token"] or c["quote"]!="USD"
+                        or c["pair"]!=c["base"]+":USD" or c["tipo"]!="flexible_futures"
+                        or not re.fullmatch(r"PF_[A-Z0-9]{2,32}",symbol)):
+                    continue
+                identity=(symbol,c["base"],c["quote"],c["tipo"],str(_number(c["contract_size"],positive=True)),
+                          str(_number(c["tick_size"],positive=True)),c.get("isin"))
+                if _date(row["catalogo_utc"])>observed:continue
+            except (ValueError,TypeError,KeyError,ArithmeticError):continue
+            group=groups.setdefault(identity,{"contratto":dict(c),"barre":{m:{} for m in METRICS},
+                "conflitti":{m:set() for m in METRICS},"ticker":{},"ticker_conflitti":set(),"fonti":set()})
+            ticker=row.get("ticker") or {}
+            try:
+                t=_date(ticker["osservato_utc"])
+                if ticker.get("stato")!="OSSERVATO" or t>observed or _date(ticker["ultimo_trade_utc"])>t:
+                    raise ValueError("Ticker")
+                point={"oi_grezzo":str(_number(ticker["open_interest_grezzo"])),
+                       "funding_relativo_ora":str(_funding_value(ticker["funding_relativo_grezzo"])),
+                       "volume_quote_24h_usd":str(_number(ticker["volume_quote_24h_usd"])),
+                       "mark_usd":str(_number(ticker["mark_usd"],positive=True))}
+                if t in group["ticker"] and group["ticker"][t]!=point:group["ticker_conflitti"].add(t)
+                group["ticker"][t]=point;group["fonti"].add(obs["observation_id"])
+            except (ValueError,TypeError,KeyError,ArithmeticError):pass
+            deep=row.get("approfondimento") or {}
+            if deep.get("strumento")!=symbol:continue
+            for metric in METRICS:
+                src=(deep.get("metriche") or {}).get(metric,{})
+                try:
+                    end=int(_date(src["fine_utc"]).timestamp())
+                    if end>observed.timestamp() or not src["fonte"].startswith(CHARTS+symbol+"/"+metric+"?"):
+                        raise ValueError("Fonte o orario")
+                    summary=_metric_summary(metric,src["barre"],end)
+                    if any(src.get(k)!=v for k,v in summary.items()):raise ValueError("Totali")
+                    for bar in src["barre"]:
+                        # CVD levels depend on source anchor. Compare buy/sell, not cumulative levels.
+                        values=tuple(_number(v) for v in (bar[1:3] if metric=="cvd" else bar[1:]))
+                        t=bar[0];prev=group["barre"][metric].get(t)
+                        if prev is not None and prev!=values:group["conflitti"][metric].add(t)
+                        group["barre"][metric][t]=values
+                    group["fonti"].add(obs["observation_id"])
+                except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):continue
+    out=[]
+    for group in groups.values():
+        metrics={}
+        for metric,points in group["barre"].items():
+            segments=[]
+            conflicts=group["conflitti"][metric]
+            for t,values in sorted(points.items()):
+                if t in conflicts:continue
+                if not segments or t!=segments[-1][-1][0]+3600:segments.append([])
+                segments[-1].append((t,values))
+            result=[]
+            for seg in segments:
+                item={"inizio_utc":_stamp(dt.datetime.fromtimestamp(seg[0][0],UTC)),
+                      "fine_utc":_stamp(dt.datetime.fromtimestamp(seg[-1][0]+3600,UTC)),
+                      "n_barre":len(seg)}
+                if metric=="cvd":
+                    cumulative=Decimal(0);points=[]
+                    for t,v in seg:
+                        cumulative+=v[0]-v[1]
+                        points.append({"fine_utc":_stamp(dt.datetime.fromtimestamp(t+3600,UTC)),"cvd_relativo":str(cumulative)})
+                    item["delta_cvd_relativo"]=str(cumulative)
+                    item["cvd_orario"]=points
+                elif metric=="open-interest":
+                    item["variazione_oi"]=str(seg[-1][1][0]-seg[0][1][0]) if len(seg)>1 else None
+                    item["variazione_oi_pct"]=str((100*(seg[-1][1][0]-seg[0][1][0])/seg[0][1][0]).quantize(Decimal(".0001"))) if len(seg)>1 and seg[0][1][0] else None
+                else:item["totale"]=str(sum((v[0] for _,v in seg),Decimal(0)))
+                result.append(item)
+            metrics[metric]={"segmenti":result,"barre_conflittuali":len(conflicts),
+                             "unita":"Unita grezza API del singolo contratto; nessuna conversione USD implicita"}
+        ticks=[{"osservato_utc":_stamp(t),**v} for t,v in sorted(group["ticker"].items()) if t not in group["ticker_conflitti"]]
+        out.append({"contratto":group["contratto"],"metriche":metrics,"ticker":ticks,
+                    "ticker_conflittuali":len(group["ticker_conflitti"]),"fonti":sorted(group["fonti"])})
+    return {"stato":"STORICO_NON_ATTESTA_FRESCHEZZA","righe":out,
+            "limite":"Confronti entro identita contrattuale, non aggregazione tra contratti. Funding orario osservato non pagamento."}

@@ -35,7 +35,10 @@ def fake_fetch(url, payload=None):
                        "https://api.llama.fi/overview/dexs/",
                        "https://api.llama.fi/summary/fees/",
                        "https://api.geckoterminal.com/api/v2/networks/",
-                       "https://bridges.llama.fi/bridgevolume/")):
+                       "https://bridges.llama.fi/bridgevolume/",
+                       "https://api.llama.fi/overview/bridges/",
+                       "https://api.llama.fi/protocol/",
+                       "https://api.llama.fi/summary/dexs/")):
         raise OSError("synthetic additional DeFi source unavailable")
     raise AssertionError("unexpected URL")
 
