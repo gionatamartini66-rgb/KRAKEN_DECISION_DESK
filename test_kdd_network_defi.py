@@ -35,7 +35,10 @@ def fake_fetch(url, payload=None):
                        "https://api.llama.fi/overview/dexs/",
                        "https://api.llama.fi/summary/fees/",
                        "https://api.geckoterminal.com/api/v2/networks/",
-                       "https://bridges.llama.fi/bridgevolume/")):
+                       "https://bridges.llama.fi/bridgevolume/",
+                       "https://api.llama.fi/overview/bridges/",
+                       "https://api.llama.fi/protocol/",
+                       "https://api.llama.fi/summary/dexs/")):
         raise OSError("synthetic additional DeFi source unavailable")
     raise AssertionError("unexpected URL")
 
@@ -1820,6 +1823,183 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                             for r in flow["posizioni"] for s in r["osservazioni"]))
         self.assertTrue(all(r["token"] in fixture.snapshot["markets"]
                             for r in flow["posizioni"]))
+
+
+        # PR 102: same wholly substituted wallet, now with actual 4TF, Trades,
+        # Futures, primary/macro, v002 DeFi and archived series in the same packet.
+        import patrimonio_4tf as technical
+        import flusso_spot as trades
+        import kdd_futures_flow as futures
+        import kdd_economic_sources as primary
+        import dossier_trade as dossier
+        import urllib.parse, sqlite3, zlib, tempfile
+        from pathlib import Path
+        from scripts import kdd27_runtime as rt
+        native={k:{"wsname":v["pair"],"altname":k,"status":"online"} for k,v in catalog.items()}
+        def ohlc(endpoint,**kw):
+            self.assertEqual(endpoint,"OHLC")
+            seconds=kw["interval"]*60;end=int(instant.timestamp())//seconds*seconds
+            bars=[]
+            for n in range(201):
+                close=10+n*.005
+                bars.append([end-(200-n)*seconds,str(close-.01),str(close+.03),str(close-.04),str(close),str(close),str(100+n),20])
+            return {kw["pair"]:bars,"last":end}
+        four=technical.collect(fixture.portfolio,fixture.snapshot,asset_pairs=native,fetch=ohlc,
+                               now=instant,pause=lambda _:None)
+        self.assertEqual(sum(r["stato"]=="COMPLETO" for r in four["posizioni"]),10)
+        candidate={"token":"CAKE","coppia_analisi":"CAKE/EUR","kraken_pair_key":"CAKEEUR"}
+        candidate["tecnica_4tf"]=technical.collect_candidates([candidate],asset_pairs=native,fetch=ohlc,
+                                              now=instant,pause=lambda _:None)["candidati"][0]
+        self.assertEqual(candidate["tecnica_4tf"]["stato"],"COMPLETO")
+        def trade_request(endpoint,**kw):
+            self.assertEqual(endpoint,"Trades")
+            # Four hours of observed trades, exact consecutive identities.
+            t=int(instant.timestamp())
+            return {kw["pair"]:[["10.00001","0.12345678",str(t-14500+n*14.5),
+                            "b" if n%3 else "s","m","",n+1] for n in range(1000)],
+                            "last":str(t*10**9)}
+        with mock.patch.object(desk,"NOW",return_value=instant):
+            candidate["flusso_spot_kraken"]=trades.fetch("CAKE/EUR","CAKEEUR",fetcher=trade_request,retain_tape=True)
+            sf=trades.portfolio_context(four["posizioni"],[candidate],asset_pairs=native,fetcher=trade_request)
+        self.assertEqual(sf["richieste_trades"],3)
+        self.assertEqual(sum(bool((r.get("flusso") or {}).get("tape")) for r in sf["righe"]),3)
+        contract_tokens=["BTC"]+tokens+["CAKE"]
+        symbols={t:"PF_"+("XBT" if t=="BTC" else t)+"USD" for t in contract_tokens}
+        contracts=[dict(symbol=symbols[t],base=t,quote="USD",pair=t+":USD",type="flexible_futures",
+                        tradeable=True,suspended=False,isExpired=False,contractSize=1,tickSize=.01) for t in contract_tokens]
+        stamp=(instant-dt.timedelta(seconds=2)).isoformat()
+        ticker=[dict(symbol=symbols[t],pair=t+":USD",tag="perpetual",suspended=False,lastTime=stamp,
+                     markPrice=10.1,indexPrice=10,openInterest=1000,volumeQuote=5000,
+                     fundingRate=.002,fundingRatePrediction=.003,relativeFundingRate=.00002,
+                     relativeFundingRatePrediction=.00003) for t in contract_tokens]
+        end=int(instant.timestamp())//3600*3600;stamps=list(range(end-24*3600,end+3600,3600))
+        def futures_request(url,timeout=13):
+            if url.endswith("/instruments"):payload={"result":"success","serverTime":stamp,"instruments":contracts}
+            elif url.endswith("/tickers"):payload={"result":"success","serverTime":stamp,"tickers":ticker}
+            elif "/history?" in url:payload={"result":"success","serverTime":stamp,"history":[
+                    {"time":stamp,"price":10,"size":2,"type":"liquidation","trade_id":1}]}
+            else:
+                metric=urllib.parse.urlparse(url).path.split("/")[-1]
+                if metric=="open-interest":data=[[100+n]*4 for n in range(len(stamps))]
+                elif metric=="cvd":data={"buy_volume":[3]*len(stamps),"sell_volume":[1]*len(stamps),"cvd":list(range(len(stamps)))}
+                else:data=[2]*len(stamps)
+                payload={"result":{"timestamp":stamps,"more":False,"data":data}}
+            return json.dumps(payload).encode()
+        with mock.patch.object(desk,"request",side_effect=futures_request),mock.patch.object(desk,"NOW",return_value=instant):
+            deriv=dossier.derivatives_context(instant.timestamp(),tokens=tokens,candidates=["CAKE"])
+        self.assertEqual(len(deriv["mercati"]["righe"]),12)
+        # Real primary producer, bounded GOV.UK query. No fake real governance
+        # decisions or implementation dates; other public endpoints unavailable.
+        event_time=(instant-dt.timedelta(days=1)).isoformat()
+        uk=primary.UK_MACRO_RELEASE_FEED
+        def public_primary(url):
+            if url==uk[1]:return json.dumps({"results":[{"title":"UK announces new financial sanctions",
+                     "link":"/government/news/uk-announces-new-financial-sanctions","public_timestamp":event_time}]}).encode()
+            raise OSError("Uncovered fixture source")
+        before={"schema":primary.SCHEMA,"acquisito_utc":(instant-dt.timedelta(minutes=1)).isoformat(),
+                "prossima_fonte_esterna":uk[0]}
+        monitor=primary.collect(instant,economic,before,public_primary,asset_pairs=native,
+                        network_allowed=True,collect_project_issues=True,collect_kraken_status=True,analytics_extended=True)
+        self.assertTrue(any(x.get("id")==uk[0] and x.get("stato")=="OSSERVATO" for x in monitor["eventi_macro_ufficiali"]))
+        economic["monitor_fonti"]=monitor
+        economic["acquisito_utc"]=instant.isoformat()
+        economic["regime"]=econ.regime({},None,instant)
+        def new_defi_fetch(url,payload=None):
+            for chain,(name,network) in evidence.DEFI_CHAINS.items():
+                if url in (evidence._defi_url(chain,"bridge_in",2),evidence._defi_url(chain,"bridge_out",2)):
+                    return {"chain":name,"total24h":10,"total7d":100,"total30d":300,"total14dto7d":50}
+                if url in [evidence._defi_url(chain,m,2) for m in ("fees","revenue","dex")]:
+                    return {"chain":name,"total24h":10,"total7d":100,"total30d":300,"total14dto7d":50}
+            return fetch(url,payload)
+        # Use the actual v002 producer with the same portfolio/candidate roster.
+        network_v2=evidence.collect(instant,positions,candidates,fetch=new_defi_fetch,
+                     economics=economic,previous=final[0],defi_extended="v002")
+        # A later cycle rotates to the remaining bridge metrics.
+        network_v2=evidence.collect(instant,positions,candidates,fetch=new_defi_fetch,
+                     economics=economic,previous=network_v2,defi_extended="v002")
+        self.assertEqual(network_v2["contesto_defi"]["schema"],evidence.DEFI_SCHEMA_V2)
+        self.assertTrue(any(x["metrica"] in ("bridge_in","bridge_out") and x["stato"]=="OSSERVATO"
+                            for x in network_v2["contesto_defi"]["righe"]))
+        fixture.report["fotografia_portafoglio_sha256"]=four["portafoglio_sha256"]
+        fixture.dossier["fotografia_portafoglio_sha256"]=four["portafoglio_sha256"]
+        fixture.dossier.update(patrimonio_4tf=four,candidati=[candidate],flussi_spot_patrimonio=sf,
+            evidenze_economiche=economic,evidenze_rete_defi=network_v2,contesto_derivati_btc=deriv,
+            capacita_analitiche_v2=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            store=rt.Store(Path(tmp))
+            spot_rows=[r["flusso"] for r in sf["righe"] if r.get("flusso")]+[candidate["flusso_spot_kraken"]]
+            for family,payload in (("spot_trades",{"coppie":spot_rows}),("futures_public",deriv["mercati"])):
+                raw=rt.encode(payload);dig=rt.sha(raw)
+                with store.connection() as c:
+                    c.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?)",
+                              (rt.sha(rt.encode(["fixture",family,iso,dig])),"fixture",family,iso,iso,dig,
+                               sqlite3.Binary(zlib.compress(raw)),len(raw),"OSSERVATO"))
+            fixture.dossier["storico_analitico"]=rt.analytic_archive_for_dossier(fixture.dossier,instant,root=Path(tmp))
+        fixture.dump()
+        full=packet.build(fixture.root,now=instant)
+        candidate_bundle={"schema":bridge.SCHEMA_BUNDLE,"packet":full,"packet_sha256":bridge.digest(full),"preparato_utc":iso}
+        raw=bridge.canonical(candidate_bundle)
+        self.assertLess(len(raw),bridge.MAX_BYTES)
+        current=bridge.read_context(bridge.strict_json(raw),now=instant)
+        self.assertEqual(current["n_posizioni"],10)
+        self.assertEqual(current["quattro_tf_aggiornati"],10)
+        self.assertEqual(len(current["storico_analitico"]["spot"]),11)
+        self.assertTrue(any(x["stato"]=="SEGMENTI_ATTESTATI" for x in current["storico_analitico"]["spot"]))
+        self.assertEqual(len(current["evidenze_economiche_alla_lettura"]["regime_motivato"]["lettura_per_asset"]),11)
+        self.assertTrue(any(x["tipo"]=="UK_COMUNICATO_SANZIONI" for x in current["evidenze_economiche_alla_lettura"]["contesto_macro_primario"]["fatti"]))
+        self.assertEqual(current["rete_defi_alla_lettura"]["contesto_defi"]["schema"],evidence.DEFI_SCHEMA_V2)
+        self.assertTrue(any(r.get("approfondimento",{}).get("concentrazione_liquidazioni_osservate",{}).get("n")==1
+                            for r in current["mercati_futures_alla_lettura"]["righe"]))
+        old=bridge.read_context(bridge.strict_json(raw),now=instant+dt.timedelta(days=5))
+        self.assertEqual(old["storico_analitico"]["stato"],"STORICO_NON_ATTESTA_FRESCHEZZA")
+        # No import from the app checkout in the independent GPT consumer.
+        import subprocess,sys,shutil
+        consumer_sources=("costi_spot.py","grafico_4h.py","kdd_candles.py","kdd_capital_flow.py",
+            "kdd_economic_sources.py","kdd_economics.py","kdd_futures_economics.py","kdd_futures_flow.py",
+            "kdd_network_defi.py","kdd_project_catalog.json","kraken_futures_readonly.py","mercati_spot.py",
+            "piano_gpt.py","scripts/kdd_bridge_g2.py","scripts/kdd_drive_connector.py",
+            "scripts/kdd_drive_index.py","scripts/kdd_gpt_drive_retriever.py","scripts/kdd_wallet_packet_g0.py")
+        with tempfile.TemporaryDirectory() as isolated:
+            root=Path(isolated)
+            checkout=Path(__file__).resolve().parent
+            # The deployed updater stages the 16 application modules, not the
+            # two consumer-only originals. CI and the package verify all 18.
+            optional=("scripts/kdd_drive_connector.py","scripts/kdd_gpt_drive_retriever.py")
+            has_consumer=all((checkout/name).is_file() for name in optional)
+            for name in consumer_sources:
+                if name in optional and not has_consumer:continue
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(checkout/name,path)
+            (root/"new.json").write_bytes(raw+b"\n")
+            (root/"old.json").write_bytes(bridge.canonical(bundle)+b"\n")
+            program="""import sys,datetime as dt
+from pathlib import Path
+root=Path.cwd()
+sys.path[:0]=[str(root),str(root/'scripts')]
+from scripts import kdd_bridge_g2 as b,kdd_drive_index as idx
+has_consumer=(root/'scripts/kdd_gpt_drive_retriever.py').is_file()
+if has_consumer:
+    from scripts import kdd_gpt_drive_retriever as r
+for name in ('new.json','old.json'):
+    raw=(root/name).read_bytes()
+    x=r._canonical_object(raw) if has_consumer else b.strict_json(raw)
+    assert raw==idx.canonical(x)+b'\\n'
+    context=b.read_context(x,now=dt.datetime.fromisoformat(x['preparato_utc']))
+    assert context['n_posizioni']==10
+    if name=='new.json': assert len(context['storico_analitico']['spot'])==11
+print('KDD102_CONSUMER_ISOLATED_NEW_AND_LEGACY_PASS',18 if has_consumer else 16)
+"""
+            result=subprocess.run([sys.executable,"-I","-S","-B","-c",program],cwd=root,
+                capture_output=True,text=True,timeout=60)
+            self.assertEqual(result.returncode,0,result.stderr)
+            print(result.stdout.strip())
+        print("KDD102_INTEGRATED_REPLACEMENT",json.dumps({
+              "positions":10,"candidate":1,"four_tf":current["quattro_tf_aggiornati"],
+              "spot_tape_fills":sum(len(r.get("flusso",{}).get("tape",{}).get("rows",[])) for r in sf["righe"])+1000,
+              "packet_bytes":len(bridge.canonical(full)),"bundle_bytes":len(raw),
+              "historic_bytes":len(bridge.canonical(fixture.dossier["storico_analitico"])),
+              "spot_bytes":len(bridge.canonical(full["evidenze_multifonte"]["flussi_spot_patrimonio"])),
+              "limit_bytes":bridge.MAX_BYTES},sort_keys=True))
 
     def test_assembled_usd_usdc_only_markets_and_missing_direct_fx(self):
         """No invented USD/USDC parity and no mixed-currency daily trend."""

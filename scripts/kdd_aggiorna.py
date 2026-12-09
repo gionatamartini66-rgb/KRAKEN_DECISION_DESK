@@ -29,7 +29,7 @@ PY_FILES = (
     'analisi_v02.py', 'binance_reference.py', 'costi_spot.py',
     'decision_desk.py', 'dossier_trade.py', 'flusso_spot.py',
     'grafico_4h.py', 'kdd_candles.py', 'kdd_capital_flow.py', 'kdd_economic_sources.py', 'kdd_economics.py', 'kdd_futures_flow.py',
-    'kdd_network_defi.py', 'test_kdd_network_defi.py',
+    'kdd_network_defi.py', 'test_kdd_network_defi.py', 'test_kdd_analytics_continuity.py',
     'kdd_saldi.py', 'kraken_readonly.py', 'kraken_futures_readonly.py', 'kdd_futures_economics.py',
     'patrimonio_4tf.py',
     'mercati_spot.py', 'piano_gpt.py', 'ricerca_setup.py',
@@ -576,7 +576,7 @@ def _run_test_suites(staging: Path, *, phase: str,
     core_modules = (
         'test_decision_desk', 'test_kdd_candles', 'test_kdd_economics',
         'test_kdd_economic_sources', 'test_kdd_futures_flow',
-        'test_kdd_network_defi',
+        'test_kdd_network_defi', 'test_kdd_analytics_continuity',
     )
     measurements: dict[str, float] = {}
     for module in core_modules:
@@ -589,7 +589,7 @@ def _run_test_suites(staging: Path, *, phase: str,
         measurements[module] = checked(
             [sys.executable, '-m', 'unittest', '-q', module],
             label='suite ' + module, timeout=limit)
-    print('Test KDD: OK (tutti i sei moduli obbligatori)')
+    print('Test KDD: OK (tutti i moduli obbligatori)')
 
     packet_test = staging / 'scripts' / 'test_kdd_wallet_packet_g0.py'
     if (not packet_test.is_file()

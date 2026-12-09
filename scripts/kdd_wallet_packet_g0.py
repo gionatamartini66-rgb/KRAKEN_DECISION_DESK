@@ -1249,7 +1249,95 @@ def _spot_profile(flow, full):
     except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):return None
 
 
-def spot_flow_evidence(flow, pair, now):
+def _spot_iso(seconds):
+    return dt.datetime.fromtimestamp(seconds,UTC).isoformat(timespec="seconds")
+
+def spot_execution_tape(rows, pair, pair_key, cursor, observed):
+    """Preserve native trade identities and exact decimal amounts, not rolling totals."""
+    if not isinstance(pair_key,str) or not pair_key or not isinstance(pair,str) or pair.count("/")!=1:
+        raise ValueError("Identita mercato")
+    if not isinstance(cursor,(str,int)) or isinstance(cursor,bool) or not str(cursor).isdigit():
+        raise ValueError("Cursore")
+    if not rows or len(rows)>3000:
+        raise ValueError("Dimensione tape")
+    if any(len(r)<7 or type(r[6]) is not int or r[6]<=0 for r in rows) or any(b[6]!=a[6]+1 for a,b in zip(rows,rows[1:])):
+        raise ValueError("ID non contigui")
+    ids={r[6]:r for r in rows}
+    tape=[]
+    for trade_id,row in ids.items():
+        t,p,q=(Decimal(str(row[i])) for i in (2,0,1))
+        if not all(x.is_finite() and x>0 for x in (t,p,q)) or t>Decimal(str(observed))+2 or row[3] not in ("b","s"):
+            raise ValueError("Esecuzione invalida")
+        if tape and t<Decimal(tape[-1][1]):
+            raise ValueError("Ordine cronologico")
+        tape.append([trade_id,str(t),str(p),str(q),row[3]])
+    return {"schema":1,"pair_key":pair_key,"coppia":pair,"cursor":str(cursor),
+            "osservato_utc":_spot_iso(observed),"osservato_epoch":str(Decimal(str(observed))),"rows":tape}
+
+
+def spot_continuity(samples, pair, pair_key, *, intervals=()):
+    """Recompose actual execution IDs. Each gap starts a new, independent CVD anchor."""
+    unique={}
+    missing=0
+    try:
+        for sample in samples:
+            if not isinstance(sample,dict) or sample.get("pair_key")!=pair_key or sample.get("coppia")!=pair:
+                continue
+            tape=sample.get("tape")
+            if not tape:
+                missing+=1;continue
+            if tape.get("schema")!=1 or tape.get("pair_key")!=pair_key or tape.get("coppia")!=pair or sample.get("osservato_utc")!=tape.get("osservato_utc"):
+                raise ValueError("Tape estraneo")
+            observed=float(Decimal(tape["osservato_epoch"]))
+            if not math.isfinite(observed) or _spot_iso(observed)!=tape["osservato_utc"]:raise ValueError("Orario tape")
+            rows=[[p,q,t,side,"","",i] for i,t,p,q,side in tape["rows"]]
+            valid=spot_execution_tape(rows,pair,pair_key,tape["cursor"],observed)
+            for i,t,p,q,side in valid["rows"]:
+                value=(Decimal(t),Decimal(p),Decimal(q),side)
+                if i in unique and unique[i]!=value:
+                    raise ValueError("ID contrastante")
+                unique[i]=value
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,ArithmeticError):
+        return {"stato":"NON_VERIFICATO","pair_key":pair_key,"coppia":pair,"segmenti":[]}
+    segments=[]
+    for i,(t,p,q,side) in sorted(unique.items()):
+        if segments and t<segments[-1][-1][1]:
+            return {"stato":"NON_VERIFICATO","pair_key":pair_key,"coppia":pair,"segmenti":[]}
+        if not segments or i!=segments[-1][-1][0]+1:
+            segments.append([])
+        segments[-1].append((i,t,p,q,side))
+    def sums(rows):
+        base=sum((q if side=="b" else -q for _,t,p,q,side in rows),Decimal(0))
+        quote=sum((p*q if side=="b" else -p*q for _,t,p,q,side in rows),Decimal(0))
+        return {"n":len(rows),"delta_base":str(base),"delta_quote":str(quote)}
+    out=[]
+    for seg in segments:
+        # Cumulative values on observed hour boundaries; no extrapolation
+        # beyond the first and last attested execution.
+        checkpoints=[];base=Decimal(0);quote=Decimal(0);j=0
+        start_hour=(int(seg[0][1])//3600+1)*3600
+        end_hour=int(seg[-1][1])//3600*3600
+        for end in range(max(start_hour,end_hour-72*3600),end_hour+1,3600):
+            while j<len(seg) and seg[j][1]<end:
+                _,_,p,q,side=seg[j];signed=q if side=="b" else -q
+                base+=signed;quote+=p*signed;j+=1
+            checkpoints.append({"fine_utc":_spot_iso(end),"delta_base_cumulato":str(base),"delta_quote_cumulato":str(quote),"n":j})
+        out.append({"id_da":seg[0][0],"id_a":seg[-1][0],"inizio_utc":_spot_iso(float(seg[0][1])),
+                    "fine_utc":_spot_iso(float(seg[-1][1])),"cvd_relativo":sums(seg),"punti_cvd_orari":checkpoints})
+    closed=[]
+    for start,end in intervals:
+        lo,hi=Decimal(str(start)),Decimal(str(end))
+        if lo>=hi:raise ValueError("Intervallo invertito")
+        matching=next((x for x in segments if x[0][1]<=lo and x[-1][1]>=hi),None)
+        closed.append({"inizio_utc":_spot_iso(start),"fine_utc":_spot_iso(end),
+                       "stato":"COMPLETO" if matching else "NON_COPERTO",
+                       "misure":sums([x for x in matching if lo<=x[1]<hi]) if matching else None})
+    return {"stato":"SEGMENTI_ATTESTATI" if out else "NON_RICOSTRUIBILE",
+            "pair_key":pair_key,"coppia":pair,"segmenti":out,"intervalli_chiusi":closed,
+            "campioni_senza_tape":missing,"lacune_tra_segmenti":max(0,len(out)-1),
+            "limite":"CVD relativo al primo ID di ogni segmento; mai sommare segmenti separati o finestre mobili."}
+
+def spot_flow_evidence(flow, pair, now, pair_key=None):
     flow = flow if isinstance(flow, dict) else {}
     flow_time = _analytic_time(flow.get("osservato_utc"), now)
     same = flow.get("coppia") == pair
@@ -1308,7 +1396,71 @@ def spot_flow_evidence(flow, pair, now):
         spot["delta_4h"] = {k: _analytic_value(flow["delta_4h"].get(k))
                             for k in ("numero_trade", "acquisti_aggressivi_quote", "vendite_aggressive_quote", "delta_quote", "percentuale_netto_su_volume") if k in flow["delta_4h"]}
     spot["profilo_volumi_4h"]=_spot_profile(flow,full)
+    if pair_key and same and flow.get("pair_key")==pair_key and flow.get("tape"):
+        result=spot_continuity([flow],pair,pair_key)
+        if result["stato"]=="SEGMENTI_ATTESTATI":
+            spot["pair_key"]=pair_key
+            spot["tape"]=flow["tape"]
+            spot["sequenza_esecuzioni"]=result
     return spot
+
+
+def periodic_economic_provenance(raw,now):
+    if not isinstance(raw,dict) or not set(raw)<={"primary_events","macro_context"}:
+        raise PacketError("Provenienza economica periodica")
+    for name,row in raw.items():
+        if (not isinstance(row,dict) or row.get("role")!="EVIDENZE_PERIODICHE_RIVALIDATE"
+                or any(not re.fullmatch(r"[a-f0-9]{64}",str(row.get(k,""))) for k in ("observation_id","sha256"))
+                or when(row["osservato_utc"],name)>now+dt.timedelta(minutes=2)):
+            raise PacketError("Identita economica periodica")
+    return raw
+
+
+def historic_analytics(raw,positions,shortlist,now):
+    def _history_time(v):return when(v,"storico analitico")
+    if raw is None:return None
+    if not isinstance(raw,dict) or raw.get("schema")!="kdd_storico_analitico_v001":
+        raise PacketError("Schema storico analitico")
+    if raw.get("stato")=="NON_VERIFICATO":
+        return {"schema":raw["schema"],"stato":"NON_VERIFICATO","limite":"Archivio non verificato"}
+    if raw.get("stato")!="STORICO_NON_ATTESTA_FRESCHEZZA" or raw.get("limite_osservazioni_per_famiglia")!=48:
+        raise PacketError("Statuto storico analitico")
+    lo=_history_time(raw["da_utc"]);hi=_history_time(raw["fino_utc"])
+    if not lo<hi<=now or hi-lo>dt.timedelta(days=3):raise PacketError("Intervallo storico")
+    roster={((r.get("analisi_4tf") or {}).get("coppia"),(r.get("analisi_4tf") or {}).get("pair_key")) for r in positions}
+    roster.update((r.get("coppia_analisi"),(r.get("analisi_candidato_4tf") or {}).get("pair_key") or (r.get("origine_scanner") or {}).get("pair_key")) for r in shortlist)
+    tokens={canonical_wallet_alias(r.get("token") or "") for r in positions+shortlist}
+    import re
+    def provenance(rows):
+        if not isinstance(rows,list) or len(rows)>48:raise PacketError("Provenienza storica")
+        for r in rows:
+            if not all(re.fullmatch(r"[a-f0-9]{64}",r.get(k,"")) for k in ("observation_id","sha256")) or not lo<=_history_time(r["osservato_utc"])<=hi:
+                raise PacketError("Identita storica")
+    provenance(raw["provenienza_futures"])
+    spot=[]
+    for r in raw["spot"]:
+        if (r.get("coppia"),r.get("pair_key")) not in roster:continue
+        provenance(r.get("provenienza"))
+        if r.get("stato") not in ("SEGMENTI_ATTESTATI","NON_RICOSTRUIBILE","NON_VERIFICATO"):raise PacketError("Stato sequenza")
+        last=0
+        for seg in r["segmenti"]:
+            a,b=seg["id_da"],seg["id_a"];v=seg["cvd_relativo"]
+            if type(a) is not int or type(b) is not int or not last<a<=b or v["n"]!=b-a+1:raise PacketError("ID storici")
+            if _history_time(seg["inizio_utc"])>_history_time(seg["fine_utc"]) or _history_time(seg["fine_utc"])>hi:raise PacketError("Orario segmento")
+            if any(_analytic_value(v.get(k)) is None for k in ("delta_base","delta_quote")):raise PacketError("Delta storico")
+            last=b
+        spot.append(r)
+    future=raw["futures"]
+    if future.get("stato")!="STORICO_NON_ATTESTA_FRESCHEZZA":raise PacketError("Futures storico")
+    allowed_ids={r["observation_id"] for r in raw["provenienza_futures"]}
+    rows=[]
+    for r in future["righe"]:
+        c=r["contratto"]
+        if canonical_wallet_alias(c.get("token") or "") not in tokens:continue
+        if not set(r["fonti"])<=allowed_ids:raise PacketError("Origine contrattuale")
+        if not re.fullmatch(r"PF_[A-Z0-9]{2,32}",c.get("strumento","")):raise PacketError("Contratto storico")
+        rows.append(r)
+    return dict(raw,spot=spot,futures=dict(future,righe=rows))
 
 
 def analytic_evidence(snapshot, dossier, positions, shortlist, now):
@@ -1351,7 +1503,7 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
         token, pair = item.get("token"), item.get("coppia_analisi")
         if token not in selected or selected[token] != pair:
             continue
-        spot=spot_flow_evidence(item.get("flusso_spot_kraken"),pair,now)
+        spot=spot_flow_evidence(item.get("flusso_spot_kraken"),pair,now,item.get("kraken_pair_key"))
         fund = item.get("fondamentali_coingecko")
         fund = fund if isinstance(fund, dict) else {}
         ft = _analytic_time(fund.get("aggiornato_utc"), now)
@@ -1528,9 +1680,12 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
                     and r.get("pair_key")==tech.get("pair_key") and tech.get("pair_key")
                     and pos.get("stato_identita")=="VALIDA"):
                 row.update(coppia=pair,pair_key=tech["pair_key"],stato=r.get("stato"),
-                           flusso=spot_flow_evidence(r.get("flusso"),pair,now))
+                           flusso=spot_flow_evidence(r.get("flusso"),pair,now,tech["pair_key"]))
         spot_holdings.append(row)
     return {"stato": "EVIDENZE_CON_LIMITI",
+            **({"capacita_analitiche_v2":True} if dossier.get("capacita_analitiche_v2") is True else {}),
+            **({"provenienza_economica_periodica":periodic_economic_provenance(dossier["provenienza_economica_periodica"],now)} if "provenienza_economica_periodica" in dossier else {}),
+            **({"storico_analitico":historic_analytics(dossier["storico_analitico"],positions,shortlist,now)} if "storico_analitico" in dossier else {}),
             "flussi_spot_patrimonio":spot_holdings,
             "benchmark_copertura": {"fonte": "Binance Spot pubblico", **bn_time,
                 "stato": str(bn.get("status") or "MANCANTE")[:35],

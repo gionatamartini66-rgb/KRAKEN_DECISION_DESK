@@ -50,6 +50,36 @@ MACRO_RELEASE_FEEDS=(
     ("EU_COUNCIL_RSS","https://www.consilium.europa.eu/en/rss/pressreleases.ashx",
      "PROVVEDIMENTI_GEOPOLITICI_UE"),
 )
+UK_MACRO_RELEASE_FEED=("UK_SANCTIONS_NEWS",
+    "https://www.gov.uk/api/search.json?filter_content_store_document_type=news_story&q=sanctions&order=-public_timestamp&count=10",
+    "PROVVEDIMENTI_GEOPOLITICI_UK")
+
+def _uk_sanctions_title(title):
+    low=title.lower()
+    return ("sanction" in low and any(w in low for w in
+        ("target","impos","announce","restrict","lift","remove","extend","designat","regime","package","round","trade","financial","export")))
+
+def _uk_macro_news(raw,now):
+    try:
+        x=json.loads(raw);rows=x["results"]
+        if not isinstance(rows,list) or len(rows)>10:return None
+        seen=set();out=[]
+        for r in rows:
+            title=r["title"];path=r["link"];published=_time(r["public_timestamp"])
+            if (not isinstance(title,str) or not _uk_sanctions_title(title)
+                    or not isinstance(path,str) or not re.fullmatch(r"/government/news/[a-z0-9-]+",path)
+                    or not published or published>now+dt.timedelta(minutes=2)
+                    or now-published>dt.timedelta(days=45) or path in seen):continue
+            seen.add(path)
+            out.append({"tipo":"UK_COMUNICATO_SANZIONI","categoria":UK_MACRO_RELEASE_FEED[2],
+                "titolo":title[:260],"fonte":"https://www.gov.uk"+path,"pubblicato_utc":_iso(published),
+                "aggiornato_fonte_utc":None,"precisione_pubblicazione":"PUBLIC_TIMESTAMP_GOVUK",
+                "efficacia_confermata_utc":None,"efficacia_programmata_utc":None,
+                "stato_fatto":"PUBBLICAZIONE_UFFICIALE","impatto_mercato":"NON_ATTESTATO",
+                "limite":"Data public_timestamp del catalogo GOV.UK; titolo non dimostra efficacia, destinatari o effetti."})
+        return sorted(out,key=lambda r:(r["pubblicato_utc"],r["fonte"]),reverse=True)[:MAX_MACRO_RELEASE_ITEMS]
+    except (ValueError,TypeError,KeyError,AttributeError):return None
+
 MAX_MACRO_RELEASE_ITEMS=5
 
 MAX_SAMPLES = 96
@@ -81,6 +111,13 @@ MACRO_SERIES = (
     ("EA_M3_GROWTH", "BSI", "M.U2.Y.V.M30.X.I.U2.2300.Z01.A", "variazione percentuale a/a", 65),
     ("CFTC_BTC_TFF", "CFTC", "BTC_CME_133741", "contratti futures CME Bitcoin (5 BTC/contratto)", 21),
     ("CFTC_ETH_TFF", "CFTC", "ETH_CME_146021", "contratti futures CME Ether (50 Index Points)", 21),
+)
+US_MACRO_SERIES = (
+    ("US_CPI_NSA","FRED","CPIAUCNS","indice CPI non destagionalizzato, 1982-84=100",65),
+    ("US_FEDFUNDS","FRED","FEDFUNDS","percentuale annua, media mensile effective federal funds",65),
+    ("US_FED_ASSETS","FRED","WALCL","milioni USD, attivo Federal Reserve",15),
+    ("US_DOLLAR_BROAD","FRED","DTWEXBGS","indice dollaro broad, Jan 2006=100",14),
+    ("US_TREASURY_10Y","FRED","DGS10","percentuale annua, Treasury constant maturity",10),
 )
 ISSUE_LABELS = {"governance","security","tokenomics","protocol","upgrade",
                 "migration","breaking-change","deprecation"}
@@ -393,6 +430,134 @@ def _fetch(fetch, url, *, json_data=True, digest_out=None):
                                   else type(exc).__name__)
 
 
+
+def _rss_descriptor(descriptor):
+    raw=descriptor.get("project_rss") if isinstance(descriptor,dict) else None
+    if not isinstance(raw,dict) or raw.get("tipo") not in ("COMUNICATI_PROGETTO","FORUM_GOVERNANCE"):return None
+    try:
+        u=urlparse(raw["url"])
+        if u.scheme!="https" or not u.hostname or u.username or u.password or u.port or u.query or u.fragment:return None
+    except (ValueError,TypeError,KeyError):return None
+    return raw
+
+
+def _project_rss_id(link, descriptor):
+    u=urlparse(link);base=urlparse(descriptor["url"])
+    if u.scheme!="https" or u.hostname!=base.hostname or u.username or u.password or u.port or u.query or u.fragment:
+        raise ValueError("Origine RSS")
+    if descriptor["tipo"]=="FORUM_GOVERNANCE":
+        m=re.fullmatch(r"/t/[^/]+/([1-9][0-9]*)/?",u.path)
+        if not m:raise ValueError("Topic RSS")
+        return u.hostname+":topic:"+m[1]
+    if not re.fullmatch(r"/[a-zA-Z0-9_-]+/?",u.path):raise ValueError("Comunicato RSS")
+    return u.hostname+":"+u.path.rstrip("/")
+
+
+def _project_rss_events(raw,descriptor,now):
+    if not isinstance(raw,str) or len(raw)>1_000_000 or "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
+        raise ValueError("RSS")
+    root=ET.fromstring(raw);channel=root.find("channel")
+    if root.tag!="rss" or root.get("version")!="2.0" or channel is None:raise ValueError("RSS schema")
+    rows=channel.findall("item")
+    if not 1<=len(rows)<=100:raise ValueError("RSS rows")
+    out=[];seen=set()
+    for r in rows:
+        try:
+            title=" ".join((r.findtext("title") or "").split())[:350]
+            link=r.findtext("link")
+            uid=_project_rss_id(link,descriptor)
+            published=parsedate_to_datetime(r.findtext("pubDate"))
+            if not title or published.tzinfo is None or published>now+dt.timedelta(minutes=2) or uid in seen:continue
+            category=" ".join((r.findtext("category") or "").split())[:100]
+            content=ET.tostring(r,encoding="utf-8")
+            out.append({"id":uid,"fonte":link,"titolo":title,"categoria":category,
+                "pubblicato_utc":_iso(published.astimezone(UTC)),"tipo":descriptor["tipo"],
+                "sha256_item":hashlib.sha256(content).hexdigest(),
+                "decisione_utc":None,"efficacia_programmata_utc":None,"efficacia_confermata_utc":None,
+                "stato_fatto":"PUBBLICAZIONE_DI_PROGETTO" if descriptor["tipo"]=="COMUNICATI_PROGETTO" else "DISCUSSIONE_NON_DECISIONE"})
+            seen.add(uid)
+        except (ValueError,TypeError,AttributeError,OverflowError):continue
+    return sorted(out,key=lambda r:(r["pubblicato_utc"],r["id"]),reverse=True)[:12]
+
+
+def _project_rss_read(rows,roster,now):
+    expected={p:_rss_descriptor(r["source"]) for p,r in roster.items() if _rss_descriptor(r["source"])}
+    if not isinstance(rows,list) or len(rows)!=len(expected):raise ValueError("Roster RSS")
+    out=[];seen=set()
+    for row in rows:
+        pid=row["progetto_id"];desc=expected.get(pid)
+        if not desc or pid in seen or row.get("fonte")!=desc["url"] or row.get("tipo")!=desc["tipo"]:
+            raise ValueError("Fonte progetto RSS")
+        seen.add(pid);events=row["eventi"];state=row["stato"]
+        acquired=_time(row.get("acquisito_utc"))
+        if not isinstance(events,list) or len(events)>12:raise ValueError("RSS events")
+        if state in ("OSSERVATO","STORICO_NON_AGGIORNATO"):
+            if not acquired or acquired>now+dt.timedelta(minutes=2) or not re.fullmatch(r"[a-f0-9]{64}",str(row.get("sha256_feed_originale",""))):
+                raise ValueError("Acquisizione RSS")
+        elif state in ("RINVIATO_BUDGET","NON_ACQUISITO_FUORI_REFRESH","RINVIATO_RATE_LIMIT_HTTP_429","FONTE_NON_DISPONIBILE"):
+            if events or acquired is not None:raise ValueError("RSS senza acquisizione")
+        else:raise ValueError("Stato RSS")
+        ids=set()
+        for e in events:
+            published=_time(e.get("pubblicato_utc"))
+            if (e.get("id")!=_project_rss_id(e["fonte"],desc) or e["id"] in ids
+                    or not published or published>acquired+dt.timedelta(minutes=2)
+                    or e.get("tipo")!=desc["tipo"] or not isinstance(e.get("titolo"),str)
+                    or not 1<=len(e["titolo"])<=350
+                    or e.get("stato_fatto")!=("PUBBLICAZIONE_DI_PROGETTO" if desc["tipo"]=="COMUNICATI_PROGETTO" else "DISCUSSIONE_NON_DECISIONE")
+                    or not re.fullmatch(r"[a-f0-9]{64}",str(e.get("sha256_item","")))
+                    or any(e.get(k) is not None for k in ("decisione_utc","efficacia_programmata_utc","efficacia_confermata_utc"))):
+                raise ValueError("Evento RSS alterato")
+            ids.add(e["id"])
+        changes=row.get("confronto",[])
+        if not isinstance(changes,list) or len(changes)>12:raise ValueError("Revisioni RSS")
+        for rev in changes:
+            matching=next((e for e in events if e["id"]==rev.get("id")),None)
+            if (not matching or rev.get("dopo")!=matching["sha256_item"] or rev.get("prima")==rev.get("dopo")
+                    or not re.fullmatch(r"[a-f0-9]{64}",str(rev.get("prima","")))
+                    or not _time(rev.get("acquisito_prima_utc")) or _time(rev["acquisito_prima_utc"])>acquired):
+                raise ValueError("Revisione RSS non attestata")
+        out.append(dict(row,stato_alla_lettura=("OSSERVATO" if state=="OSSERVATO" and acquired and now-acquired<=dt.timedelta(days=2)
+                   else "STORICO_NON_AGGIORNATO" if acquired else state),
+                   limite="Feed del progetto, non prova dell'identita dell'autore, voto, efficacia o impatto. Hash originale dichiarato dal produttore."))
+    return out
+
+
+def _collect_project_rss(roster,old,selected,fetch,now,paused):
+    prior={r["progetto_id"]:r for r in old.get("comunicazioni_progetto",[]) if isinstance(r,dict) and r.get("progetto_id")}
+    rows=[];calls=0
+    for p,r in roster.items():
+        desc=_rss_descriptor(r["source"])
+        if not desc:continue
+        row={"progetto_id":p,"fonte":desc["url"],"tipo":desc["tipo"],"stato":"RINVIATO_BUDGET",
+             "eventi":[],"confronto":[],"acquisito_utc":None}
+        before=prior.get(p)
+        if before:
+            try:before=_project_rss_read([before],{p:r},now)[0]
+            except (ValueError,TypeError,KeyError,AttributeError):before=None
+        if p in selected:
+            calls+=1;dig={};data,error=_fetch(fetch,desc["url"],json_data=False,digest_out=dig)
+            try:
+                if error:raise ValueError(error)
+                events=_project_rss_events(data,desc,now)
+                earlier={e["id"]:e for e in (before or {}).get("eventi",[])}
+                changes=[{"id":e["id"],"prima":earlier[e["id"]]["sha256_item"],"dopo":e["sha256_item"],
+                          "acquisito_prima_utc":before["acquisito_utc"]} for e in events
+                         if e["id"] in earlier and e["sha256_item"]!=earlier[e["id"]]["sha256_item"]]
+                row.update(stato="OSSERVATO",eventi=events,confronto=changes,acquisito_utc=_iso(now),sha256_feed_originale=dig["sha256"])
+            except (ValueError,TypeError,KeyError,ET.ParseError,AttributeError):
+                row.update(stato="FONTE_NON_DISPONIBILE",errore=error or "RSS_NON_CONFORME")
+        if row["stato"]!="OSSERVATO" and before and before.get("acquisito_utc"):
+            try:
+                checked=_project_rss_read([before],{p:r},now)[0]
+                if now-_time(checked["acquisito_utc"])<=dt.timedelta(days=30):
+                    row=dict(before,stato="STORICO_NON_AGGIORNATO",confronto=[])
+            except (ValueError,TypeError,KeyError,AttributeError):pass
+        if row["stato"]=="RINVIATO_BUDGET" and paused:row["stato"]=paused
+        rows.append(row)
+    return rows,calls
+
+
 def _governance(payload, repo, acquired):
     """A documentation PR is NOT proof of protocol approval or implementation."""
     if not isinstance(payload, list) or len(payload) > 20:
@@ -430,6 +595,7 @@ def _governance(payload, repo, acquired):
 
 def _series_url(series):
     _, flow, key, _, _ = series
+    if flow=="FRED":return "https://fred.stlouisfed.org/graph/fredgraph.csv?id="+key+"&cosd=2025-01-01"
     if flow=="CFTC" and key in ("BTC_CME_133741","ETH_CME_146021"):
         return CFTC_BTC_TFF_URL
     return ECB + flow + "/" + key + "?format=csvdata&lastNObservations=2"
@@ -594,10 +760,11 @@ def _macro_official_rss(raw, spec, now):
 
 def _macro_release_read(raw,now):
     """Source and publication integrity at every packet/bridge reread."""
-    if not isinstance(raw,list) or len(raw)!=len(MACRO_RELEASE_FEEDS):
+    if not isinstance(raw,list) or len(raw) not in (len(MACRO_RELEASE_FEEDS),len(MACRO_RELEASE_FEEDS)+1):
         raise ValueError("Macro releases source list")
+    specs=MACRO_RELEASE_FEEDS+((UK_MACRO_RELEASE_FEED,) if len(raw)>len(MACRO_RELEASE_FEEDS) else ())
     out=[]
-    for row,spec in zip(raw,MACRO_RELEASE_FEEDS):
+    for row,spec in zip(raw,specs):
         key,url,category=spec
         if (not isinstance(row,dict) or row.get("id")!=key or
                 row.get("fonte")!=url or row.get("categoria")!=category):
@@ -638,7 +805,7 @@ def _macro_release_read(raw,now):
                         or published>now+dt.timedelta(minutes=2)
                         or e.get("categoria")!=category
                         or e.get("tipo")!=("FED_COMUNICATO_MONETARIO"
-                            if key=="FED_MONETARY_RSS" else "UE_COMUNICATO_SANZIONI")
+                            if key=="FED_MONETARY_RSS" else "UK_COMUNICATO_SANZIONI" if key=="UK_SANCTIONS_NEWS" else "UE_COMUNICATO_SANZIONI")
                         or e.get("stato_fatto")!="PUBBLICAZIONE_UFFICIALE"
                         or e.get("impatto_mercato")!="NON_ATTESTATO"
                         or e.get("efficacia_confermata_utc") is not None
@@ -660,6 +827,12 @@ def _macro_release_read(raw,now):
                                 "minutes of the federal open market committee",
                                 "discount rate meetings"))):
                         raise ValueError("Fed press attribution")
+                elif key=="UK_SANCTIONS_NEWS":
+                    if (parsed.hostname!="www.gov.uk" or not re.fullmatch(r"/government/news/[a-z0-9-]+",parsed.path)
+                            or e.get("precisione_pubblicazione")!="PUBLIC_TIMESTAMP_GOVUK"
+                            or e.get("aggiornato_fonte_utc") is not None
+                            or not _uk_sanctions_title(e["titolo"])):
+                        raise ValueError("UK sanctions attribution")
                 else:
                     m=re.fullmatch(
                         r"/en/press/press-releases/([0-9]{4})/([0-9]{2})/([0-9]{2})/[a-z0-9-]+/",
@@ -954,6 +1127,55 @@ def _kraken_market_read(raw, items, now):
                 else row["stato"])
         result.append(row)
     return result
+
+
+
+def _fred_values(points,spec,now):
+    name,flow,key,unit,days=spec
+    if not isinstance(points,list) or not 1<=len(points)<=8000:raise ValueError("FRED punti")
+    by={}
+    for point in points:
+        if not isinstance(point,list) or len(point)!=2:raise ValueError("FRED punto")
+        date=dt.date.fromisoformat(point[0]);v=point[1]
+        if date>now.date() or date in by or type(v) not in (int,float) or not math.isfinite(v):raise ValueError("FRED data/valore")
+        if name in ("US_CPI_NSA","US_FED_ASSETS","US_DOLLAR_BROAD") and v<=0:raise ValueError("FRED positivo")
+        if name in ("US_CPI_NSA","US_FEDFUNDS") and date.day!=1:raise ValueError("FRED periodo mensile")
+        by[date]=v
+    latest=max(by);value=by[latest]
+    monthly=name in ("US_CPI_NSA","US_FEDFUNDS")
+    period_end=dt.date(latest.year,latest.month,calendar.monthrange(latest.year,latest.month)[1]) if monthly else latest
+    if period_end>now.date():raise ValueError("FRED periodo aperto")
+    older=sorted(d for d in by if d<latest)
+    retained=sorted(set([latest]+older[-1:]+([dt.date(latest.year-1,latest.month,1)] if name=="US_CPI_NSA" and dt.date(latest.year-1,latest.month,1) in by else [])))
+    out={"id":name,"serie":flow+"."+key,"fonte":_series_url(spec),"periodo":latest.isoformat()[:7] if monthly else latest.isoformat(),
+         "valore":value,"unita":unit,"punti_origine":[[d.isoformat(),by[d]] for d in retained],
+         "pubblicato_utc":None,"stato_pubblicazione":"NON_ATTESTATO_DAL_CSV",
+         "limite":"Serie pubblicata tramite FRED; date di osservazione non di rilascio, revisioni possibili. Attivo Fed non equivale a liquidita netta crypto."}
+    if name=="US_CPI_NSA":
+        previous=by.get(dt.date(latest.year-1,latest.month,1))
+        out["variazione_12m_pct"]=round(100*(value/previous-1),7) if previous else None
+    return out,period_end
+
+
+def _fred_csv(raw,spec,now):
+    try:
+        reader=csv.reader(io.StringIO(raw))
+        if next(reader)!=["observation_date",spec[2]]:return None
+        points=[]
+        for r in reader:
+            if len(r)!=2:return None
+            if r[1] in (".",""):continue
+            points.append([r[0],float(r[1])])
+        out,end=_fred_values(points,spec,now)
+        return dict(out,acquisito_utc=_iso(now),stato="OSSERVATO" if (now.date()-end).days<=spec[4] else "SCADUTO")
+    except (ValueError,TypeError,StopIteration,csv.Error,ArithmeticError):return None
+
+
+def _fred_read_valid(row,spec,now):
+    acquired=_time(row.get("acquisito_utc"))
+    if not acquired or acquired>now+dt.timedelta(minutes=2):raise ValueError("FRED acquisizione")
+    expected,_=_fred_values(row["punti_origine"],spec,acquired)
+    if any(row.get(k)!=v for k,v in expected.items()):raise ValueError("FRED osservazione incoerente")
 
 
 def _ecb_csv(raw, series, now):
@@ -1563,7 +1785,7 @@ def _supply_samples(roster, old, now):
     return retained,changes[:30]
 
 
-def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=None, rpc_fetch=None, collect_project_issues=False, collect_kraken_status=False, skipped_reason="RATE_LIMIT"):
+def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=None, rpc_fetch=None, collect_project_issues=False, collect_kraken_status=False, skipped_reason="RATE_LIMIT",analytics_extended=False):
     """One shared, reusable, bounded producer for all current asset identities."""
     now = _utc(now)
     roster = _roster(items)
@@ -1582,6 +1804,15 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
     if network_allowed and len(selected)<min(MAX_GOVERNANCE_CALLS,len(eligible)):
         selected += eligible[:min(MAX_GOVERNANCE_CALLS,len(eligible))-len(selected)]
     next_project=(eligible[(first+len(selected))%len(eligible)] if eligible else None)
+    rss_rows=None;rss_selected=[];rss_cursor=None
+    if analytics_extended:
+        tasks=sorted([(p,"repo") for p in eligible]+[(p,"rss") for p in roster if _rss_descriptor(roster[p]["source"])])
+        prior_task=old.get("prossima_comunicazione_progetto")
+        offset=next((i for i,t in enumerate(tasks) if list(t)==prior_task),0)
+        chosen=(tasks[offset:]+tasks[:offset])[:MAX_GOVERNANCE_CALLS] if network_allowed else []
+        selected=[p for p,t in chosen if t=="repo"]
+        rss_selected=[p for p,t in chosen if t=="rss"]
+        rss_cursor=list(tasks[(offset+len(chosen))%len(tasks)]) if tasks else None
     projects=[]
     used=0
     # Keep a bounded public event ledger through intervening rotation cycles.
@@ -1640,6 +1871,9 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
                                  if paused=="NON_ACQUISITO_FUORI_REFRESH"
                                  else "HTTP 429 upstream: nessuna richiesta supplementare"))
         projects.append(entry)
+    if analytics_extended:
+        rss_rows,extra=_collect_project_rss(roster,old,rss_selected,fetch,now,None if network_allowed else paused)
+        used+=extra
     # KDD-18: one official on-chain inflation governor read per cycle,
     # only for projects explicitly bound to a catalogued primary RPC.
     # Same single-call family, including when a public RPC is unavailable.
@@ -1777,7 +2011,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
                 row["stato"]=paused
         advisories.append(row)
     # ECB source rotation is independent from project and wallet membership.
-    series=MACRO_SERIES
+    series=MACRO_SERIES+US_MACRO_SERIES if analytics_extended else MACRO_SERIES
     past_macro={x["id"]:x for x in old.get("indicatori_macro",[])
                 if isinstance(x,dict) and x.get("id") in [s[0] for s in series]}
     macro_cursor=_eligible_cursor(cursors,"prossimo_indicatore",[s[0] for s in series])
@@ -1788,7 +2022,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
         used+=1
         raw,error=_fetch(fetch,url,json_data=False)
         current=(_cftc_btc_tff(raw,spec,now)
-                 if spec[0] in CFTC_KNOWN else _ecb_csv(raw,spec,now)) if not error else None
+                 if spec[0] in CFTC_KNOWN else _fred_csv(raw,spec,now) if spec[1]=="FRED" else _ecb_csv(raw,spec,now)) if not error else None
     else:
         error=paused
         current=None
@@ -1813,7 +2047,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
             "acquisito_utc":previous_macro["acquisito_utc"]}
         current["delta_dalla_rilevazione_precedente"]=round(
             current["valore"]-previous_macro["valore"],7)
-        current["limite_confronto"]="Delta tra osservazioni BCE, non sorpresa rispetto al consenso e non reazione di mercato"
+        current["limite_confronto"]="Delta tra osservazioni della stessa serie, non sorpresa rispetto al consenso e non reazione di mercato"
     macro=[]
     for s in series:
         if s[0]==spec[0]:
@@ -1944,7 +2178,8 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
                 "limite":"Documento aggiornato; non prova rilascio, circolazione o vendita"})
     # Two first-party Statuspage endpoints, one public GET per real refresh.
     # Do not invent a listing event from AssetPairs alone.
-    cycle=KRAKEN_STATUS_FEEDS+FINANCIAL_FEEDS+MACRO_RELEASE_FEEDS
+    macro_specs=MACRO_RELEASE_FEEDS+((UK_MACRO_RELEASE_FEED,) if analytics_extended else ())
+    cycle=KRAKEN_STATUS_FEEDS+FINANCIAL_FEEDS+macro_specs
     status_names=[feed[0] for feed in cycle]
     status_cursor=(_eligible_cursor(cursors,"prossima_fonte_esterna",status_names)
                    or _eligible_cursor(cursors,"prossimo_kraken_status",status_names))
@@ -2069,7 +2304,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
     old_macro_releases={x.get("id"):x for x in old.get("eventi_macro_ufficiali",[])
                         if isinstance(x,dict)}
     macro_releases=[]
-    for feed in MACRO_RELEASE_FEEDS:
+    for feed in macro_specs:
         fid,url,category=feed
         previous=old_macro_releases.get(fid)
         result={"id":fid,"fonte":url,"categoria":category,
@@ -2079,7 +2314,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
             used+=1
             macro_digest={}
             raw,error=_fetch(fetch,url,json_data=False,digest_out=macro_digest)
-            events=_macro_official_rss(raw,feed,now) if not error else None
+            events=(_uk_macro_news(raw,now) if fid=="UK_SANCTIONS_NEWS" else _macro_official_rss(raw,feed,now)) if not error else None
             if events is not None:
                 result.update(stato="OSSERVATO" if events else "NESSUN_EVENTO_PERTINENTE_NEL_CAMPIONE",
                               eventi=events,acquisito_utc=_iso(now),
@@ -2118,6 +2353,7 @@ def collect(now, items, previous, fetch, *, network_allowed=True, asset_pairs=No
         next_status=_cursor_after_attempt(cursors,"prossimo_kraken_status",
             status_names[0],False,status_names)
     return {"schema":SCHEMA,"acquisito_utc":_iso(now),"progetti":projects,
+            **({"comunicazioni_progetto":rss_rows,"prossima_comunicazione_progetto":rss_cursor} if analytics_extended else {}),
             "stati_coppie_kraken":kraken_status,
             "avvisi_repository":advisories,"prossimo_security":_cursor_after_attempt(cursors,"prossimo_security",sec_cursor, bool(chosen_s),security_eligible,project=True),
             "segnalazioni_repo":issues,"prossima_issue":_cursor_after_attempt(cursors,"prossima_issue",next_issue,bool(issue_selected),issue_projects,project=True),
@@ -2800,11 +3036,12 @@ def at_read(raw, items, now):
     for row in raw.get("indicatori_macro",[]):
         if not isinstance(row,dict):
             raise ValueError("Invalid ECB row")
-        matches=[s for s in MACRO_SERIES if s[0]==row.get("id")]
+        matches=[s for s in MACRO_SERIES+US_MACRO_SERIES if s[0]==row.get("id")]
         if len(matches)!=1 or row.get("fonte")!=_series_url(matches[0]):
             raise ValueError("ECB series forged")
         new=dict(row)
         if row.get("valore") is not None:
+            if matches[0][1]=="FRED":_fred_read_valid(row,matches[0],now)
             if row["id"] in CFTC_KNOWN and not _cftc_read_valid(row):
                 raise ValueError("CFTC futures report source or classification forged")
             period=str(row.get("periodo"))
@@ -2844,6 +3081,7 @@ def at_read(raw, items, now):
     # Keep original, independently validated source budget and history: this
     # reader is called by both packet build and GPT bridge (idempotent).
     return dict(raw,letto_utc=_iso(now),progetti=read_projects,
+            **({"comunicazioni_progetto":_project_rss_read(raw["comunicazioni_progetto"],_roster(items),now)} if "comunicazioni_progetto" in raw else {}),
             stati_coppie_kraken=pairs_read,
             avvisi_repository=verified_advisories if raw_advisories is not None else None,
             politiche_emissioni=verified_emissions if source_emissions is not None else None,

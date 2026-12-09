@@ -360,7 +360,12 @@ def collect(store, family, now=None, *, overrides=None):
                     for key,leg in zip(route["pair_keys"],route["mercati_sottostanti"]):
                         if catalog.get(key,{}).get("pair")==leg:roster[key]=catalog[key]
         keys=sorted(roster)
-        last=(store.get_cursor(family) or {}).get("last")
+        previous_cursor=store.get_cursor(family) or {}
+        last=previous_cursor.get("last")
+        tape_cursors=previous_cursor.get("tape_cursors",{}) if family=="spot_trades" else {}
+        tape_cursors={k:v for k,v in tape_cursors.items() if k in roster and isinstance(v,dict)
+                      and v.get("pair")==roster[k]["pair"] and isinstance(v.get("cursor"),str)
+                      and v["cursor"].isdecimal() and len(v["cursor"])<=30}
         pos=next((i+1 for i,k in enumerate(keys) if k==last),0)
         rotated=keys[pos:]+keys[:pos]
         focus=[k for k in overrides.get("focus_pairs",[]) if k in catalog][:2]
@@ -375,7 +380,11 @@ def collect(store, family, now=None, *, overrides=None):
                 if family=="spot_trades":
                     outcome=flusso_spot.fetch(row["pair"],key,now=None,
                         fetcher=count,aliases=flusso_spot.catalog_aliases(cat,key,row["pair"]),
-                        max_pages=1)
+                        max_pages=1,retain_tape=True,
+                        since_cursor=tape_cursors.get(key,{}).get("cursor"))
+                    tape=outcome.get("tape")
+                    if tape and tape.get("rows"):
+                        tape_cursors[key]={"pair":row["pair"],"cursor":tape["cursor"]}
                 else:
                     raw=count("Depth",pair=key,count=10)
                     import costi_spot
@@ -391,9 +400,10 @@ def collect(store, family, now=None, *, overrides=None):
                 "selezione_scanner_utc":(scanner or {}).get("observed_at"),
                 "limite":"La selezione storica non certifica prezzi/book attuali; campione a rotazione.",
                 "copertura":sum(r.get("stato") in ("OSSERVATO","COMPLETO_4H",
-                    "FINESTRA_4H_NON_COPERTA") for r in observations)}
+                    "FINESTRA_4H_NON_COPERTA","PAGINA_STORICA_DA_CURSORE") or isinstance(r.get("tape"),dict) for r in observations)}
         rotated_done=[r["pair_key"] for r in observations if r["pair_key"] in rotated and r["pair_key"] not in focus]
         cursor={"last":rotated_done[-1] if rotated_done else last} if observations else None
+        if cursor is not None and family=="spot_trades":cursor["tape_cursors"]=tape_cursors
         if not result["copertura"]:result["stato"]="NON_DISPONIBILE"
     elif family=="binance_catalog":
         import binance_reference
@@ -497,7 +507,7 @@ def collect(store, family, now=None, *, overrides=None):
         result=kdd_economic_sources.collect(
            now,items,previous,http,network_allowed=True,
            asset_pairs=deps["market_catalog"]["pairs"],
-           rpc_fetch=overrides.get("rpc_fetch"),collect_project_issues=True,
+           rpc_fetch=overrides.get("rpc_fetch"),collect_project_issues=True,analytics_extended=True,
            collect_kraken_status=True)
         count.calls=result.get("richieste_pubbliche",0)
         cursor=result.get("cursori")
@@ -516,7 +526,7 @@ def collect(store, family, now=None, *, overrides=None):
         candidates=[{"token":r.get("token"),"coppia_analisi":r.get("coppia_analisi")} for r in economic.get("candidati",[])]
         result=kdd_network_defi.collect(
             now,owned,candidates,fetch=overrides.get("onchain_fetch"),
-            economics=economic,previous=prior,defi_extended=True)
+            economics=economic,previous=prior,defi_extended="v002")
         if not (any(isinstance(row,dict) and row.get("stato")=="OSSERVATO"
                    for row in (result.get("fonti") or {}).values()) or
                 any(r.get("stato")=="OSSERVATO" for r in (result.get("asset_reti") or {}).get("fonti_native",{}).values()) or

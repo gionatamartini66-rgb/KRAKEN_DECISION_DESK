@@ -66,6 +66,109 @@ def private_root():
 
 
 
+def read_analytic_history(family, since, until, *, root=None, limit=500):
+    """Bounded, read-only view of the existing periodic archive; no refresh."""
+    if family not in {"spot_trades","futures_public","network_defi","primary_events","macro_context","portfolio_4tf"}:
+        raise ValueError("Famiglia non ammessa")
+    lo,hi=instant(since),instant(until)
+    if lo>hi or type(limit) is not int or not 1<=limit<=500:
+        raise ValueError("Intervallo o limite")
+    path=(Path(root) if root is not None else private_root())/"monitor.sqlite3"
+    if not path.exists():return []
+    if path.is_symlink() or not path.is_file():raise ValueError("Archivio non verificabile")
+    out=[]
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+        sql=("SELECT observation_id,run_id,observed_at,received_at,sha256,payload_z,payload_bytes "
+             "FROM observations WHERE family=? AND state='OSSERVATO' AND observed_at>=? AND observed_at<=? AND received_at<=? "
+             "ORDER BY observed_at DESC,observation_id DESC LIMIT ?")
+        for uid,rid,stamp,received,digest,compressed,size in c.execute(sql,(family,lo.isoformat(timespec="seconds"),hi.isoformat(timespec="microseconds"),hi.isoformat(timespec="microseconds"),limit)):
+            observed=instant(dt.datetime.fromisoformat(stamp))
+            if not lo<=observed<=hi or instant(dt.datetime.fromisoformat(received))>hi:continue
+            raw=zlib.decompress(compressed)
+            if len(raw)!=size or sha(raw)!=digest or uid!=sha(encode([rid,family,stamp,digest])):
+                raise ValueError("CORRUZIONE_OSSERVAZIONE")
+            obj=json.loads(raw)
+            if encode(obj)!=raw or not isinstance(obj,dict):raise ValueError("Payload non canonico")
+            out.append({"observation_id":uid,"sha256":digest,"osservato_utc":stamp,
+                        "ricevuto_utc":received,"payload":obj})
+    return list(reversed(out))
+
+
+def spot_history(pair, pair_key, since, until, *, root=None, intervals=()):
+    import flusso_spot
+    observations=read_analytic_history("spot_trades",since,until,root=root)
+    samples=[];provenance=[]
+    for o in observations:
+        rows=[r for r in o["payload"].get("coppie",[]) if r.get("pair_key")==pair_key and r.get("coppia")==pair]
+        if rows:
+            samples.extend(rows)
+            provenance.append({k:o[k] for k in ("observation_id","sha256","osservato_utc")})
+    result=flusso_spot.continuity(samples,pair,pair_key,intervals=intervals)
+    result["provenienza"]=provenance
+    result["tipo"]="STORICO_NON_ATTESTA_FRESCHEZZA"
+    return result
+
+
+def futures_history(tokens, since, until, *, root=None):
+    import kdd_futures_flow
+    return kdd_futures_flow.historical_markets(
+        read_analytic_history("futures_public",since,until,root=root),tokens,until)
+
+
+def analytic_archive_context(pairs,tokens,until,*,root=None,intervals=None,since=None,limit=48):
+    """Bounded historical consultation from the original archive; never current evidence.
+    One scan per family, no refresh, no proposal prerequisite.
+    """
+    import flusso_spot,kdd_futures_flow
+    until=instant(until);since=instant(since) if since is not None else until-dt.timedelta(days=3)
+    if not since<until or until-since>dt.timedelta(days=3) or type(limit) is not int or not 1<=limit<=500:
+        raise ValueError("Periodo storico massimo 72 ore per consultazione; selezionare un periodo precedente")
+    pairs=sorted(set((pair,key) for pair,key in pairs if isinstance(pair,str) and pair.count("/")==1 and isinstance(key,str) and key))[:204]
+    tokens=sorted(set(t for t in tokens if isinstance(t,str)))[:204]
+    obs=read_analytic_history("spot_trades",since,until,root=root,limit=limit) if pairs else []
+    futures=read_analytic_history("futures_public",since,until,root=root,limit=limit) if tokens else []
+    samples={k:[] for k in pairs}
+    provenance={k:[] for k in pairs}
+    for o in obs:
+        for r in o["payload"].get("coppie",[]):
+            key=(r.get("coppia"),r.get("pair_key"))
+            if key not in samples:continue
+            samples[key].append(r)
+            provenance[key].append({k:o[k] for k in ("observation_id","sha256","osservato_utc")})
+    spot=[dict(flusso_spot.continuity(samples[k],*k,intervals=(intervals or {}).get(k,[])),provenienza=provenance[k]) for k in pairs]
+    future=kdd_futures_flow.historical_markets(futures,tokens,until)
+    return {"schema":"kdd_storico_analitico_v001","stato":"STORICO_NON_ATTESTA_FRESCHEZZA",
+            "da_utc":iso(since),"fino_utc":iso(until),"limite_osservazioni_per_famiglia":limit,
+            "n_spot":len(obs),"n_futures":len(futures),"spot":spot,"futures":future,
+            "provenienza_futures":[{k:o[k] for k in ("observation_id","sha256","osservato_utc")} for o in futures],
+            "limite":f"Ultime {limit} osservazioni per famiglia nel periodo scelto (massimo 72h); non copertura universale. Sintesi produttore da originali SQLite verificati; non attestazione indipendente del consumer."}
+
+
+def analytic_archive_for_dossier(dossier,until,*,root=None):
+    positions=(dossier.get("patrimonio_4tf") or {}).get("posizioni",[])
+    candidates=dossier.get("candidati",[])
+    pairs=[(r.get("coppia"),r.get("pair_key")) for r in positions if isinstance(r,dict)]
+    pairs.extend((r.get("coppia_analisi"),r.get("kraken_pair_key")) for r in candidates if isinstance(r,dict))
+    tokens=[r.get("token") for r in positions+candidates if isinstance(r,dict)]
+    intervals={}
+    def add(pair,key,frames):
+        if not isinstance(pair,str) or not key or not isinstance(frames,dict):return
+        for tf,seconds in (("15m",900),("1H",3600),("4H",14400),("1D",86400)):
+            try:
+                f=frames[tf];end=instant(dt.datetime.fromisoformat(f["chiusura_utc"])).timestamp()
+                if end<=until.timestamp():
+                    x=(end-seconds,end);arr=intervals.setdefault((pair,key),[])
+                    if x not in arr:arr.append(x)
+            except (TypeError,KeyError,ValueError,AttributeError):continue
+    for r in positions:
+        if isinstance(r,dict):add(r.get("coppia"),r.get("pair_key"),r.get("timeframe"))
+    for r in candidates:
+        if isinstance(r,dict):
+            tf=r.get("tecnica_4tf") or {}
+            add(r.get("coppia_analisi"),r.get("kraken_pair_key"),tf.get("timeframe"))
+    return analytic_archive_context(pairs,tokens,until,root=root,intervals=intervals)
+
+
 def review_observations(horizon, now, *, root=None, required_tokens=None):
     """Read the existing SQLite archive, without enrolling jobs or writing.
     Selection uses the recorded actual ticker clock, not the current wallet.
@@ -1117,7 +1220,7 @@ def _real_dossier_producer(store, request_id, now):
         contract=cached_status.get("periodic_inputs_used")
         pinned={r["family"]:r for r in frozen["manifest"]["families"]}
         if (not isinstance(contract,dict) or
-                any(name not in ("market_catalog","fundamentals","network_defi","futures_account","portfolio_4tf","spot_book")
+                any(name not in ("market_catalog","fundamentals","network_defi","futures_account","portfolio_4tf","spot_book","spot_trades","futures_public","primary_events","macro_context")
                     or not isinstance(row,dict) or name not in pinned
                     or row.get("observation_id")!=pinned[name].get("observation_id")
                     or row.get("sha256")!=pinned[name].get("sha256")
@@ -1154,13 +1257,13 @@ def _real_dossier_producer(store, request_id, now):
             options["asset_pairs"]=asset_pairs
         if futures_observation is not None:
             options["futures_account_observation"]=futures_observation
-        for family,kw in (("portfolio_4tf","periodic_frames"),("spot_book","periodic_books")):
+        for family,kw in (("portfolio_4tf","periodic_frames"),("spot_book","periodic_books"),("spot_trades","periodic_spot"),("futures_public","periodic_futures"),("primary_events","periodic_primary"),("macro_context","periodic_macro")):
             item=inputs.get(family,{})
             if item.get("stato")=="RECENTE" and isinstance(item.get("osservazione"),dict):
                 options[kw]=item["osservazione"]
         quality=desk.prepara_dossier_aggiornamento(snapshot,**options)
         quality=dict(quality or {})
-        for family in ("portfolio_4tf","spot_book"):
+        for family in ("portfolio_4tf","spot_book","spot_trades","futures_public","primary_events","macro_context"):
             if quality.get("riusi_periodici",{}).get(family,0)>0:
                 used_roles[family]="EVIDENZE_PERIODICHE_RIVALIDATE"
                 used_families.add(family)
@@ -1174,6 +1277,21 @@ def _real_dossier_producer(store, request_id, now):
         dossier=desk.load("dossier_multifonte.json",{})
         if not isinstance(dossier,dict) or not dossier.get("kraken_istantanea_utc"):
             raise ValueError("DOSSIER_NON_PRODOTTO")
+        used_economics={k:dict(v,osservato_utc=pinned[k]["osservato_utc"]) for k,v in quality["periodic_inputs_used"].items()
+                        if k in ("primary_events","macro_context")}
+        if used_economics:
+            dossier["provenienza_economica_periodica"]=used_economics
+            desk.save("dossier_multifonte.json",dossier)
+        try:
+            history=analytic_archive_for_dossier(
+                dossier,instant(dt.datetime.fromisoformat(frozen["manifest"]["produced_at"])),root=store.root)
+            if history["n_spot"] or history["n_futures"]:
+                dossier["storico_analitico"]=history
+                desk.save("dossier_multifonte.json",dossier)
+        except (ValueError,TypeError,KeyError,ArithmeticError,OSError,sqlite3.Error):
+            dossier["storico_analitico"]={"schema":"kdd_storico_analitico_v001",
+                "stato":"NON_VERIFICATO","limite":"Archivio storico non verificabile; nessun dato corrente sostitutivo."}
+            desk.save("dossier_multifonte.json",dossier)
         dossier_digest=frozen_archive.persist_artifact(store,frozen,dossier,quality)
 
     expired_consumed=sorted(fam for fam in used_families

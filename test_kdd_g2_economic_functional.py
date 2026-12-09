@@ -213,6 +213,23 @@ class G2FunctionalChainTests(unittest.TestCase):
         with self.assertRaises(bridge.BridgeError):
             bridge.read_context(corrupted,now=self.clock[0])
 
+    def test_periodic_primary_reused_without_new_primary_acquisition(self):
+        previous,_,_,_=self._real_producer_to_bridge()
+        f=self.f
+        candidates=[{"token":"SOL","coppia_analisi":"SOL/USD","kraken_pair_key":"SOLUSD"}]
+        four={"posizioni":[{"token":t,"coppia":t+"/EUR","pair_key":key}
+                             for t,key in (("BTC","BTCEUR"),("ETH","ETHEUR"),("STRK","STRKEUR"))]}
+        self.clock[0]+=dt.timedelta(minutes=1)
+        with mock.patch.object(producer.desk,"request",side_effect=self.get), \
+             mock.patch.object(producer.time,"sleep"), \
+             mock.patch.object(network,"_http",side_effect=OSError("Mocked offline RPC")), \
+             mock.patch.object(primary,"collect",side_effect=AssertionError("Unnecessary primary acquisition")):
+            with producer.primary_refresh_context():
+                result=producer.economic_evidence(dict(f.snapshot,feed=[]),f.portfolio,four,candidates,self.clock[0],
+                    asset_pairs=self.pairs,previous=previous,periodic_primary=previous["monitor_fonti"])
+        self.assertTrue(result["riuso_primary_events"])
+        self.assertEqual(result["monitor_fonti"],previous["monitor_fonti"])
+
     def test_g2_structural_source_is_not_http_acquisition(self):
         identity=econ.identify("BTC","BTC/EUR","BTCEUR",catalog={
             "BTCEUR":{"pair_key":"BTCEUR","pair":"BTC/EUR","base":"BTC","quote":"EUR"}})

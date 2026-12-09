@@ -852,7 +852,7 @@ def regime_participation(base, derivatives, primary, now, previous=None):
     return out
 
 
-def regime_integrato(core, macro, now):
+def regime_integrato(core, macro, now, *, asset_evidence=None):
     """CP4: conservative final decision from ALREADY observed KDD-22 families.
 
     A BTC trend is one source family across 4H+1D. CoinGecko market change
@@ -960,10 +960,52 @@ def regime_integrato(core, macro, now):
         "nessuna_raccomandazione_operativa":True,
         "rilevazione_utc":core.get("acquisito_utc"),
         "limite":"Descrizione del mercato generale, non previsione o segnale sul singolo asset"}
+    def finish():
+        if asset_evidence is None:return out
+        diagnostics=[]
+        for row in asset_evidence:
+            trend={tf:v for tf,v in (row.get("trend") or {}).items() if tf in ("15m","1H","4H","1D") and v in ("SALITA","DISCESA","LATERALE")}
+            signs={v for v in trend.values()}
+            direction=("SALITA" if trend.get("4H")==trend.get("1D")=="SALITA" else
+                       "DISCESA" if trend.get("4H")==trend.get("1D")=="DISCESA" else
+                       "LATERALE" if trend.get("4H")==trend.get("1D")=="LATERALE" else None)
+            f=row.get("spot") or {}
+            try:
+                d=float((f.get("delta_4h") or {}).get("delta_quote")) if f.get("stato")=="DISPONIBILE" else None
+                if d is not None and not math.isfinite(d):d=None
+            except (ValueError,TypeError,OverflowError):d=None
+            derivatives=row.get("futures") or {}
+            contrary=[];favour=[];missing_asset=[]
+            if len(trend)!=4:missing_asset.append("Quattro timeframe non tutti attuali")
+            if len(signs)>1:contrary.append("Divergenza fra timeframe della stessa famiglia OHLC")
+            if d is None:missing_asset.append("Delta Spot 4H non coperto o scaduto")
+            elif direction in ("SALITA","DISCESA") and d!=0:
+                (favour if (d>0)==(direction=="SALITA") else contrary).append("Delta Spot concorde" if (d>0)==(direction=="SALITA") else "Delta Spot divergente")
+            if not derivatives:missing_asset.append("OI/CVD Futures allineati non disponibili")
+            elif direction in ("SALITA","DISCESA") and derivatives.get("delta_4h_segno") in ("POSITIVO","NEGATIVO"):
+                agrees=(derivatives["delta_4h_segno"]=="POSITIVO")== (direction=="SALITA")
+                (favour if agrees else contrary).append("CVD Futures concorde" if agrees else "CVD Futures divergente")
+            general=out["stato"]
+            divergence=direction in ("SALITA","DISCESA") and general in ("RIALZISTA","RIBASSISTA") and ((direction=="SALITA")!=(general=="RIALZISTA"))
+            if divergence:contrary.append("Posizione/candidato divergente dal regime generale")
+            diagnostics.append({"token":row.get("token"),"coppia":row.get("coppia"),"scope":row.get("scope"),
+                "trend_4tf":trend,"orientamento_4h_1d":direction,"regime_generale":general,
+                "divergenza_dal_generale":bool(divergence),"delta_spot_4h_quote":str(d) if d is not None else None,
+                "partecipazione_futures":derivatives or None,"fondamentali":row.get("fondamentali"),
+                "favorevoli":favour,"contrari":contrary,"lacune":missing_asset,
+                "famiglie":"OHLC quattro timeframe = una famiglia; Trades e Futures distinte ma non voti di prezzo indipendenti; fondamentali e macro sono contesto.",
+                "invalidazione":"Nuove chiusure, copertura Trades, OI/CVD contrattuali o cambiamento dei fatti economici."})
+        out["lettura_per_asset"]=diagnostics
+        btc_spot=next((x for x in diagnostics if x["token"] in ("BTC","XBT") and x["delta_spot_4h_quote"] is not None),None)
+        if btc_spot and "Delta Spot divergente" in btc_spot["contrari"] and out["stato"] in ("RIALZISTA","RIBASSISTA"):
+            out["qualita"]="PARZIALE_CON_CONTRADDIZIONI"
+            out["segnali_contrari"].append("Delta Spot BTC 4H divergente dal trend BTC; campione della singola coppia, non flusso globale")
+        out["limite_indipendenza"]="Nessun incremento automatico della confidenza da più timeframe, delta/CVD rappresentazioni della stessa fonte, o ripetizione del contesto macro."
+        return out
     if not (recent and btc_valid and global_valid and activity_valid):
-        return out
+        return finish()
     if preliminary not in allowed or preliminary=="INDETERMINATO":
-        return out
+        return finish()
     # Recalculate the two independent directional assertions from their
     # retained numerical/technical facts, rather than trusting a saved label.
     change=global_row["variazione_24h_pct"]
@@ -981,7 +1023,7 @@ def regime_integrato(core, macro, now):
     if expected!=preliminary:
         out["segnali_contrari"].append("Etichetta tecnica non coerente con trend BTC e variazione aggregata")
         out["informazioni_mancanti"].append("Ricalcolo del regime tecnico richiesto")
-        return out
+        return finish()
     # A sideways 4H/1D versus moving capital, a 4H/1D disagreement or
     # global change opposite to BTC is a transition: never a trend confirmed.
     if preliminary=="TRANSIZIONE":
@@ -1009,7 +1051,7 @@ def regime_integrato(core, macro, now):
     # Macro headlines are hypotheses, not counted confirmation of trends.
     out["famiglie_conferma"]=["TREND_BTC_4H_1D","CAPITALIZZAZIONE_E_ATTIVITA_AGGREGATA"]
     out["informazioni_mancanti"]=missing
-    return out
+    return finish()
 
 
 def decision_context(identity, fundamental, event):
@@ -1324,12 +1366,29 @@ def project_events_view(row, verified_primary):
             "ipotesi_economica":"Il documento potrebbe modificare il giudizio se confermato e pertinente",
             "controipotesi":"La fonte non dimostra esecuzione, impatto sul conto o causalità di prezzo",
             "condizione_di_riesame":"Verificare documento originale, stato attuale ed eventuale esecuzione"})
+    if project and isinstance(verified_primary,dict):
+        for feed in verified_primary.get("comunicazioni_progetto",[]) or []:
+            if feed.get("progetto_id")!=project:continue
+            for event in feed.get("eventi",[])[:5]:
+                published=stamp(event["pubblicato_utc"])
+                current=feed.get("stato_alla_lettura")=="OSSERVATO" and read_time and published and read_time-published<=dt.timedelta(days=30)
+                events.append({"tipo":event["tipo"],"categoria":"COMUNICAZIONE_PROGETTO",
+                    "fonte":event["fonte"],"pubblicato_utc":event["pubblicato_utc"],
+                    "acquisito_utc":feed.get("acquisito_utc"),
+                    "efficacia_programmata_utc":None,"efficacia_confermata_utc":None,
+                    "stato_prova":event["stato_fatto"] if current else "STORICO_NON_RICONFERMATO",
+                    "dettaglio":{"titolo":event.get("titolo"),"id":event.get("id"),"categoria_feed":event.get("categoria"),
+                                "sha256_item":event.get("sha256_item"),"revisioni_item":[x for x in feed.get("confronto",[]) if x.get("id")==event.get("id")]},
+                    "fatto":"Pubblicazione nel feed del progetto",
+                    "ipotesi_economica":"Valutare il contenuto e la pertinenza economica",
+                    "controipotesi":"Una pubblicazione o discussione non attesta decisione, efficacia o impatto",
+                    "condizione_di_riesame":"Verificare documento integrale e attuazione"})
     if not project:
         state="IDENTITA_NON_VERIFICATA"
     elif any(e["stato_prova"] in ("VERIFICATO","COMUNICAZIONE_UFFICIALE",
               "DOCUMENTO_REPOSITORY","PROPOSTA_DOCUMENTALE","CONFRONTO_DOCUMENTALE",
               "SEGNALAZIONE_NON_CONFERMA","PROGRAMMA_PRIMARIO","MASSIMO_PRIMARIO_PROGRAMMATO",
-              "OSSERVAZIONE_API","CONFRONTO_RPC") for e in events):
+              "OSSERVAZIONE_API","CONFRONTO_RPC","PUBBLICAZIONE_DI_PROGETTO","DISCUSSIONE_NON_DECISIONE") for e in events):
         state="EVENTI_O_DOCUMENTI_RILEVANTI_NEL_CAMPIONE"
     elif events:
         state="SOLO_EVIDENZE_STORICHE_O_NON_RICONFERMATE"
@@ -1344,7 +1403,7 @@ def project_events_view(row, verified_primary):
                 event.get("efficacia_programmata_utc") or "DATA_NON_ATTESTATA")
     # Missing coverage is explicit even if no events occurred in sampled feeds.
     families={}
-    for name in ("progetti","segnalazioni_repo","avvisi_repository"):
+    for name in ("progetti","segnalazioni_repo","avvisi_repository")+(("comunicazioni_progetto",) if isinstance(verified_primary,dict) and "comunicazioni_progetto" in verified_primary else ()):
         rows=verified_primary.get(name) if isinstance(verified_primary,dict) else []
         match=next((x for x in rows if isinstance(x,dict) and
                     x.get("progetto_id")==project),{}) if isinstance(rows,list) else {}
@@ -1381,7 +1440,7 @@ def macro_transmission(facts):
               "riesame":"Confrontare cambio BCE, book FX Kraken, prezzo token e scostamento stablecoin.",
               "limite":"Sensibilita di una unita USD, non esposizione o rendimento del portafoglio."}
     liquid=[{"tipo":k,"fonte":current[k].get("fonte"),"periodo":current[k].get("periodo")}
-            for k in ("EA_M3_GROWTH","ECB_DEPOSIT_RATE","ECB_MAIN_REFI_RATE","ETF_BTC_FARSIDE","ETF_ETH_FARSIDE","STABLECOIN_LLAMA")
+            for k in ("EA_M3_GROWTH","ECB_DEPOSIT_RATE","ECB_MAIN_REFI_RATE","ETF_BTC_FARSIDE","ETF_ETH_FARSIDE","STABLECOIN_LLAMA","US_FEDFUNDS","US_FED_ASSETS","US_TREASURY_10Y","US_DOLLAR_BROAD","US_CPI_NSA")
             if k in current]
     return [currency,{"famiglia":"LIQUIDITA_E_ACCESSO","stato":"FATTI_CORRENTI" if liquid else "NON_VALUTABILE",
              "fonti_correnti":liquid,
@@ -1464,6 +1523,7 @@ def macro_primary_context(primary, published_feed, now):
             "fonte":indicator.get("fonte"),"pubblicato_utc":None,
             "periodo":indicator.get("periodo"),"acquisito_utc":indicator.get("acquisito_utc"),
             "valore":indicator.get("valore"),"unita":indicator.get("unita"),
+            **({"variazione_12m_pct":indicator.get("variazione_12m_pct")} if key=="US_CPI_NSA" else {}),
             "stato_prova":state,
             "possibile_conseguenza":"Indicatori monetari e futures possono modificare le condizioni di rischio",
             "interpretazione_alternativa":"Una variazione non dimostra flussi crypto o causalita di mercato",
@@ -1497,10 +1557,10 @@ def macro_primary_context(primary, published_feed, now):
     previous_titles=published_feed.get("fonti_ufficiali") or []
     duplicate_links=len({row.get("url") for row in previous_titles
                          if isinstance(row,dict) and row.get("url") in urls})
-    geo=[v for v in facts if v.get("tipo")=="UE_COMUNICATO_SANZIONI"]
+    geo=[v for v in facts if v.get("tipo") in ("UE_COMUNICATO_SANZIONI","UK_COMUNICATO_SANZIONI")]
     monetary=[v for v in facts if v.get("tipo")=="FED_COMUNICATO_MONETARIO"]
     monetary+= [v for v in facts if v.get("tipo") in (
-        "ECB_DEPOSIT_RATE","ECB_MAIN_REFI_RATE","EA_HICP","EA_M3_GROWTH")]
+        "ECB_DEPOSIT_RATE","ECB_MAIN_REFI_RATE","EA_HICP","EA_M3_GROWTH","US_FEDFUNDS","US_FED_ASSETS","US_TREASURY_10Y","US_CPI_NSA")]
     def scenario(family,obs,question,alternative,recheck):
         current=next((x for x in obs if x.get("stato_prova") in
             ("OSSERVATO","PUBBLICAZIONE_RECENTE")),None)
@@ -1527,8 +1587,8 @@ def macro_primary_context(primary, published_feed, now):
             "Verificare destinatari, entrata in vigore, giurisdizione e operativita effettiva")]
     return {
         "stato":"CON_EVIDENZE_DATATE" if facts else "NESSUN_DATO_VERIFICABILE_NEL_CAMPIONE",
-        "fatti":facts[:20],"fatti_totali_nel_campione":len(facts),
-        "fatti_non_mostrati":max(0,len(facts)-20),
+        "fatti":facts[:32] if any(str(x.get("tipo","")).startswith("US_") for x in facts) else facts[:20],"fatti_totali_nel_campione":len(facts),
+        "fatti_non_mostrati":max(0,len(facts)-(32 if any(str(x.get("tipo","")).startswith("US_") for x in facts) else 20)),
         "scenari_condizionali":scenarios,
         "canali_trasmissione":macro_transmission(facts),
         "copertura_fonti":source_coverage,
