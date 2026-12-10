@@ -7,6 +7,7 @@ Digest comparisons prove local byte consistency, NOT remote origin authenticatio
 from __future__ import annotations
 import argparse
 import contextlib
+import copy
 import fcntl
 import tempfile
 import datetime as dt
@@ -723,6 +724,42 @@ def spot_flow_at_read(spot, moment, market_recent, pair_key=None):
     return out
 
 
+def candle_evidence_at_read(frame, *, label, pair, pair_key, state, moment):
+    """Project only previously validated candle evidence; never detect again.
+
+    Preserve the original recognizer schema and all event/context fields. A
+    read-time freshness label applies to the observation, not to a promise
+    that each historical event is still actionable. No saved evidence is
+    different from a verified observation with an empty figure list.
+    """
+    import kdd_candles
+    frame = frame if isinstance(frame, dict) else {}
+    closed = frame.get("figure_candlestick")
+    view = {"timeframe": label, "coppia": pair, "pair_key": pair_key,
+            "stato_timeframe_alla_lettura": state,
+            "disponibilita_figure_chiuse": "NON_ACQUISITA",
+            "stato_alla_lettura": "NON_ACQUISITA",
+            "stato_alla_rilevazione": None, "rilevazione_utc": None,
+            "chiusura_utc": None, "fonte": None, "mercato": None,
+            "storico": None, "evidenza_chiusa": None,
+            "formazione_alla_lettura": kdd_candles.forming_at_read(None, moment),
+            "limite": "Evidenza chiusa non conservata o non acquisita; assenza di dati non significa assenza di figure."}
+    if closed is None:
+        return view
+    fresh = state == "AGGIORNATO" and closed["stato"] == "AGGIORNATO"
+    view.update(disponibilita_figure_chiuse="VERIFICATA",
+                stato_alla_lettura="AGGIORNATO" if fresh else "SCADUTO",
+                stato_alla_rilevazione=closed["stato"],
+                rilevazione_utc=closed["rilevazione_utc"],
+                chiusura_utc=closed["chiusura_utc"], fonte=closed["fonte"],
+                mercato="KRAKEN_SPOT", storico=not fresh,
+                evidenza_chiusa=copy.deepcopy(closed),
+                formazione_alla_lettura=kdd_candles.forming_at_read(
+                    copy.deepcopy(frame.get("formazione_candlestick")), moment),
+                limite="Osservazioni deterministiche alla rilevazione, anche di eventi precedenti; nessun segnale operativo. Non attribuire allo storico freschezza attuale.")
+    return view
+
+
 def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
     """Keep scanner evidence attributable and recalculate freshness for GPT.
 
@@ -816,6 +853,11 @@ def scanner_candidates_at_read(rows, *, snapshot, moment, multifonte=None):
                               "livelli_strutturali":frame.get("livelli_strutturali") if fresh else None,
                               "figure":frame.get("figure",[]) if fresh else [],
                               "motivo":frame.get("motivo")}
+            # Candidate evidence has passed verified_candidate_frame above.
+            # Old summaries without the original series remain unverified.
+            observed[label]["figure_candlestick_alla_lettura"] = candle_evidence_at_read(
+                evidence, label=label, pair=pair, pair_key=tech_key or origin_key,
+                state=observed[label]["stato"], moment=moment)
             if evidence is not None:
                 observed[label]["evidenza_4tf"]=evidence
                 observed[label]["evidenza_storica"]=not fresh
@@ -1065,16 +1107,25 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                         except (ValueError,KeyError,TypeError,OverflowError) as exc:
                             raise BridgeError("Formazione OHLCV non verificabile: "+label) from exc
                     if f.get("figure_candlestick") is not None:
-                        figure_read_states[label] = {
-                            "stato_alla_lettura": state,
-                            "stato_alla_rilevazione": f["figure_candlestick"]["stato"],
-                            "rilevazione_utc": f["figure_candlestick"]["rilevazione_utc"],
-                            "storico": state != "AGGIORNATO"}
-                        if "formazione_candlestick" in f:
-                            figure_read_states[label]["formazione_alla_lettura"]=kdd_candles.forming_at_read(f["formazione_candlestick"],moment)
+                        pair, pair_key = tf.get("coppia"), tf.get("pair_key")
+                        if (not isinstance(pair, str) or pair.count("/") != 1
+                                or not isinstance(token, str)
+                                or wallet.canonical_wallet_alias(pair.split("/")[0]) != wallet.canonical_wallet_alias(token)
+                                or not isinstance(pair_key, str) or not wallet.KRAKEN_PAIR_KEY.fullmatch(pair_key)):
+                            raise BridgeError("Identita mercato figure non coerente: "+label)
+                    figure_read_states[label] = candle_evidence_at_read(
+                        f, label=label, pair=tf.get("coppia"), pair_key=tf.get("pair_key"),
+                        state=state, moment=moment)
                     states[label] = state
         if len(states) != 4:
             states = {k: states.get(k, "NON_DISPONIBILE") for k in FRAMES}
+        # Missing frames must not be interpreted as a negative recognition.
+        for label in FRAMES:
+            if label not in figure_read_states:
+                figure_read_states[label] = candle_evidence_at_read(
+                    None, label=label, pair=tf.get("coppia") if isinstance(tf, dict) else None,
+                    pair_key=tf.get("pair_key") if isinstance(tf, dict) else None,
+                    state=states[label], moment=moment)
         # Do not reuse the packet's historical four-frame verdict as current.
         import kdd_candles
         read_frames = {}
