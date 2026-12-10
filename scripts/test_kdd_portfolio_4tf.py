@@ -102,14 +102,19 @@ class PortfolioFourTFTests(unittest.TestCase):
         bad=copy.deepcopy(tech["evidenza_4tf"]);bad["ema20"]="999"
         with self.assertRaises(packet.PacketError):packet.verified_candidate_frame(bad,"4H","ALT/USD","PAIRALT",later)
     def test_rt99_11_01_ordinary_consumer_exposes_original_candles(self):
-        """Real 4TF producer, packet, original graph, bridge and Drive reader."""
+        """Real 4TF producer, packet, original graph and selected-file bridge."""
+        from scripts import kdd_bridge_g2 as bridge
+        self.assert_rt99_11_01_candle_contract(
+            lambda bundle, when: bridge.read_context(
+                bundle, now=when, expected_sha256=bridge.digest(bundle)))
+
+    def assert_rt99_11_01_candle_contract(self, read_context):
+        """Shared discriminator; no dependency on the chat-only Drive reader."""
         import copy
         import html
         import re
         import serve
         from scripts import kdd_bridge_g2 as bridge
-        from scripts import kdd_gpt_drive_retriever as retriever
-        from scripts import test_kdd_gpt_drive_retriever as drive_fixture
 
         def evidence_net(endpoint, **kwargs):
             result = self.net(endpoint, **kwargs)
@@ -151,16 +156,9 @@ class PortfolioFourTFTests(unittest.TestCase):
         origin = bridge.canonical(bundle)
         pkt = bundle["packet"]
         snap = bundle["packet_sha256"]
-        files,blobs = drive_fixture.publication_files(bundle,"rt99-11-01")
-        for f in files:
-            f.update(version="1",headRevisionId="fixture")
-        def read(when):
-            return retriever.kdd_get_latest_verified_dossier(
-                drive_fixture.FakeDrive(drive_fixture.pages_from(files),blobs),
-                drive_fixture.FOLDER,now=when)["contesto_kdd"]
-        fresh = read(self.now)
+        fresh = read_context(bundle,self.now)
         later = self.now+dt.timedelta(days=2)
-        aged = read(later)
+        aged = read_context(bundle,later)
         self.assertEqual(fresh,bridge.read_context(bundle,now=self.now,
                             expected_sha256=bridge.digest(bundle)))
         self.assertEqual(fresh["n_posizioni"],1)
