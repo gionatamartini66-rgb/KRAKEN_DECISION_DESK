@@ -101,6 +101,138 @@ class PortfolioFourTFTests(unittest.TestCase):
         packet.verified_candidate_frame(tech["evidenza_4tf"],"4H","ALT/USD","PAIRALT",later)
         bad=copy.deepcopy(tech["evidenza_4tf"]);bad["ema20"]="999"
         with self.assertRaises(packet.PacketError):packet.verified_candidate_frame(bad,"4H","ALT/USD","PAIRALT",later)
+    def test_rt99_11_01_ordinary_consumer_exposes_original_candles(self):
+        """Real 4TF producer, packet, original graph and selected-file bridge."""
+        from scripts import kdd_bridge_g2 as bridge
+        self.assert_rt99_11_01_candle_contract(
+            lambda bundle, when: bridge.read_context(
+                bundle, now=when, expected_sha256=bridge.digest(bundle)))
+
+    def assert_rt99_11_01_candle_contract(self, read_context):
+        """Shared discriminator; no dependency on the chat-only Drive reader."""
+        import copy
+        import html
+        import re
+        import serve
+        from scripts import kdd_bridge_g2 as bridge
+
+        def evidence_net(endpoint, **kwargs):
+            result = self.net(endpoint, **kwargs)
+            rows = result[kwargs["pair"]]
+            # Three closed hammers: invalidation, reaction and pending.
+            # The last (unclosed) sample breaches the pending hammer's low.
+            shapes = [(100,100.25,99,100.1), (99,99.5,98,98.5),
+                      (100,100.25,99,100.1), (100,102,99.9,101),
+                      (100,100.25,99,100.1), (98.8,99,97,98.9)]
+            for row, (o,h,l,c) in zip(rows[-6:], shapes):
+                row[1:6] = [str(x) for x in (o,h,l,c,c)]
+            return result
+
+        tokens = ["BTC"]
+        source = self.source(tokens)
+        wallet = {"posizioni": positions(tokens)}
+        candidate = {"token":"ALT", "coppia_analisi":"ALT/USD",
+                     "kraken_pair_key":"PAIRALT",
+                     "origine_scanner":{"pair_key":"PAIRALT",
+                         "osservato_utc":self.now.isoformat()}}
+        source["schede_v02"] = [candidate]
+        catalog = catalogue(tokens+["ALT"])
+        holdings = wallet_tf.collect(wallet, source, asset_pairs=catalog,
+                    fetch=evidence_net, now=self.now, pause=lambda _:None)
+        external = wallet_tf.collect_candidates([candidate], asset_pairs=catalog,
+                    fetch=evidence_net, now=self.now, pause=lambda _:None)
+        holding = holdings["posizioni"][0]
+        opportunity = external["candidati"][0]
+        report = desk.build_report(source,wallet,{}, {},[])
+        report["fotografia_portafoglio_sha256"] = holdings["portafoglio_sha256"]
+        doc = {"schema":3, "kraken_istantanea_utc":source["rilevazione_utc"],
+               "fotografia_portafoglio_sha256":holdings["portafoglio_sha256"],
+               "patrimonio_4tf":holdings,
+               "candidati":[dict(candidate,tecnica_4tf=opportunity)]}
+        for name,obj in [("portafoglio.json",wallet),("ultimo_report.json",report),
+                         ("dossier_multifonte.json",doc),("ultima_rilevazione.json",source)]:
+            (self.root/name).write_text(json.dumps(obj))
+        bundle = bridge.prepare(self.root, now=self.now, _fixture=True)
+        origin = bridge.canonical(bundle)
+        pkt = bundle["packet"]
+        snap = bundle["packet_sha256"]
+        fresh = read_context(bundle,self.now)
+        later = self.now+dt.timedelta(days=2)
+        aged = read_context(bundle,later)
+        self.assertEqual(fresh,bridge.read_context(bundle,now=self.now,
+                            expected_sha256=bridge.digest(bundle)))
+        self.assertEqual(fresh["n_posizioni"],1)
+        self.assertEqual(len(fresh["candidati_scanner_alla_lettura"]),1)
+        self.assertTrue(fresh["nessun_ordine"])
+        def views(context):
+            return [context["copertura"][0]["figure_candlestick_alla_lettura"],
+                    {k:v["figure_candlestick_alla_lettura"] for k,v in
+                     context["candidati_scanner_alla_lettura"][0]["quattro_tf"]["timeframe"].items()}]
+        original_groups = [holding,opportunity]
+        packet_groups = [pkt["patrimonio"]["posizioni"][0]["analisi_4tf"],
+                        pkt["opportunita_esterne_scanner"][0]["analisi_candidato_4tf"]]
+        for original_tech,pkt_tech,current,old in zip(original_groups,packet_groups,
+                                                       views(fresh),views(aged)):
+            for label,original_frame in original_tech["timeframe"].items():
+                with self.subTest(pair=original_tech["coppia"],tf=label):
+                    frame = pkt_tech["timeframe"][label]
+                    frame = frame.get("evidenza_4tf",frame)
+                    evidence = original_frame["figure_candlestick"]
+                    self.assertEqual(frame["figure_candlestick"],evidence)
+                    self.assertEqual(current[label]["evidenza_chiusa"],evidence)
+                    self.assertEqual(old[label]["evidenza_chiusa"],evidence)
+                    self.assertEqual(current[label]["coppia"],original_tech["coppia"])
+                    self.assertEqual(current[label]["pair_key"],original_tech["pair_key"])
+                    self.assertEqual(current[label]["timeframe"],label)
+                    self.assertEqual(current[label]["fonte"],evidence["fonte"])
+                    self.assertEqual(current[label]["stato_alla_lettura"],"AGGIORNATO")
+                    self.assertEqual(old[label]["stato_alla_lettura"],"SCADUTO")
+                    self.assertTrue(old[label]["storico"])
+                    formation=frame["formazione_candlestick"]
+                    self.assertEqual(current[label]["formazione_alla_lettura"]["osservazione"],formation)
+                    self.assertEqual(current[label]["formazione_alla_lettura"]["stato"],"CAMPIONE_PROVVISORIO_DATATO")
+                    self.assertEqual(old[label]["formazione_alla_lettura"]["stato"],"CAMPIONE_PROVVISORIO_STORICO")
+                    self.assertEqual(old[label]["formazione_alla_lettura"]["osservazione"],formation)
+                    self.assertTrue(formation["figure"])
+                    self.assertTrue(all(x["stato"]=="IN_FORMAZIONE" and
+                            "risoluzione_utc" not in x for x in formation["figure"]))
+                    event_states={x["stato"] for x in evidence["figure"]
+                                  if x["figura"]=="HAMMER_PIN_BAR"}
+                    self.assertTrue({"IN_ATTESA_CONFERMA","INVALIDATA",
+                                     "REAZIONE_CHIUSA_OSSERVATA"} <= event_states,event_states)
+                    with mock.patch.object(desk,"kraken",side_effect=AssertionError("No API")):
+                        page=serve.load_evidence_chart(snap,original_tech["pair_key"],
+                                 label.lower(),now=later,bundle=bundle)
+                    events=[json.loads(html.unescape(x)) for x in
+                          re.findall(r"<pre style='white-space:pre-wrap'>(.*?)</pre>",page,re.S)]
+                    self.assertEqual(events,formation["figure"]+evidence["figure"]
+                                     if events[:len(formation["figure"])]==formation["figure"]
+                                     else evidence["figure"]+formation["figure"])
+        self.assertEqual(bridge.canonical(bundle),origin)
+
+        # The previously valid legacy packet with no source evidence must
+        # report missing evidence, not a confirmed empty list.
+        missing=copy.deepcopy(bundle)
+        tech=missing["packet"]["opportunita_esterne_scanner"][0]["analisi_candidato_4tf"]
+        del tech["timeframe"]["4H"]["evidenza_4tf"]
+        missing["packet_sha256"]=bridge.digest(missing["packet"])
+        m=bridge.read_context(missing,now=self.now)["candidati_scanner_alla_lettura"][0]
+        missing_view=m["quattro_tf"]["timeframe"]["4H"]["figure_candlestick_alla_lettura"]
+        self.assertEqual(missing_view["disponibilita_figure_chiuse"],"NON_ACQUISITA")
+        self.assertIsNone(missing_view["evidenza_chiusa"])
+        self.assertEqual(missing_view["formazione_alla_lettura"]["stato"],"NON_ACQUISITA")
+        # A forged event with a recomputed packet digest is still rejected.
+        for group in ("holding","candidate"):
+            forged=copy.deepcopy(bundle)
+            p=forged["packet"]
+            frame=(p["patrimonio"]["posizioni"][0]["analisi_4tf"]["timeframe"]["4H"]
+                   if group=="holding" else
+                   p["opportunita_esterne_scanner"][0]["analisi_candidato_4tf"]["timeframe"]["4H"]["evidenza_4tf"])
+            frame["figure_candlestick"]["figure"][0]["stato"]="CONFERMA_INVENTATA"
+            forged["packet_sha256"]=bridge.digest(p)
+            with self.assertRaises(bridge.BridgeError):
+                bridge.read_context(forged,now=self.now)
+
     def test_g2_legacy_projection_reuses_fresh_periodic_4h_only(self):
         import serve
         candidate={"token":"ALT","coppia_analisi":"ALT/USD","kraken_pair_key":"PAIRALT",

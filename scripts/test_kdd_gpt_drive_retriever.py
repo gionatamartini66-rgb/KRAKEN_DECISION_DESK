@@ -419,6 +419,23 @@ class OriginalBridgeDifferentialTests(unittest.TestCase):
             file.update(version="1", headRevisionId="rev-original")
         return FakeDrive(pages_from(files), blobs)
 
+    def test_rt99_11_01_candle_contract_through_real_retriever(self):
+        """Exercise the same full discriminator through indexed Drive recovery."""
+        from scripts.test_kdd_portfolio_4tf import PortfolioFourTFTests
+        fixture = PortfolioFourTFTests(
+            "test_rt99_11_01_ordinary_consumer_exposes_original_candles")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+
+        def read(bundle, when):
+            files, blobs = publication_files(bundle, "rt99-11-01")
+            for f in files:
+                f.update(version="1", headRevisionId="fixture")
+            return r.kdd_get_latest_verified_dossier(
+                FakeDrive(pages_from(files), blobs), FOLDER, now=when)["contesto_kdd"]
+
+        fixture.assert_rt99_11_01_candle_contract(read)
+
     def test_actual_export_files_recover_through_original_bridge(self):
         from scripts import kdd_drive_exchange as exchange
         from scripts import test_kdd_bridge_g2 as fixtures
