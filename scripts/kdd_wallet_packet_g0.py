@@ -776,8 +776,17 @@ def cash_books_at_read(raw, now, snapshot_utc):
                     or not dt.timedelta(0)<=now-observed<=dt.timedelta(minutes=5)):
                 continue
             costi_spot._validated_cross_book(levels[0])
+            native_route={k:route[k] for k in ("tipo","coppia_operativa","mercati_sottostanti","pair_keys")}
+            if "modello" in route:
+                import mercati_spot
+                cond=route.get("condizioni")
+                if (route["modello"]!="NATIVO" or route.get("percorso_id")!=mercati_spot.operational_route_id(route)
+                        or not isinstance(cond,list) or len(cond)!=1 or not isinstance(cond[0],dict)
+                        or set(cond[0])-{"ordermin","costmin","lot_decimals","pair_decimals","tick_size","fees","fees_maker"}):
+                    continue
+                native_route.update(modello="NATIVO",percorso_id=route["percorso_id"],condizioni=cond,accesso_conto="NON_VERIFICATO")
             out.append({"token":token,"stato":"BOOK_PUBBLICO_OSSERVATO",
-                        "percorso":{k:route[k] for k in ("tipo","coppia_operativa","mercati_sottostanti","pair_keys")},
+                        "percorso":native_route,
                         "osservato_utc":item["osservato_utc"],"orari_book_utc":times,
                         "books_osservati":[{side:[[str(v[0]),str(v[1])] for v in levels[0][side]]
                                             for side in ("bids","asks")}]})
@@ -868,7 +877,7 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
     """Read immutable evidence at the actual clock. Expiry never modifies its bytes."""
     from fractions import Fraction
     if isinstance(evidence,dict) and evidence.get("schema")==FUTURES_EVIDENCE_SCHEMA:
-        if set(evidence)!={"schema","snapshot_origine","request_id","saldo","pubblico","futures","nessun_ordine"}:
+        if set(evidence)-{"commissioni_spot"}!={"schema","snapshot_origine","request_id","saldo","pubblico","futures","nessun_ordine"}:
             raise PacketError("Contratto evidenze economiche Futures")
         # Same immutable Spot observations; v001 remains independently readable.
         original={k:v for k,v in evidence.items() if k!="futures"}
@@ -893,7 +902,7 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
         result["futures"]=future
         return result
     if (not isinstance(evidence, dict)
-            or set(evidence) != {"schema", "snapshot_origine", "request_id", "saldo", "pubblico", "nessun_ordine"}
+            or set(evidence)-{"commissioni_spot"} != {"schema", "snapshot_origine", "request_id", "saldo", "pubblico", "nessun_ordine"}
             or evidence.get("schema") != ECONOMIC_EVIDENCE_SCHEMA
             or evidence.get("snapshot_origine") != origin_snapshot_id
             or not isinstance(origin_snapshot_id, str)
@@ -1015,6 +1024,11 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
         book_states[token] = book["stato"]
         if book["stato"] == "BOOK_PUBBLICO_OSSERVATO":
             books[token] = book
+    personal=None
+    if "commissioni_spot" in evidence:
+        import costi_spot
+        try:personal=costi_spot.personal_fees_at_read(evidence["commissioni_spot"],public,now)
+        except (ValueError,TypeError,KeyError,ArithmeticError) as exc:raise PacketError("Commissioni personali non verificabili") from exc
     recent = (source_status(balance_time, now)["stato"] == "RECENTE"
               and source_status(ticker, now)["stato"] == "RECENTE")
     return {"stato": ("RECENTE_NON_CALCOLABILE" if missing_marks else "RECENTE") if recent else "DA_AGGIORNARE",
@@ -1023,6 +1037,7 @@ def economic_evidence_at_read(evidence, now, *, origin_snapshot_id):
             "terminato_utc": public["terminato_utc"],
             "stati_saldo": balance_states, "stati_book": book_states,
             "base": base, "cash": cash, "marks": marks, "books": books,
+            **({"commissioni_spot":personal} if personal is not None else {}),
             **({"alternative_books":alternative_books,"alternative_states":alternative_states} if alternative_states else {})}
 
 

@@ -89,8 +89,36 @@ def query_ledger_page(creds,start,end,offset):
     return _post_read("Ledgers",creds,{"start":start,"end":end,"ofs":offset,"type":"all","asset":"all"})
 
 
+
+def observe_spot_fees(pairs, *, authorized=False, fetch=None, clock=None):
+    """Explicit read-only TradeVolume; never part of periodic BalanceEx."""
+    import re
+    import costi_spot
+    if authorized is not True:raise ValueError("Lettura privata commissioni non autorizzata")
+    if not isinstance(pairs,dict) or len(pairs)>240 or any(not isinstance(k,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{2,48}",k) for k in pairs):
+        raise ValueError("Coppie TradeVolume non valide")
+    clock=clock or (lambda:dt.datetime.now(dt.timezone.utc))
+    result={}
+    if pairs:
+        try:
+            if fetch is None:
+                if not AUTH.is_file() or AUTH.stat().st_mode & 0o077:
+                    raise ValueError("Credenziali assenti o permessi non sicuri")
+                creds=json.loads(AUTH.read_text(encoding="utf-8"))
+                result=_post_read("TradeVolume",creds,{"pair":",".join(pairs)})
+            else:
+                result=fetch("TradeVolume",pair=",".join(pairs))
+        except (OSError,ValueError,RuntimeError,TypeError,KeyError,ArithmeticError):
+            # No credentials, account volume or raw error propagated.
+            result=None
+    return costi_spot.trade_volume_observation(pairs,result,clock())
+
 def _post_read(name,creds,filters):
-    if name not in ("BalanceEx","Ledgers"):raise ValueError("Endpoint NON autorizzato")
+    if name not in ("BalanceEx","Ledgers","TradeVolume"):raise ValueError("Endpoint NON autorizzato")
+    if name=="TradeVolume":
+        import re
+        if set(filters)!={"pair"} or not isinstance(filters["pair"],str) or not re.fullmatch(r"[A-Za-z0-9_.-]{2,48}(?:,[A-Za-z0-9_.-]{2,48}){0,239}",filters["pair"]):
+            raise ValueError("Parametri TradeVolume non validi")
     path = "/0/private/" + name
     params = {"nonce": str(time.time_ns()),**filters}
     data = urllib.parse.urlencode(params).encode()

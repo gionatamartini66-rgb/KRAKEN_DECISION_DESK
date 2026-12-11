@@ -1095,6 +1095,94 @@ class EconomicCircuitTests(unittest.TestCase):
         self.sync=self.fixture.sync
         self._persist_bundle=self.fixture._persist_bundle
 
+    def test_kdd12_explicit_fee_queue_export_replay(self):
+        import contextlib
+        from decimal import Decimal
+        from scripts import kdd27_runtime as rt, kdd_drive_exchange as ex
+        from scripts import kdd_bridge_g2 as bridge, kdd_gpt_drive_retriever as retriever
+        from scripts import test_kdd_bridge_g2 as fixtures
+        origin=self.original.bundle
+        self._persist_bundle(origin)
+        oid=origin["packet_sha256"]
+        now=[fixtures.T+dt.timedelta(hours=2)]
+        root=self.original.home/"kdd12-monitor"
+        real_instant=rt.instant; real_checked=bridge.checked_now
+        prices={"ADAUSDC":"10","ADAUSD":"10","ETHEUR":"20","USDCUSD":"1","USDCEUR":"1","USDEUR":"1"}
+        pairs={key:{"wsname":name,"altname":key,"status":"online","lot_decimals":3,"pair_decimals":2,
+                    "ordermin":"0.001","costmin":"0.01","tick_size":"0.01"}
+               for key,name in {"ADAUSDC":"ADA/USDC","ADAUSD":"ADA/USD","ETHEUR":"ETH/EUR",
+                                "USDCUSD":"USDC/USD","USDCEUR":"USDC/EUR","USDEUR":"USD/EUR"}.items()}
+        calls=[]
+        def upstream(endpoint,**kw):
+            if endpoint=="AssetPairs":return pairs
+            if endpoint=="Ticker":return {k:{"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]} for k,v in prices.items()}
+            self.assertEqual(endpoint,"Depth")
+            k=kw["pair"]
+            return {k:{"bids":[[prices[k],"1000"]],"asks":[[prices[k],"1000"]]}}
+        def balance(ep):
+            self.assertEqual(ep,"BalanceEx")
+            return {"ADA":{"balance":"100","hold_trade":"5"},"XETH":{"balance":"50"},"USDC":{"balance":"200"}}
+        def fee(ep,*,pair):
+            self.assertEqual(ep,"TradeVolume");calls.append(pair)
+            return {"fees":{k:{"fee":v} for k,v in {"ADAUSDC":"0.4","ADAUSD":"0.3","USDCUSD":"0.2"}.items()},
+                    "fees_maker":{"ADAUSDC":{"fee":"0.1"}}}
+        kwargs=dict(balance_fetch=balance,kraken_client=upstream,spot_fee_fetch=fee,clock=lambda:now[0],pause=lambda _:None)
+        with contextlib.ExitStack() as stack:
+            for obj,k,val in ((rt,"private_root",lambda:root),
+                              (rt,"instant",lambda n=None:real_instant(now[0] if n is None else n)),
+                              (bridge,"checked_now",lambda n=None:real_checked(now[0] if n is None else n))):
+                stack.enter_context(mock.patch.object(obj,k,val))
+            store=rt.Store()
+            with self.assertRaises(ValueError):
+                store.enqueue_economic(oid,["ADA"],spot_fees_export=True)
+            message=ex.handle("evidenze",bridge.canonical({"snapshot_origine":oid,"tokens":["ADA"],"spot_fees_private":True,"spot_fees_export":True}))
+            rid=message.rsplit(" ",1)[-1]
+            self.assertEqual(calls,[])
+            store.process_queue(lambda s,r,unused:rt._real_economic_producer(s,r,**kwargs),now=now[0])
+            row=store.dossier_status(rid)[0]
+            self.assertTrue(row["handoff_file"],row)
+            raw=(self.sync/row["handoff_file"]).read_bytes()
+            reader=FakeDrive(pages_from([file_metadata(row["handoff_file"],rid,raw,when=now[0])]),{rid:raw})
+            got=retriever.kdd_get_economic_evidence(reader,FOLDER,origin,rid,expected_origin_sha=bridge.digest(origin),clock=lambda:now[0])
+            self.assertEqual(got["stato"],"EVIDENZA_RECUPERATA",got.get("codice"))
+            evidence=got["evidenza"]
+            self.assertEqual(len(calls),1)
+            view=bridge.wallet.economic_evidence_at_read(evidence,now[0],origin_snapshot_id=oid)
+            choices={b["percorso"]["modello"]:i for i,b in view["alternative_books"].items()}
+            self.assertEqual(view["commissioni_spot"]["stato"],"RECENTE")
+            self.assertEqual(got["contesto_kdd"]["evidenze_mirate_alla_lettura"]["commissioni_spot"]["stato"],"RECENTE")
+            def op(model):return {"token":"ADA","lato":"buy","input":"100","fee_rates":"PERSONALI","percorso_id":choices[model]}
+            plan=copy.deepcopy(self.original.plan)
+            plan.update(schema=bridge.SCHEMA_ECONOMIC,proposta_id="KDD12-SYNTH",
+                        creato_utc=now[0].isoformat(timespec="seconds"),evidenze_sha256=got["evidenze_sha256"],
+                        confronto_prospettico={"stato":"SIMULAZIONE_USDC","orizzonte_utc":(now[0]+dt.timedelta(hours=1)).isoformat(),
+                            "scenari":{"principale":{"operazioni":[op("NATIVO")]},"alternativa":{"operazioni":[op("MANUALE_DUE_GAMBE")]}}})
+            plan["posizioni"]=plan["posizioni"][:2]
+            for r in plan["posizioni"]:r["azione"]="INCREMENTARE" if r["token"]=="ADA" else "MANTENERE"
+            comp=bridge.prospective_comparison(plan,origin,economic_evidence=evidence)
+            self.assertEqual(Decimal(comp["scenari"]["principale"]["fee_simulate_tariffe_personali_eur"]),Decimal("0.4"))
+            bridge.require_current_evidence(plan,origin,evidence)
+            # Local-only consent must not publish the annex.
+            local=rt.Store(self.original.home/"kdd12-local")
+            lid=local.enqueue_economic(oid,["ADA"],spot_fees_private=True)["request_id"]
+            local.process_queue(lambda s,r,unused:rt._real_economic_producer(s,r,**kwargs),now=now[0])
+            lr=local.dossier_status(lid)[0]
+            self.assertEqual(lr["publication_state"],"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO")
+            self.assertIsNone(lr["handoff_file"])
+            le=rt.read_economic_evidence(request_id=lid,root=local.root)["payload"]
+            with self.assertRaises(bridge.BridgeError):ex.export_economic_evidence(le,clock=lambda:now[0])
+            self.assertEqual(len(calls),2)
+            pub=store.enqueue_economic(oid,["ADA"])["request_id"]
+            store.process_queue(lambda s,r,unused:rt._real_economic_producer(s,r,**kwargs),now=now[0])
+            self.assertNotIn("commissioni_spot",rt.read_economic_evidence(request_id=pub,root=root)["payload"])
+            self.assertEqual(len(calls),2)
+            for db in (store,local):
+                with db.connection() as c:self.assertEqual(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],0)
+            now[0]+=dt.timedelta(seconds=301)
+            self.assertEqual(bridge.prospective_comparison(plan,origin,economic_evidence=evidence),comp)
+            with self.assertRaises(bridge.BridgeError):bridge.require_current_evidence(plan,origin,evidence)
+            self.assertEqual((self.sync/row["handoff_file"]).read_bytes(),raw)
+
     def test_kdd28_targeted_v004_real_archive_and_expiry(self):
         import contextlib
         from scripts import kdd27_runtime as rt, kdd27_service as service

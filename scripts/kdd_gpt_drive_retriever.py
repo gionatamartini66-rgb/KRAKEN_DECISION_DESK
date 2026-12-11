@@ -706,10 +706,12 @@ def kdd_get_economic_evidence(reader, folder_id, origin, request_id, *,
             _remaining(deadline)
             if finished<moment:raise EvidenceFailure("OROLOGIO_LETTURA_ARRETRATO")
             probe=bridge._economic_view(origin,evidence,finished)
-            if (view["stato"]==probe["stato"] and view["stati_book"]==probe["stati_book"]):
+            fees=view.get("commissioni_spot")
+            if (view["stato"]==probe["stato"] and view["stati_book"]==probe["stati_book"] and fees==probe.get("commissioni_spot")):
                 states=view["stati_book"].values()
-                status=("EVIDENZA_DA_AGGIORNARE" if view["stato"]=="DA_AGGIORNARE" or "SCADUTO" in states
-                        else "EVIDENZA_RECUPERATA" if view["stato"]=="RECENTE" and
+                fee_state=fees.get("stato") if fees is not None else None
+                status=("EVIDENZA_DA_AGGIORNARE" if view["stato"]=="DA_AGGIORNARE" or "SCADUTO" in states or fee_state=="SCADUTO"
+                        else "EVIDENZA_RECUPERATA" if view["stato"]=="RECENTE" and fee_state in (None,"RECENTE") and
                             all(x in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK") for x in states)
                         else "EVIDENZA_PARZIALE")
                 return {"stato":status,
