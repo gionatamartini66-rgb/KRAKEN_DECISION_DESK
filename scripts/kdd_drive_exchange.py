@@ -373,9 +373,11 @@ def _publish_export_file(root, name, raw, *, before_commit=None):
             stage.unlink(missing_ok=True)
 
 
-def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None):
+def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None, spot_fees_export_gate=None):
     """Same private FolderSync destination and immutable atomic publisher."""
     clock=clock or (lambda:bridge.checked_now(None))
+    if "commissioni_spot" in evidence and (spot_fees_export_gate is None or spot_fees_export_gate() is not True):
+        raise bridge.BridgeError("Pubblicazione commissioni personali non autorizzata")
     root=EXCHANGE_ROOT
     if root.is_symlink() or not root.is_dir():
         raise bridge.BridgeError("Cartella Kraken condivisa non disponibile")
@@ -383,6 +385,8 @@ def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None):
     if len(raw)>bridge.MAX_BYTES:
         raise bridge.BridgeError("Evidenza fuori misura")
     def gate():
+        if "commissioni_spot" in evidence and (spot_fees_export_gate is None or spot_fees_export_gate() is not True):
+            raise bridge.BridgeError("Pubblicazione commissioni personali non autorizzata")
         if evidence.get("schema")==bridge.wallet.FUTURES_EVIDENCE_SCHEMA and bridge.wallet.futures_private_content(evidence["futures"]) and (futures_export_gate is None or futures_export_gate() is not True):
             raise bridge.BridgeError("Pubblicazione privata Futures non autorizzata")
         view=bridge.wallet.economic_evidence_at_read(evidence,clock(),
@@ -1883,6 +1887,9 @@ function kddEvidence(){
  const contracts=document.getElementById("kdd-evidence-contracts").value.trim().toUpperCase().split(/[ ,]+/).filter(Boolean);
  const mode=document.getElementById("kdd-wallet-mode").value;
  const body={snapshot_origine:origin,tokens:tokens};
+ const feePrivate=document.getElementById("kdd-spot-fees-private").checked;
+ const feeExport=document.getElementById("kdd-spot-fees-export").checked;
+ if(feePrivate||feeExport){body.spot_fees_private=feePrivate;body.spot_fees_export=feeExport;}
  if(contracts.length){
   body.futures_contracts=contracts;body.wallet_mode=mode||null;
   body.futures_private=document.getElementById("kdd-futures-private").checked;
@@ -1945,6 +1952,10 @@ inclusi quelli da usare per finanziamento. Il saldo e le quotazioni del patrimon
 sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier.</p>
 <input id="kdd-evidence-origin" maxlength="64" placeholder="Snapshot ID dalla chat" value='""" + esc(evidence_origin) + """'>
 <input id="kdd-evidence-tokens" maxlength="840" placeholder="Asset, separati da spazi" value='""" + esc(evidence_tokens) + """'>
+<details><summary>Commissioni personali Spot (autorizzazione distinta)</summary>
+<label><input type="checkbox" id="kdd-spot-fees-private">Autorizzo TradeVolume in sola lettura per questa richiesta</label>
+<label><input type="checkbox" id="kdd-spot-fees-export">Autorizzo separatamente il trasferimento delle tariffe personali per questa richiesta</label>
+<p>Senza consenso al trasferimento, l'evidenza contenente le tariffe resta locale. Nessuna raccolta periodica.</p></details>
 <details><summary>Confronto anche Futures (autorizzazione distinta)</summary>
 <input id="kdd-evidence-contracts" maxlength="1800" placeholder="Simboli esatti PF_ o FF_">
 <label>Tipo di wallet verificato personalmente su Kraken
@@ -1987,7 +1998,9 @@ def handle(action, raw):
         from scripts import kdd27_runtime as runtime
         if len(raw)>4096:raise bridge.BridgeError("Richiesta troppo lunga")
         obj=bridge.strict_json(raw)
-        if not isinstance(obj,dict) or set(obj) not in ({"snapshot_origine","tokens"},{"snapshot_origine","tokens","futures_contracts","wallet_mode","futures_private","futures_export"}):
+        fee_fields={"spot_fees_private","spot_fees_export"}
+        if (not isinstance(obj,dict) or (set(obj)&fee_fields) not in (set(),fee_fields)
+                or set(obj)-fee_fields not in ({"snapshot_origine","tokens"},{"snapshot_origine","tokens","futures_contracts","wallet_mode","futures_private","futures_export"})):
             raise bridge.BridgeError("Richiesta economica non valida")
         origin=obj["snapshot_origine"]
         if not isinstance(origin,str) or not bridge.HEX.fullmatch(origin):
@@ -1997,6 +2010,7 @@ def handle(action, raw):
         options={}
         if "futures_contracts" in obj:
             options={k:obj[k] for k in ("futures_contracts","wallet_mode","futures_private","futures_export")}
+        if fee_fields<=set(obj):options.update({k:obj[k] for k in fee_fields})
         req=store.enqueue_economic(origin,obj["tokens"],**options)
         return "Richiesta economica accodata: "+req["request_id"]
     if action == "ricevi":

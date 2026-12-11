@@ -11,6 +11,133 @@ T = dt.datetime(2026, 10, 25, 18, 0, tzinfo=UTC)
 
 
 class FundingBookTests(unittest.TestCase):
+    def test_kdd12_trade_volume_signed_read_only_and_denial(self):
+        import base64,io,tempfile,urllib.parse
+        from pathlib import Path
+        import kraken_readonly as private
+        fake={"api_key":"synthetic-key","api_secret":base64.b64encode(b"x"*32).decode()}
+        response={"error":[],"result":{"currency":"ZUSD","volume":"123456789",
+            "fees":{"XXBTZUSD":{"fee":"0.2600"},"USDCUSD":{"fee":"0.2000"}},
+            "fees_maker":{"XXBTZUSD":{"fee":"0.0000"}}}}
+        pairs={"XXBTZUSD":"BTC/USD","USDCUSD":"USDC/USD"}
+        requests=[]
+        def upstream(req,timeout):
+            requests.append(req)
+            self.assertEqual(req.full_url,"https://api.kraken.com/0/private/TradeVolume")
+            self.assertEqual(req.get_method(),"POST")
+            params=dict(urllib.parse.parse_qsl(req.data.decode()))
+            self.assertEqual(set(params),{"nonce","pair"})
+            self.assertEqual(params["pair"],"XXBTZUSD,USDCUSD")
+            self.assertEqual(req.get_header("Api-sign"),private.sign("/0/private/TradeVolume",params,fake["api_secret"]))
+            return io.BytesIO(json.dumps(response).encode())
+        with tempfile.TemporaryDirectory() as root:
+            auth=Path(root)/"readonly.json"
+            auth.write_text(json.dumps(fake));auth.chmod(0o600)
+            with mock.patch.object(private,"AUTH",auth),mock.patch.object(private.urllib.request,"urlopen",side_effect=upstream):
+                with self.assertRaises(ValueError):private.observe_spot_fees(pairs)
+                with self.assertRaises(ValueError):private.query_only("TradeVolume",fake)
+                with self.assertRaises(ValueError):private._post_read("AddOrder",fake,{})
+                with self.assertRaises(ValueError):private._post_read("TradeVolume",fake,{"pair":"XXBTZUSD","nonce":"1"})
+                self.assertEqual(requests,[])
+                obs=private.observe_spot_fees(pairs,authorized=True,clock=lambda:T)
+                self.assertEqual(len(requests),1)
+                self.assertEqual(obs["righe"]["XXBTZUSD"]["maker_pct"],"0.0000")
+                self.assertIsNone(obs["righe"]["USDCUSD"]["maker_pct"])
+                self.assertNotIn("123456789",json.dumps(obs))
+                response.clear();response.update(error=["EGeneral:Permission denied"])
+                denied=private.observe_spot_fees(pairs,authorized=True,clock=lambda:T)
+                self.assertEqual(denied["esito"],"RIFIUTATA_O_NON_DISPONIBILE")
+                self.assertTrue(all(r["taker_pct"] is None for r in denied["righe"].values()))
+                auth.chmod(0o644)
+                private.observe_spot_fees(pairs,authorized=True,clock=lambda:T)
+                self.assertEqual(len(requests),2)
+
+    def test_kdd12_personal_fee_observation_and_comparison(self):
+        import dossier_trade,costi_spot
+        from decimal import Decimal
+        from copy import deepcopy
+        now=[T]
+        prices={"AAAUSD":"10","AAAUSDC":"10","USDCUSD":"1","USDCEUR":"1","USDEUR":"1"}
+        pairs={key:{"wsname":name,"altname":key,"status":"online","lot_decimals":3,"pair_decimals":2,
+                    "ordermin":"0.001","costmin":"0.01","tick_size":"0.01"}
+               for key,name in {"AAAUSD":"AAA/USD","AAAUSDC":"AAA/USDC","USDCUSD":"USDC/USD","USDCEUR":"USDC/EUR","USDEUR":"USD/EUR"}.items()}
+        calls=[]
+        def upstream(ep,**kw):
+            now[0]+=dt.timedelta(seconds=1)
+            if ep=="AssetPairs":return pairs
+            if ep=="Ticker":return {k:{"a":[v],"b":[v],"c":[v],"o":v,"v":["1","100000"]} for k,v in prices.items()}
+            key=kw["pair"]
+            return {key:{"bids":[[prices[key],"150" if key=="USDCUSD" else "1000"]],
+                         "asks":[[prices[key],"150" if key=="USDCUSD" else "1000"]]}}
+        def balance(ep):
+            self.assertEqual(ep,"BalanceEx")
+            return {"AAA":{"balance":"10"},"USDC":{"balance":"200"},"ZUSD":{"balance":"20"}}
+        def fees(ep,*,pair):
+            self.assertEqual(ep,"TradeVolume");calls.append(pair.split(","))
+            now[0]+=dt.timedelta(seconds=1)
+            return {"fees":{"AAAUSDC":{"fee":"0.4000"},"AAAUSD":{"fee":"0.3000"},"USDCUSD":{"fee":"0.2000"}},
+                    "fees_maker":{"AAAUSDC":{"fee":"0.0000"},"AAAUSD":{"fee":"0.1000"}}}
+        kwargs=dict(balance_fetch=balance,kraken_client=upstream,clock=lambda:now[0],pause=lambda _:None,spot_fee_fetch=fees)
+        old=dossier_trade.acquire_economic_evidence("a"*64,"no-fee",["AAA","USD"],**kwargs)
+        self.assertNotIn("commissioni_spot",old);self.assertEqual(calls,[])
+        evidence=dossier_trade.acquire_economic_evidence("a"*64,"with-fee",["AAA","USD"],spot_fees_private=True,**kwargs)
+        self.assertEqual(calls,[["AAAUSD","AAAUSDC","USDCUSD"]])
+        view=p.economic_evidence_at_read(evidence,now[0],origin_snapshot_id="a"*64)
+        observed=view["commissioni_spot"]
+        self.assertEqual(observed["stato"],"RECENTE")
+        self.assertEqual(observed["righe"]["AAAUSDC"]["maker_pct"],"0.0000")
+        self.assertEqual(observed["righe"]["USDCUSD"]["tipo_coppia"],"STABLE_FX")
+        self.assertIsNone(observed["righe"]["USDCUSD"]["maker_pct"])
+        choices={b["percorso"]["modello"]:rid for rid,b in view["alternative_books"].items()}
+        self.assertEqual(set(choices),{"NATIVO","MANUALE_DUE_GAMBE","SINTETICO_PRO_IPOTETICO"})
+        bundle={"packet_sha256":"a"*64,"packet":{"generato_utc":T.isoformat()}}
+        proposal={"schema":bridge.SCHEMA_ECONOMIC,"evidenze_sha256":bridge.digest(evidence),"posizioni":[{"token":"AAA","azione":"INCREMENTARE"}]}
+        def op(model,rate="PERSONALI",amount="100"):
+            return {"token":"AAA","lato":"buy","input":amount,"fee_rates":rate,"percorso_id":choices[model]}
+        spec={"stato":"SIMULAZIONE_USDC","orizzonte_utc":(T+dt.timedelta(days=1)).isoformat(),"scenari":{
+            "principale":{"operazioni":[op("NATIVO")]},
+            "alternativa":{"operazioni":[op("MANUALE_DUE_GAMBE")]},
+            "sintetico":{"operazioni":[op("SINTETICO_PRO_IPOTETICO",["0.003"])]},
+            "conversione":{"operazioni":[{"token":"USD","lato":"sell","input":"20","fee_rates":"PERSONALI"}]}}}
+        def compare(ev=evidence,plan=spec,clock=None):
+            return bridge._economic_comparison({**proposal,"evidenze_sha256":bridge.digest(ev)},bundle,{"snapshot_id":"a"*64},plan,clock or now[0],economic_evidence=ev)
+        result=compare();sc=result["scenari"]
+        self.assertEqual(Decimal(result["capitale_iniziale_eur"]),320)
+        self.assertEqual(Decimal(sc["principale"]["quantita"]["AAA"]),Decimal("19.96"))
+        self.assertEqual(Decimal(sc["alternativa"]["quantita"]["AAA"]),Decimal("19.95006"))
+        self.assertEqual(Decimal(sc["sintetico"]["quantita"]["AAA"]),Decimal("19.97"))
+        self.assertEqual(Decimal(sc["principale"]["fee_simulate_tariffe_personali_eur"]),Decimal("0.4"))
+        self.assertEqual(Decimal(sc["alternativa"]["fee_simulate_tariffe_personali_eur"]),Decimal("0.4994"))
+        self.assertEqual(Decimal(sc["sintetico"]["fee_simulate_tariffe_personali_eur"]),0)
+        self.assertEqual(Decimal(sc["sintetico"]["fee_simulate_tariffe_ipotetiche_eur"]),Decimal("0.2991"))
+        self.assertEqual(Decimal(sc["conversione"]["liquidita_per_valuta"]["USDC"]),Decimal("219.96"))
+        self.assertTrue(sc["principale"]["operazioni_simulate"][0]["simulazione"]["fee_personali_verificate"])
+        self.assertFalse(sc["sintetico"]["operazioni_simulate"][0]["simulazione"]["fee_personali_verificate"])
+        self.assertEqual(sc["principale"]["operazioni_simulate"][0]["percorso"]["accesso_conto"],"NON_VERIFICATO")
+        saved=deepcopy(evidence)
+        self.assertEqual(compare(),result);self.assertEqual(evidence,saved)
+        bad=deepcopy(spec);bad["scenari"]["sintetico"]["operazioni"][0]["fee_rates"]="PERSONALI"
+        with self.assertRaises(bridge.BridgeError):compare(plan=bad)
+        # Shared FX book of 150 cannot fund two 100 USDC manual routes.
+        bad=deepcopy(spec);bad["scenari"]["alternativa"]["operazioni"]=[op("MANUALE_DUE_GAMBE"),op("MANUALE_DUE_GAMBE")]
+        with self.assertRaises(bridge.BridgeError):compare(plan=bad)
+        # A partial rate snapshot supports only a fully observed route.
+        partial=deepcopy(evidence);r=partial["commissioni_spot"]["righe"]["AAAUSD"];r.update(taker_pct=None,stato="NON_ACQUISITO")
+        partial_view=p.economic_evidence_at_read(partial,now[0],origin_snapshot_id="a"*64)["commissioni_spot"]
+        self.assertEqual(partial_view["stato"],"PARZIALE")
+        native=view["alternative_books"][choices["NATIVO"]]["percorso"]
+        self.assertEqual(Decimal(costi_spot.personal_route_rates(native,partial_view)[0]),Decimal("0.004"))
+        with self.assertRaises(bridge.BridgeError):compare(ev=partial)
+        for field,value in (("coppia","BBB/USD"),("taker_pct","nan"),("taker_pct","100")):
+            invalid=deepcopy(evidence);invalid["commissioni_spot"]["righe"]["AAAUSD"][field]=value
+            with self.assertRaises(p.PacketError):p.economic_evidence_at_read(invalid,now[0],origin_snapshot_id="a"*64)
+        stale=p.economic_evidence_at_read(evidence,now[0]+dt.timedelta(minutes=6),origin_snapshot_id="a"*64)
+        self.assertEqual(stale["commissioni_spot"]["stato"],"SCADUTO")
+        with self.assertRaises(ValueError):costi_spot.personal_route_rates(native,stale["commissioni_spot"])
+        self.assertEqual(evidence,saved)
+        # Legacy numeric rates remain explicitly hypothetical.
+        self.assertNotIn("commissioni_spot",p.economic_evidence_at_read(old,now[0],origin_snapshot_id="a"*64))
+
     def test_g2_route_comparison_real_economic_producer_and_consumer(self):
         import dossier_trade
         from fractions import Fraction

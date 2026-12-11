@@ -711,7 +711,7 @@ class Store:
             c.commit()
         return {"request_id": request_id, "status": "IN_ATTESA", "reused_id": False}
 
-    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None, *, futures_contracts=None, wallet_mode=None, futures_private=False, futures_export=False):
+    def enqueue_economic(self, origin_snapshot_id, tokens, request_id=None, now=None, *, futures_contracts=None, wallet_mode=None, futures_private=False, futures_export=False, spot_fees_private=False, spot_fees_export=False):
         """Explicit request on the same queue and runner lock as the dossier."""
         from scripts import kdd_wallet_packet_g0 as wallet
         request_id = request_id or uuid.uuid4().hex
@@ -723,6 +723,10 @@ class Store:
         if not requested:
             raise ValueError("Nessun asset richiesto")
         spec={"snapshot_origine":origin_snapshot_id,"tokens":requested}
+        if type(spot_fees_private) is not bool or type(spot_fees_export) is not bool or (spot_fees_export and not spot_fees_private):
+            raise ValueError("Consensi commissioni Spot non validi")
+        if spot_fees_private:
+            spec.update(spot_fees_private=True,spot_fees_export=spot_fees_export)
         if type(futures_private) is not bool or type(futures_export) is not bool:
             raise ValueError("Consensi Futures non validi")
         if futures_contracts is not None:
@@ -1009,7 +1013,7 @@ def local_economic_context(store, request_id, *, now=None):
 
 
 def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_client=None, clock=None, pause=None,
-                            futures_fetch=None, futures_request=None):
+                            futures_fetch=None, futures_request=None, spot_fee_fetch=None):
     import dossier_trade
     from scripts import kdd_drive_exchange as exchange
     from scripts import kdd_wallet_packet_g0 as wallet
@@ -1021,6 +1025,11 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
     origin_id=spec["snapshot_origine"]
     origin=exchange._find_origins({origin_id})[origin_id]
     previous=read_economic_evidence(request_id=request_id,root=store.root)
+    if ("spot_fees_private" in spec or "spot_fees_export" in spec) and (
+            spec.get("spot_fees_private") is not True or type(spec.get("spot_fees_export")) is not bool):
+        raise ValueError("CONSENSI_COMMISSIONI_NON_ATTESTATI")
+    def fees_go():return spec.get("spot_fees_private") is True
+    def fees_export_go():return fees_go() and spec.get("spot_fees_export") is True
     future_requested="futures_contracts" in spec
     # Consent is bound to this immutable, explicit request; never derived from
     # a trial or inherited from a prior request. Legacy queued requests fail closed.
@@ -1035,7 +1044,8 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
         if paused:raise BudgetDeferred("KRAKEN_HTTP_429",retry_at=paused)
         evidence=dossier_trade.acquire_economic_evidence(
             origin_id,request_id,spec["tokens"],balance_fetch=balance_fetch,
-            kraken_client=kraken_client,clock=clock,pause=pause)
+            kraken_client=kraken_client,clock=clock,pause=pause,
+            **({"spot_fees_private":True,"spot_fee_fetch":spot_fee_fetch} if fees_go() else {}))
         if exchange.bridge.instant(evidence["saldo"]["osservato_utc"])<exchange.bridge.instant(origin["packet"]["generato_utc"]):
             raise ValueError("Acquisizione precedente all'origine")
         if future_requested:
@@ -1065,15 +1075,24 @@ def _real_economic_producer(store, request_id, *, balance_fetch=None, kraken_cli
     view=wallet.economic_evidence_at_read(evidence,clock(),origin_snapshot_id=origin_id)
     if view["stato"] not in ("RECENTE","RECENTE_NON_CALCOLABILE"):
         raise ValueError("Evidenza scaduta: nuova richiesta necessaria")
+    if "commissioni_spot" in evidence and not fees_export_go():
+        return {"economic_status":"PARZIALE_LOCALE","economic_sha":previous["sha256"],
+                "snapshot_id":origin_id,"snapshot_time":view["ticker_utc"],
+                "source_observation_id":previous["observation_id"],"handoff_file":None,
+                "publication_state":"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO"}
     if future_requested and futures_go() and not export_go():
         return {"economic_status":"PARZIALE_LOCALE","economic_sha":previous["sha256"],
                 "snapshot_id":origin_id,"snapshot_time":view["ticker_utc"],
                 "source_observation_id":previous["observation_id"],"handoff_file":None,
                 "publication_state":"PRIVATO_LOCALE_NON_AUTORIZZATO_AL_TRASFERIMENTO"}
     name=exchange.export_economic_evidence(evidence,clock=clock,
-            **({"futures_export_gate":export_go} if future_requested else {}))
+            **({"futures_export_gate":export_go} if future_requested else {}),
+            **({"spot_fees_export_gate":fees_export_go} if fees_go() else {}))
     complete=(view["stato"]=="RECENTE" and all(s in ("BOOK_PUBBLICO_OSSERVATO","VALUTA_OPERATIVA_NESSUN_BOOK")
                                                for s in view["stati_book"].values()))
+    if fees_go():
+        personal=view.get("commissioni_spot",{})
+        complete=complete and personal.get("stato")=="RECENTE" and all(r["stato"]=="OSSERVATO" for r in personal.get("righe",{}).values())
     if future_requested:
         complete=complete and view.get("futures",{}).get("stato") in ("RECENTE","PUBBLICO_RECENTE")
     return {"economic_status":"PRONTO_LOCALE" if complete else "PARZIALE_LOCALE",

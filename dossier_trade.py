@@ -431,7 +431,9 @@ def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=N
                     continue
                 key, leg = matches[0]
                 route = {"tipo": "CAMBIO_NATIVO", "coppia_operativa": token + "/USDC",
-                         "mercati_sottostanti": [leg], "pair_keys": [key]}
+                         "mercati_sottostanti": [leg], "pair_keys": [key], "modello":"NATIVO",
+                         "condizioni":[{k:pairs[key][k] for k in ("ordermin","costmin","lot_decimals","pair_decimals","tick_size","fees","fees_maker") if k in pairs[key]}]}
+                route["percorso_id"]=mercati_spot.operational_route_id(route)
             else:
                 route = markets[token]["percorso_usdc"]
                 if route["tipo"] not in ("NATIVA", "PERCORSO_INCROCIATO_NON_ATTESTATO_PRO"):
@@ -482,13 +484,15 @@ def acquire_requested_usdc_books(tokens, *, valuation_tokens=(), kraken_client=N
 
 
 def acquire_economic_evidence(origin_snapshot_id, request_id, tokens, *,
-                              balance_fetch=None, kraken_client=None, clock=None, pause=None):
+                              balance_fetch=None, kraken_client=None, clock=None, pause=None,
+                              spot_fees_private=False, spot_fee_fetch=None):
     """Acquire one explicit economic observation, without rewriting wallet/dossier."""
     import re
     from decimal import Decimal
     import kraken_readonly
     from scripts import kdd_wallet_packet_g0 as packet
     clock = clock or desk.NOW
+    if type(spot_fees_private) is not bool:raise ValueError("Consenso commissioni non valido")
     # Request validation precedes any private access.
     if (not isinstance(origin_snapshot_id, str) or not re.fullmatch(r"[a-f0-9]{64}", origin_snapshot_id)
             or not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", request_id)
@@ -509,7 +513,13 @@ def acquire_economic_evidence(origin_snapshot_id, request_id, tokens, *,
     evidence = {"schema": packet.ECONOMIC_EVIDENCE_SCHEMA,
                 "snapshot_origine": origin_snapshot_id, "request_id": request_id,
                 "saldo": balance, "pubblico": public, "nessun_ordine": True}
+    # Validate public identity before asking for exact native pair fees.
     packet.economic_evidence_at_read(evidence, clock(), origin_snapshot_id=origin_snapshot_id)
+    if spot_fees_private:
+        import costi_spot
+        evidence["commissioni_spot"]=kraken_readonly.observe_spot_fees(
+            costi_spot.fee_pairs_from_public(public),authorized=True,fetch=spot_fee_fetch,clock=clock)
+        packet.economic_evidence_at_read(evidence,clock(),origin_snapshot_id=origin_snapshot_id)
     return evidence
 
 def liquidabilita_usdc_book(source, portfolio, *, saldo_recente, kraken_client=None, max_calls=4, periodic_books=None):

@@ -819,3 +819,113 @@ def simulate_operational_route(route, books, *, side, input_amount, fee_rates, c
     if consume:out.update(books_residui=remaining,output_esatto=current,fee_esatte=[v for _,v in fees],
                           fee_valute=[k for k,_ in fees],residui_esatti=residuals)
     return out
+
+
+# KDD-12: observation of personal Spot rates, not a new execution model.
+TRADE_VOLUME_SOURCE = "Kraken Spot REST /0/private/TradeVolume (read-only)"
+FEE_TTL_SECONDS = 300
+
+def fee_pairs_from_public(public):
+    """Deduplicate exact native identities; never construct a synthetic API key."""
+    import re
+    pairs={}
+    for row in public["righe"]:
+        for item in [row]+row.get("alternative_percorso",[]):
+            if item.get("stato")!="BOOK_PUBBLICO_OSSERVATO":continue
+            route=item["percorso"]
+            keys,legs=route["pair_keys"],route["mercati_sottostanti"]
+            if len(keys)!=len(legs):raise ValueError("Identità fee")
+            for key,leg in zip(keys,legs):
+                if not isinstance(key,str) or not re.fullmatch(r"[A-Za-z0-9_.-]{2,48}",key) or not isinstance(leg,str) or leg.count("/")!=1:
+                    raise ValueError("Identità fee")
+                if key in pairs and pairs[key]!=leg:raise ValueError("Collisione identità fee")
+                pairs[key]=leg
+    return dict(sorted(pairs.items()))
+
+def _fee_pct(value, *, maker=False):
+    from decimal import Decimal
+    if isinstance(value,bool) or not isinstance(value,(str,int,float)):raise ValueError("Tariffa non numerica")
+    rate=Decimal(str(value))
+    if not rate.is_finite() or not (-100 if maker else 0)<=rate<100 or rate.as_tuple().exponent < -12:
+        raise ValueError("Tariffa percentuale non valida")
+    return format(rate,"f")
+
+def trade_volume_observation(pairs, result, observed):
+    """Normalize documented percent units, keeping missing and zero distinct.
+    Only exact returned AssetPairs keys qualify; no inferred tier or alias.
+    No volume, assets-on-platform, account identifier or credentials exported.
+    """
+    import datetime as dt
+    if observed.tzinfo is None or observed.utcoffset() is None:raise ValueError("Orologio fee")
+    fees=result.get("fees",{}) if isinstance(result,dict) else {}
+    makers=result.get("fees_maker",{}) if isinstance(result,dict) else {}
+    valid=isinstance(fees,dict) and isinstance(makers,dict)
+    rows={}
+    for key,pair in pairs.items():
+        taker=maker=None
+        if valid:
+            try:taker=_fee_pct(fees[key]["fee"])
+            except (KeyError,ValueError,TypeError,ArithmeticError):pass
+            try:maker=_fee_pct(makers[key]["fee"],maker=True)
+            except (KeyError,ValueError,TypeError,ArithmeticError):pass
+        rows[key]={"coppia":pair,"taker_pct":taker,"maker_pct":maker,
+                   "stato":"OSSERVATO" if taker is not None else "NON_ACQUISITO"}
+    return {"schema":"kdd_spot_trade_volume_v001","fonte":TRADE_VOLUME_SOURCE,
+            "osservato_utc":observed.astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
+            "esito":"NESSUNA_COPPIA" if not pairs else "RISPOSTA_API" if valid and isinstance(result,dict) else "RIFIUTATA_O_NON_DISPONIBILE",
+            "righe":rows}
+
+def personal_fees_at_read(raw, public, now):
+    """Validate acquisition binding and calculate freshness at consumption."""
+    import datetime as dt
+    if not isinstance(raw,dict) or set(raw)!={"schema","fonte","osservato_utc","esito","righe"} or raw["schema"]!="kdd_spot_trade_volume_v001" or raw["fonte"]!=TRADE_VOLUME_SOURCE:
+        raise ValueError("Contratto fee personali")
+    t=dt.datetime.fromisoformat(raw["osservato_utc"])
+    end=dt.datetime.fromisoformat(public["terminato_utc"])
+    if not end<=t<=now:raise ValueError("Orologio fee discordante")
+    pairs=fee_pairs_from_public(public)
+    if not isinstance(raw["righe"],dict) or set(raw["righe"])!=set(pairs):raise ValueError("Copertura fee discordante")
+    if raw["esito"] not in ("NESSUNA_COPPIA","RISPOSTA_API","RIFIUTATA_O_NON_DISPONIBILE") or (raw["esito"]=="NESSUNA_COPPIA")!= (not pairs):
+        raise ValueError("Esito fee incoerente")
+    fresh=(now-t).total_seconds()<=FEE_TTL_SECONDS
+    rows={}
+    for key,pair in pairs.items():
+        r=raw["righe"][key]
+        if not isinstance(r,dict) or set(r)!={"coppia","taker_pct","maker_pct","stato"} or r["coppia"]!=pair:
+            raise ValueError("Identità tariffa discordante")
+        for field in ("taker_pct","maker_pct"):
+            value=r[field]
+            if value is not None and (not isinstance(value,str) or _fee_pct(value,maker=field=="maker_pct")!=value):
+                raise ValueError("Tariffa incoerente")
+        if r["stato"]!=("OSSERVATO" if r["taker_pct"] is not None else "NON_ACQUISITO"):
+            raise ValueError("Stato tariffa incoerente")
+        if raw["esito"]!="RISPOSTA_API" and (r["taker_pct"] is not None or r["maker_pct"] is not None):
+            raise ValueError("Tariffe in risposta non acquisita")
+        base,quote=pair.split("/")
+        rows[key]=dict(r,stato=("SCADUTO" if not fresh and (r["taker_pct"] is not None or r["maker_pct"] is not None) else r["stato"]),
+            tipo_coppia="STABLE_FX" if {base,quote}<={"EUR","USD","USDC","EURC","USDT","DAI","GBP","CHF","CAD","AUD","JPY"} else "CRYPTO_O_ALTRA",
+            tipo_tariffa="MAKER_TAKER" if r["maker_pct"] is not None and r["taker_pct"] is not None else "SOLO_FEES_RESTITUITA" if r["taker_pct"] is not None else "NON_COMPLETA")
+    count=sum(r["taker_pct"] is not None for r in rows.values())
+    state="SCADUTO" if not fresh else "NON_ACQUISITO" if not count else "PARZIALE" if count<len(rows) else "RECENTE"
+    return {"fonte":TRADE_VOLUME_SOURCE,"osservato_utc":raw["osservato_utc"],"esito":raw["esito"],
+            "stato":state,"righe":rows,"coppie_richieste":len(rows),"coppie_taker_osservate":count,
+            "limite":"Tariffe percentuali personali per chiave nativa; maker assente non vale zero. Fee unica sintetica: aliquota personale non attestata; accesso, MPP, precisione interna, valuta/arrotondamento effettivo della fee non attestati."}
+
+def personal_route_rates(route, observation):
+    """Use observed taker tariffs only for exact native/manual legs.
+    Passive maker is displayed, never applied to an aggressive book walk.
+    Synthetic has one taker tariff, not an inferred rate from either leg.
+    """
+    from decimal import Decimal
+    if not isinstance(observation,dict) or observation.get("stato") not in ("RECENTE","PARZIALE"):
+        raise ValueError("Fee personali mancanti o scadute")
+    if route.get("modello") not in ("NATIVO","MANUALE_DUE_GAMBE"):
+        raise ValueError("Aliquota personale sintetica non attestata")
+    rates=[]
+    for key,pair in zip(route["pair_keys"],route["mercati_sottostanti"]):
+        r=observation["righe"].get(key,{})
+        if r.get("coppia")!=pair or r.get("stato")!="OSSERVATO" or r.get("taker_pct") is None:
+            raise ValueError("Fee personale della gamba non acquisita")
+        rates.append(format(Decimal(r["taker_pct"])/100,"f"))
+    if len(rates)!=len(route["pair_keys"]):raise ValueError("Gambe fee")
+    return rates

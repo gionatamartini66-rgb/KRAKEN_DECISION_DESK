@@ -1380,6 +1380,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
             **{k: view[k] for k in ("stato", "saldo_utc", "ticker_utc", "terminato_utc", "stati_saldo", "stati_book", "lacune_valutazione")},
             "posizioni": current_positions, "liquidita_spot": view["cash"],
             "quotazioni": view["marks"], "book": view["books"],
+            **({"commissioni_spot":view["commissioni_spot"]} if "commissioni_spot" in view else {}),
             **({"alternative_percorso":view["alternative_books"],"stati_alternative_percorso":view["alternative_states"]} if view.get("alternative_states") else {}),
             "asset_entrati":sorted(set(view["base"])-historical_tokens),
             "asset_non_piu_in_posizioni":sorted(historical_tokens-set(view["base"])),
@@ -1387,6 +1388,11 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
         result["contratto_proposta"]["schema_raccomandato"] = SCHEMA_ECONOMIC
         result["contratto_proposta"]["campi"] = sorted(PROPOSAL_FIELDS|{"confronto_prospettico","evidenze_sha256"})
         result["contratto_proposta"]["confronto_prospettico"]["mantenimento"] = "Patrimonio Spot delle evidenze mirate, non del dossier"
+        if "commissioni_spot" in view:
+            result["contratto_proposta"]["confronto_prospettico"]["commissioni_personali"] = (
+                'fee_rates="PERSONALI" per percorso_id NATIVO/MANUALE_DUE_GAMBE o cambio nativo dotato di vincoli; '
+                'usa taker osservate per ciascuna chiave, non maker. Array numerico = ipotesi, anche se coincide con una tariffa. '
+                'Sintetico: una sola fee taker ipotetica; non assumere aliquota personale da una gamba. Nessuna esecuzione attestata.')
         if economic_evidence.get("schema")==wallet.FUTURES_EVIDENCE_SCHEMA:
             result["evidenze_mirate_alla_lettura"]["futures"]=view["futures"]
             result["contratto_proposta"]["schema_raccomandato"]=SCHEMA_FUTURES
@@ -1400,6 +1406,8 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                 "percorsi_relativi":{"asset":"lista fattori positivi a passi equidistanti; tutti i sottostanti e asset fisici"},
                 "mantenimento":"calcolato dal medesimo patrimonio riconciliato",
                 "limite":"Se conto/topologia non verificati, soltanto variazioni ipotetiche pubbliche: nessun saldo, margine disponibile o patrimonio complessivo attribuito."}
+            if "commissioni_spot" in view:
+                result["contratto_proposta"]["confronto_prospettico"]["commissioni_personali_spot"] = 'fee_rates="PERSONALI" per operazioni Spot native/manuali con tariffa osservata; sintetiche e Futures restano ipotesi distinte.'
     return result
 
 
@@ -1529,6 +1537,16 @@ def require_current_evidence(proposal, bundle, evidence=None, *, now=None):
     requested = [op for row in spec["scenari"].values() for op in row["operazioni"]]
     if any(not _operation_book_available(view,op) for op in requested):
         raise BridgeError("Book scaduti o mancanti: nuova quantificazione necessaria")
+    for op in requested:_require_operation_fees(view,op)
+
+
+def _require_operation_fees(view,op):
+    if op.get("fee_rates")!="PERSONALI":return
+    import costi_spot
+    try:
+        b=view["alternative_books"][op["percorso_id"]] if "percorso_id" in op else view["books"][op["token"]]
+        costi_spot.personal_route_rates(b["percorso"],view.get("commissioni_spot"))
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:raise BridgeError("Tariffe personali da riacquisire") from exc
 
 
 def _operation_book_available(view,op):
@@ -1548,8 +1566,10 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
     horizon=instant(spec["orizzonte_utc"])
     if horizon<=created:raise BridgeError("Orizzonte prospettico non valido")
     alternative_books={}
+    personal=None
     if proposal.get("schema") in EVIDENCE_SCHEMAS:
         view=_bound_evidence(proposal,bundle,economic_evidence,created)
+        personal=view.get("commissioni_spot")
         if view["stato"]!="RECENTE":
             raise BridgeError("Evidenze mirate non recenti")
         base=view["base"];marks=view["marks"]
@@ -1683,7 +1703,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
     results={}
     for name,row in {**scenarios,"mantenimento":{"operazioni":[]}}.items():
         q=dict(initial_q);available=dict(initial_free);c=dict(cash);free=dict(cash_free)
-        pool={};proof=[];fee_eur=Fraction(0)
+        pool={};proof=[];fee_eur=Fraction(0);personal_fee_eur=Fraction(0)
         for op in row["operazioni"]:
             b=select_book(op)
             if b is None:raise BridgeError("Book non disponibile o scaduto: "+op["token"])
@@ -1704,7 +1724,11 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                     raise BridgeError("Vendita oltre disponibilita")
             elif n>free["USDC"]:raise BridgeError("Finanziamento USDC insufficiente")
             rates=op["fee_rates"]
-            modern="percorso_id" in op
+            using_personal=rates=="PERSONALI"
+            modern="percorso_id" in op or using_personal
+            if using_personal:
+                try:rates=costi_spot.personal_route_rates(route,personal)
+                except (ValueError,TypeError,KeyError,ArithmeticError) as exc:raise BridgeError("Tariffe personali non utilizzabili: "+token) from exc
             expected_fees=1 if modern and route["modello"]=="SINTETICO_PRO_IPOTETICO" else len(keys)
             if not isinstance(rates,list) or len(rates)!=expected_fees:raise BridgeError("Fee del percorso non specificate")
             for rate in rates:_scenario_number(rate)
@@ -1714,6 +1738,13 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                     side=side,input_amount=op["input"],fee_rates=rates,consume=True)
             except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
                 raise BridgeError("Simulazione book non verificabile: "+token) from exc
+            if using_personal:
+                sim["fee_personali_verificate"]=True
+                sim["tariffe_personali"]={"fonte":personal["fonte"],"osservato_utc":personal["osservato_utc"],
+                    "pair_keys":list(keys),"taker_rate":list(rates)}
+                for commission in sim.get("commissioni",[]):
+                    commission["provenienza"]="TARIFFA_PERSONALE_TAKER_OSSERVATA_IMPORTO_SIMULATO"
+                sim["limite"]="Tariffe taker personali osservate; importi, valuta di addebito e arrotondamento fee simulati. Minimi e precisioni pubblici, accesso individuale non attestato."
             if sim["stato"]!="SIMULAZIONE_COMPLETA_NON_APPROVATA":
                 raise BridgeError("Profondita insufficiente per importo richiesto: "+token)
             out=sim.pop("output_esatto")
@@ -1740,6 +1771,7 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                     wallet.canonical_wallet_alias(unit)==wallet.canonical_wallet_alias(token)
                     else _fx_fraction(marks,unit))
                 fee_eur+=exact_fee*rate
+                if using_personal:personal_fee_eur+=exact_fee*rate
             proof.append({"token":token,"percorso":route,"osservato_utc":b["osservato_utc"],
                           "orari_book_utc":b["orari_book_utc"],"simulazione":sim})
         if name=="principale":
@@ -1765,6 +1797,8 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
                        "disponibile_per_valuta":{t:_shown(v) for t,v in free.items()},
                        "cash_eur_ipotetico":_shown(c["EUR"]),
                        "fee_ipotetiche_eur":_shown(fee_eur),
+                       **({"fee_simulate_tariffe_personali_eur":_shown(personal_fee_eur),
+                           "fee_simulate_tariffe_ipotetiche_eur":_shown(fee_eur-personal_fee_eur)} if personal is not None else {}),
                        "costo_eur_ipotetico":_shown(initial-after),
                        "valore_iniziale_post_costi_eur":_shown(after),"operazioni_simulate":proof}
     result={"stato":"SIMULAZIONE_NON_APPROVATA","modello":"BOOK_USDC",
@@ -1853,6 +1887,7 @@ def _futures_dependencies(view,spec):
         for op in row["operazioni"]:
             if not isinstance(op,dict) or not isinstance(op.get("token"),str):raise BridgeError("Operazione Spot non valida")
             if not _operation_book_available(view,op):raise BridgeError("Book Spot del percorso mancanti o scaduti")
+            _require_operation_fees(view,op)
         seen=set()
         for op in row["operazioni_futures"]:
             if not isinstance(op,dict) or set(op)!={"contratto","delta_base","fee_rate","mode","leva"} or not isinstance(op["contratto"],str) or op["contratto"] in seen or op["mode"] not in ("cross","isolated"):
@@ -2128,6 +2163,9 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
         parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
                      +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
                      +"<p>Quantità simulate: "+esc(", ".join(t+" "+v for t,v in row["quantita"].items()))+"</p>")
+        if "fee_simulate_tariffe_personali_eur" in row:
+            parts.append("<p>Commissioni simulate su tariffe personali osservate EUR "+esc(row["fee_simulate_tariffe_personali_eur"])
+                +" · su tariffe ipotetiche EUR "+esc(row["fee_simulate_tariffe_ipotetiche_eur"])+"</p>")
         if view.get("modello")=="SPOT_FUTURES_V1":
             parts.append("<p>Futures: "+esc(row["stato_futures"])+" · patrimonio simulato EUR "+esc(row["patrimonio_finale_eur"])+
                 " · IM cross "+esc(row["im_cross_usd"])+" · MM cross "+esc(row["mm_cross_usd"])+
