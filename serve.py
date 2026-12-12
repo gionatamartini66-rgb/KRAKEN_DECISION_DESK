@@ -369,8 +369,18 @@ def decision_home():
         blocks.append("<p role='status'>STOP VALIDAZIONE: "
                       + esc(sync_validation_error) + "</p>")
 
-    archive_html=("<section id='kdd-gpt-patrimonio'><h2>Archivio proposte GPT</h2>"+
+    # Retain the R5 historical archive diagnostic, never its old featured
+    # approval view: historical faults cannot block the current document.
+    historical_notice = ""
+    try:
+        if "STOP" in exchange.bridge.approved_html():
+            historical_notice = "<p>Archivio non verificabile: STOP (solo storico locale).</p>"
+    except Exception:
+        historical_notice = ("<p>Archivio GPT temporaneamente non verificabile. "
+                             "Nessuna proposta è stata certificata dallo storico locale.</p>")
+    archive_html=("<section id='kdd-gpt-patrimonio'><h2>Proposte patrimoniali GPT · archivio</h2>"+
         exchange.drive_archive_html(archive_ref)+("<p>STOP DECISIONI STORICHE: "+esc(historical_error)+"</p>" if historical_error else "")+
+        historical_notice+
         "<p><a href='/gpt'>Consulta anche gli originali ed eventi locali preesistenti</a></p></section>")
     if report is None:
         if proposal is not None:
