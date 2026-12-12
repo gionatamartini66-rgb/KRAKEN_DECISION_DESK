@@ -9,10 +9,22 @@ from scripts import check_roadmap_contract as c
 class RoadmapContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.content = Path("ROADMAP_KDD.md").read_text(encoding="utf-8")
+        cls.current = Path("ROADMAP_KDD.md").read_text(encoding="utf-8")
+        # Stato di prova indipendente dal progresso reale: i test restano
+        # validi anche a 29/29 e non dipendono da vecchie registrazioni PR.
+        rows = []
+        for i, title in enumerate(c.TITLES, 1):
+            ident = f"KDD-{i:02d}"
+            checked = i in (1, 17)
+            state = "COMPLETO" if checked else "PARZIALE"
+            proof = ("PROVA: osservazione sintetica di test; GO-AUTORE: decisione sintetica di test"
+                     if checked else "CODICE/TEST: evidenza sintetica del requisito")
+            gap = "Perimetro accettato: fixture" if checked else "Residuo: collaudo funzionale sintetico"
+            rows.append(f"| - [{'x' if checked else ' '}] {ident} | {title} | {state} | {proof} | {gap} |")
+        cls.content = c.TABLE_HEADER + "\n| --- | --- | --- | --- | --- |\n" + "\n".join(rows) + "\n"
 
     def test_all_29_in_order(self):
-        rows = c.parse(self.content)
+        rows = c.parse(self.current)
         self.assertEqual(list(rows), [f"KDD-{i:02d}" for i in range(1, 30)])
         self.assertEqual([c.plain(x[1]) for x in rows.values()], c.TITLES)
 
