@@ -62,7 +62,7 @@ Chrome presenta prima la conclusione economica utile, con livelli e motivi leggi
 | Conto e confronto Futures | kraken_futures_readonly.py, kdd_futures_economics.py |
 | Raccolta periodica, coda e archivio | scripts/kdd27_runtime.py, kdd27_families.py, kdd27_telemetry.py; SQLite e originali trasferiti a Drive |
 | Dossier e consumer GPT | scripts/kdd_wallet_packet_g0.py → kdd_bridge_g2.py; kdd_drive_index.py, kdd_gpt_drive_retriever.py, kdd_drive_connector.py |
-| Ritorno, proposte e riesame | scripts/kdd_drive_exchange.py, piano_gpt.py, verifica_piani.py; il software conserva ancora le funzioni di deliberazione da semplificare secondo il lavoro in Roadmap |
+| Ritorno, proposte e riesame | scripts/kdd_drive_exchange.py, piano_gpt.py, verifica_piani.py |
 | Chrome e servizio locale | serve.py su http://127.0.0.1:8765; home, /gpt, /mercati/spot, /grafico/spot, /analisi/spot, /stato, /monitor/autonomia |
 | Recupero Android | scripts/kdd27_service.py, kdd27_recovery.py; runit, JobScheduler e Termux:Boot, distinti dall'attivazione delle raccolte |
 | Distribuzione | scripts/kdd_aggiorna.py; [procedura Termux](AGGIORNAMENTI_TERMUX.md), [importazione](IMPORTAZIONE_SICURA.md), [recupero Android](KDD27_ANDROID_RECOVERY_G2.md) |
