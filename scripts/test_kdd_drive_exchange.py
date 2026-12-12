@@ -80,6 +80,144 @@ class DriveUIHandoffTests(unittest.TestCase):
         folder=bridge.private_directory(bridge.OUTBOX,create=True)
         bridge.exclusive_json(folder,bridge.digest(bundle)+".json",bundle)
 
+    def test_kdd252629_drive_only_two_deposits_and_review(self):
+        import serve,threading,time
+        from http.server import ThreadingHTTPServer
+        import http.client
+        moment=fixtures.T
+        origin=self._prospective_fixture(moment)
+        self._persist_bundle(origin)
+        a=self._prospective_proposal(origin,moment)
+        a["proposta_id"]="SYNTH-A"
+        b=self._prospective_proposal(origin,moment+dt.timedelta(seconds=1))
+        b["proposta_id"]="SYNTH-B"
+        b["sostituisce_sha256"]=None
+        b["scenario"]="Secondo contributo sintetico"
+        class FakeArchiveDrive:
+            def __init__(self):
+                self.files={};self.names={};self.returned=None;self.trace=[];self.clock=moment
+            def create_or_read_original(self,folder,name,raw):
+                self.trace.append(("archive",name))
+                key=(folder,name)
+                if key in self.names:
+                    file_id=self.names[key]
+                    if self.files[file_id][0]!=raw:raise ValueError("collisione")
+                    return file_id
+                file_id="file"+str(len(self.files)+100000)
+                metadata={"id":file_id,"name":name,"parents":[folder],"trashed":False,
+                    "mimeType":"application/json","size":str(len(raw)),
+                    "sha256Checksum":hashlib.sha256(raw).hexdigest(),
+                    "createdTime":self.clock.isoformat(),"modifiedTime":self.clock.isoformat()}
+                self.files[file_id]=(raw,metadata);self.names[key]=file_id
+                return file_id
+            def read(self,file_id):
+                self.trace.append(("read",file_id));return self.files[file_id]
+            def current(self,folder,name):return self.returned
+            def replace_current(self,folder,name,raw):
+                self.trace.append(("return",name));self.returned=raw
+        drive=FakeArchiveDrive()
+        opts=dict(archive_folder="archive123",return_folder="return123")
+        def deposit(p):
+            drive.clock=max(drive.clock,bridge.instant(p["creato_utc"])+dt.timedelta(seconds=2))
+            return bridge.deposit_drive_proposal(drive,p,origin,now=drive.clock,**opts)
+        da=deposit(a);first=drive.returned
+        db=deposit(b);second=drive.returned
+        self.assertEqual(len(drive.files),2)
+        self.assertEqual([x[0] for x in drive.trace],["archive","read","return","archive","read","return"])
+        self.assertTrue(da["archivio"]["nome"].startswith("Proposta_"))
+        self.assertNotEqual(da["archivio"]["nome"],db["archivio"]["nome"])
+        # Duplicate deposit and delayed publication do not overwrite B.
+        self.assertEqual(deposit(b)["stato"],"GIA_CORRENTE")
+        self.assertEqual(deposit(a)["stato"],"ARCHIVIATA_NON_CORRENTE")
+        self.assertEqual(drive.returned,second)
+        self.assertEqual(len(drive.files),2)
+        # Bad original read-back never changes the operational return.
+        c=self._prospective_proposal(origin,moment+dt.timedelta(seconds=3))
+        c["proposta_id"]="SYNTH-C"
+        actual_read=drive.read
+        def damaged(file_id):
+            raw,metadata=actual_read(file_id)
+            return raw+b" ",metadata
+        with mock.patch.object(drive,"read",side_effect=damaged):
+            with self.assertRaises(bridge.BridgeError):deposit(c)
+        self.assertEqual(drive.returned,second)
+        # Actual normalized connector shape can omit the trash predicate;
+        # positive exact provider filter supplies it, never an empty search.
+        from scripts import kdd_drive_connector as connector
+        raw,meta=drive.read(da["archivio"]["file_id"])
+        point=dict(id=meta["id"],title=meta["name"],parent_ids=meta["parents"],
+                   mime_type=meta["mimeType"],size=meta["size"],
+                   created_time=meta["createdTime"],modified_time=meta["modifiedTime"],
+                   sha256_checksum=meta["sha256Checksum"])
+        search=dict(query=connector._candidate_query("archive123",meta["name"]),
+                    results=[point])
+        self.assertEqual(connector.proposal_metadata_from_connector(point,"archive123",meta["name"],search=search),meta)
+        with self.assertRaises(connector.retriever.EvidenceFailure):
+            connector.proposal_metadata_from_connector(point,"archive123",meta["name"],search=dict(search,results=[]))
+        self.assertIsNone(exchange.pending())
+        # Both published before the same FolderSync cycle, only B arrives.
+        (self.sync/exchange.INCOMING_NAME).write_bytes(second)
+        stop=threading.Event()
+        receiver=threading.Thread(target=serve.proposal_receiver,args=(stop,),kwargs={"interval":0.01},daemon=True)
+        receiver.start()
+        self.addCleanup(receiver.join,3);self.addCleanup(stop.set)
+        for _ in range(100):
+            item=exchange.pending()
+            if item is not None:break
+            time.sleep(.02)
+        self.assertIsNotNone(item)
+        self.assertEqual(item[0],b)
+        stop.set();receiver.join(3)
+        folder=bridge.private_directory(bridge.INBOX)
+        self.assertFalse((folder/exchange._PROPOSAL_ARCHIVE).exists())
+        self.assertEqual(exchange.proposal_history(),{})
+        self.assertEqual(exchange.decision_history(),[])
+        self.assertEqual(bridge.load_archive(),{})
+        self.assertEqual(exchange.receive_synced(),bridge.digest(b))
+        (self.sync/exchange.INCOMING_NAME).write_bytes(first)
+        self.assertEqual(exchange.receive_synced(),bridge.digest(a))
+        self.assertEqual(exchange.pending()[0],b)
+        self.assertEqual((folder/exchange.INCOMING_NAME).read_bytes(),second)
+        self.assertFalse((folder/exchange._PROPOSAL_ARCHIVE).exists())
+        with mock.patch.object(serve.desk,"DIR",self.original.fixture.root):
+            page=serve.decision_home()
+            self.assertEqual(page.count("id='kdd-featured-proposal'"),1)
+            self.assertEqual(page.count(b["scenario"]),1)
+            self.assertIn("DOCUMENTO CORRENTE",page)
+            self.assertNotIn(a["proposta_id"],page)
+            server=ThreadingHTTPServer(("127.0.0.1",0),serve.Handler)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+            try:
+                conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=10)
+                conn.request("GET","/gpt",headers={"Host":"127.0.0.1:8765"})
+                response=conn.getresponse();body=response.read().decode();conn.close()
+                self.assertEqual(response.status,200)
+                self.assertIn(b["scenario"],body)
+                self.assertNotIn("/gpt/conferma",body)
+                self.assertNotIn("/gpt/decisione",body)
+                self.assertIn("https://drive.google.com/drive/folders/archive123",body)
+            finally:server.shutdown();server.server_close();thread.join(3)
+        # Later market observations from genuine producer, different holdings.
+        later=self._prospective_fixture(moment+dt.timedelta(days=1,minutes=1),prices=(2.,2100.),quantities=("1","2"))
+        latest=self._prospective_fixture(moment+dt.timedelta(days=1,minutes=2),prices=(3.,2500.))
+        def named(bundle):
+            raw=bridge.canonical(bundle)+b"\n"
+            return index.publication(bundle,raw)[0],raw
+        for p,receipt in ((a,da),(b,db)):
+            raw,metadata=drive.read(receipt["archivio"]["file_id"])
+            self.assertEqual(bridge.strict_json(raw),p)
+            result=bridge.review_drive_proposal(raw,metadata,"archive123",origin,
+                [named(latest),named(later)],now=moment+dt.timedelta(days=2))
+            self.assertEqual(result["preregistrazione"],"DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE")
+            self.assertEqual(result["snapshot_successivo"],later["packet_sha256"])
+            self.assertEqual(result["esecuzione"],"NON_ATTESTATA")
+            self.assertEqual(set(result["scenari"]),{"principale","alternativa","mantenimento"})
+            self.assertNotEqual(result["scenari"]["principale"]["valore_eur"],result["scenari"]["mantenimento"]["valore_eur"])
+        raw,meta=drive.read(da["archivio"]["file_id"])
+        tampered=dict(meta,modifiedTime=(moment+dt.timedelta(days=1,minutes=3)).isoformat())
+        result=bridge.review_drive_proposal(raw,tampered,"archive123",origin,[named(later)],now=moment+dt.timedelta(days=2))
+        self.assertEqual(result["preregistrazione"],"ANTERIORITA_NON_ATTESTATA")
+
     def test_historical_dynamic_identity_does_not_block_synced_successor(self):
         import kdd_economics as econ
         import kdd_network_defi as network
@@ -132,7 +270,7 @@ class DriveUIHandoffTests(unittest.TestCase):
                          "NON_VERIFICATO")
         new=copy.deepcopy(old)
         new.update(proposta_id="SYNTH-SUCCESSOR",creato_utc=later.isoformat(),sostituisce_sha256=None)
-        (self.sync/exchange.INCOMING_NAME).write_bytes(bridge.canonical(new))
+        (self.sync/exchange.INCOMING_NAME).write_bytes(self._delivery(new))
         exchange.receive_synced()
         self.assertEqual(exchange.pending()[0],new)
         self.assertEqual(exchange.proposal_history()[sha],old)
@@ -181,7 +319,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         # Replace A, then recover the exact frozen A from the existing history.
         next_prop=self._prospective_proposal(later,moment+dt.timedelta(days=1))
         next_prop.update(proposta_id="PROSP-2",confronto_prospettico={"stato":"NON_CALCOLABILE","motivo":"Copertura di prova incompleta"})
-        self.assertNotEqual(exchange.receive(bridge.canonical(next_prop)),version)
+        self.assertNotEqual(exchange.receive(self._delivery(next_prop)),version)
         self.assertEqual(exchange.proposal_history()[version],proposal)
         result=exchange.review_archived_proposal(version,later["packet_sha256"])
         self.assertEqual(result["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
@@ -350,7 +488,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         newer=copy.deepcopy(proposal);newer.update(proposta_id="KDD91-SUCCESSIVA",
             creato_utc=(origin_time+dt.timedelta(minutes=2)).isoformat(),
             confronto_prospettico={"stato":"NON_CALCOLABILE","motivo":"Nuova valutazione qualitativa"})
-        self.assertNotEqual(exchange.receive(bridge.canonical(newer)),version)
+        self.assertNotEqual(exchange.receive(self._delivery(newer)),version)
         self.assertEqual(exchange.proposal_history()[version],proposal)
         with mock.patch.object(runtime,"private_root",return_value=monitor_root):
             self.assertEqual(exchange.review_archived_proposal(version,now=horizon)["stato"],"NESSUNA_FOTOGRAFIA_DOPO_ORIZZONTE")
@@ -470,7 +608,7 @@ class DriveUIHandoffTests(unittest.TestCase):
             self.assertEqual(page.count("id='kdd-gpt-patrimonio'"),1)
             self.assertEqual(page.count("Scenario quantitativo sintetico"),1)
             self.assertLess(page.index("id='kdd-featured-proposal'"),page.index("id='kdd-mobile-overview'"))
-            self.assertIn("NON APPROVATA",page)
+            self.assertIn("DOCUMENTO CORRENTE",page)
             self.assertIn("Confronto prospettico · solo prova",page)
             self.assertIn("ORIGINALE",page)
             import http.client,threading
@@ -489,7 +627,7 @@ class DriveUIHandoffTests(unittest.TestCase):
             report["saldo_stato"]["acquisizione_saldo_utc"]=(moment-dt.timedelta(hours=2)).isoformat()
             self.original.fixture.dump()
             stale=serve.with_controls(source)
-            self.assertNotIn("id='kdd-featured-proposal'",stale)
+            self.assertIn("id='kdd-featured-proposal'",stale)
             self.assertNotIn("ipotesi GPT ALLEGGERIRE",stale)
             self.assertIn("Proposta prospettica non attuale",stale)
             report["saldo_stato"]["acquisizione_saldo_utc"]=moment.isoformat(timespec="seconds")
@@ -497,9 +635,10 @@ class DriveUIHandoffTests(unittest.TestCase):
             # A recorded refusal changes deliberation, not origin/price.
             exchange.record_decision(bridge.canonical({"sha256":version,"stato":"RINVIATA","nota":"Prova sintetica"}))
             page=serve.with_controls(source)
-            self.assertNotIn("id='kdd-featured-proposal'",page)
+            self.assertIn("id='kdd-featured-proposal'",page)
             self.assertEqual(page.count("id='kdd-gpt-patrimonio'"),1)
-            self.assertIn("Proposta GPT · RINVIATA",page)
+            self.assertIn("Proposta GPT · DOCUMENTO CORRENTE",page)
+            self.assertIn("Prova sintetica",page)
             self.assertIn("ORIGINALE",page)
 
     def test_gpt_drive_roundtrip_with_persisted_original_and_manual_consent(self):
@@ -521,7 +660,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         data=bridge.canonical(self.original.plan)+b"\n"
         sha=exchange.receive(data)
         self.assertEqual(sha,bridge.digest(self.original.plan))
-        self.assertIn("NON APPROVATA",exchange.render_page("TOKEN"))
+        self.assertIn("DOCUMENTO CORRENTE",exchange.render_page("TOKEN"))
         self.assertEqual(bridge.load_archive(),{})
         with self.assertRaisesRegex(bridge.BridgeError,"Versione diversa"):
             exchange.confirm("0"*64)
@@ -655,7 +794,7 @@ class DriveUIHandoffTests(unittest.TestCase):
             return result
         state,page=call("GET","/gpt")
         self.assertEqual(state,200)
-        self.assertIn("Apri la proposta da Drive",page)
+        self.assertIn("Archivio delle proposte",page)
         with mock.patch.object(bridge,"prepare",return_value=self.original.bundle):
             status,message=call("POST","/gpt/prepara",b"",False)
             self.assertEqual(status,403)
@@ -663,15 +802,15 @@ class DriveUIHandoffTests(unittest.TestCase):
             self.assertEqual(status,200,message)
         status,message=call("POST","/gpt/ricevi",bridge.canonical(self.original.plan))
         self.assertEqual(status,200,message)
-        self.assertIn("NON approvata",message)
+        self.assertIn("Documento corrente",message)
         state,page=call("GET","/gpt")
         self.assertIn("ADA",page)
-        self.assertIn("NON APPROVATA",page)
+        self.assertIn("DOCUMENTO CORRENTE",page)
         self.assertEqual(bridge.load_archive(),{})
         payload=json.dumps({"sha256":bridge.digest(self.original.plan)}).encode()
         state,message=call("POST","/gpt/conferma",payload)
-        self.assertEqual(state,200,message)
-        self.assertEqual(len(bridge.load_archive()),1)
+        self.assertEqual(state,404,message)
+        self.assertEqual(bridge.load_archive(),{})
 
     def test_foldersync_inbound_home_preview_without_approval(self):
         self.original.persist_origin()
@@ -680,7 +819,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         import serve
         with mock.patch.object(serve,"TOKEN","SYNTHETIC"):
             home=serve.decision_home()
-        self.assertIn("IN ATTESA DI DECISIONE",home)
+        self.assertIn("DOCUMENTO CORRENTE",home)
         self.assertIn("ADA",home)
         self.assertIn(bridge.digest(self.original.plan),home)
         self.assertEqual(bridge.load_archive(),{})
@@ -723,7 +862,8 @@ class DriveUIHandoffTests(unittest.TestCase):
         sha=exchange.receive(bridge.canonical(self.original.plan))
         self.assertEqual(exchange.confirm(sha)["stato"],"INSERITO")
         page=exchange.render_page("TOKEN")
-        self.assertIn("VERSIONE APPROVATA",page)
+        self.assertIn("DOCUMENTO CORRENTE",page)
+        self.assertIn("Approvazione storica",page)
         self.assertNotIn("Confermo questa versione nel KDD</button>",page)
         payload=lambda state,note: bridge.canonical({"sha256":sha,"stato":state,"nota":note})
         with self.assertRaises(bridge.BridgeError):
@@ -735,7 +875,7 @@ class DriveUIHandoffTests(unittest.TestCase):
 
     def test_handle_rejects_implicit_consent(self):
         self.original.persist_origin()
-        self.assertIn("NON approvata",exchange.handle("ricevi",bridge.canonical(self.original.plan)))
+        self.assertIn("Documento corrente",exchange.handle("ricevi",bridge.canonical(self.original.plan)))
         with self.assertRaises(bridge.BridgeError):
             exchange.handle("conferma",json.dumps({"sha256":"0"*64}).encode())
         with self.assertRaises(bridge.BridgeError):
@@ -743,6 +883,15 @@ class DriveUIHandoffTests(unittest.TestCase):
                                                  "consent":"APPROVO_VERSIONE"}).encode())
         self.assertEqual(bridge.load_archive(),{})
 
+
+    def _delivery(self, proposal):
+        raw=bridge.canonical(proposal)+b"\n"
+        stamp=proposal["creato_utc"]
+        meta=dict(id="file"+bridge.digest(proposal)[:16],parents=["archive123"],trashed=False,
+                  name=bridge.proposal_archive_name(proposal),mimeType="application/json",
+                  size=str(len(raw)),createdTime=stamp,modifiedTime=stamp,
+                  sha256Checksum=hashlib.sha256(raw).hexdigest())
+        return bridge.make_proposal_return(raw,meta,"archive123")
 
     def _candidate(self, name, parent=None):
         plan = copy.deepcopy(self.original.plan)
@@ -755,55 +904,37 @@ class DriveUIHandoffTests(unittest.TestCase):
         plan["sostituisce_sha256"] = parent
         return plan
 
-    def test_lifecycle_three_undecided_originals_and_only_current_confirmable(self):
+    def test_lifecycle_three_documents_single_current_no_deliberation(self):
         self.original.persist_origin()
-        a, b, c = [self._candidate(x) for x in ("LIFE-A", "LIFE-B", "LIFE-C")]
-        sha_a, sha_b, sha_c = [bridge.digest(x) for x in (a, b, c)]
-        inbox = bridge.private_directory(bridge.INBOX)
-        current = inbox / exchange.INCOMING_NAME
-        archive = inbox / exchange._PROPOSAL_ARCHIVE
-        source = self.sync / exchange.INCOMING_NAME
-        self.assertEqual(exchange.receive(bridge.canonical(a)), sha_a)
-        raw_a = current.read_bytes()
-        source.write_bytes(bridge.canonical(b))
-        self.assertEqual(exchange.receive_synced(), sha_b)
-        raw_b = current.read_bytes()
-        self.assertEqual(exchange.proposal_history(), {sha_a: a})
-        self.assertEqual(exchange.receive(bridge.canonical(c)), sha_c)
-        self.assertEqual(exchange.proposal_history(), {sha_a: a, sha_b: b})
-        self.assertEqual((archive / (sha_a + ".json")).read_bytes(), raw_a)
-        self.assertEqual((archive / (sha_b + ".json")).read_bytes(), raw_b)
-        self.assertEqual(exchange.decision_history(), [])
-        self.assertEqual(bridge.load_archive(), {})
-        source.write_bytes(raw_a)
-        with mock.patch.object(bridge, "_LOCAL_ORIGINS", set()):
-            self.assertEqual(exchange.receive_synced(), sha_a)
-            self.assertEqual(exchange.pending()[0], c)
-            for endpoint, page in self._rt2_http_gets().items():
-                self.assertIn(sha_c, page)
-                self.assertIn("NON APPROVATA", page)
-                if endpoint == "/gpt":
-                    self.assertIn("SUPERATA DA UNA PROPOSTA SUCCESSIVA", page)
-                    self.assertIn("LIFE-A", page)
-                    self.assertIn("LIFE-B", page)
-                    self.assertIn(sha_a, page)
-        for sha in (sha_a, sha_b):
+        a,b,c=[self._candidate(x) for x in ("LIFE-A","LIFE-B","LIFE-C")]
+        folder=bridge.private_directory(bridge.INBOX)
+        for proposal in (a,b,c):
+            self.assertEqual(exchange.receive(self._delivery(proposal)),bridge.digest(proposal))
+        self.assertEqual(exchange.pending()[0],c)
+        self.assertEqual(exchange.proposal_history(),{})
+        self.assertFalse((folder/exchange._PROPOSAL_ARCHIVE).exists())
+        self.assertFalse((folder/exchange._PROPOSAL_INDEX).exists())
+        for proposal in (a,b,c):
+            self.assertEqual(exchange.receive(self._delivery(proposal)),bridge.digest(proposal))
+            self.assertEqual(exchange.pending()[0],c)
+        for page in self._rt2_http_gets().values():
+            self.assertIn(bridge.digest(c),page)
+            self.assertIn("DOCUMENTO CORRENTE",page)
+            self.assertNotIn("LIFE-A",page)
+            self.assertNotIn("LIFE-B",page)
+        for sha in map(bridge.digest,(a,b,c)):
+            with self.assertRaises(bridge.BridgeError):exchange.confirm(sha)
             with self.assertRaises(bridge.BridgeError):
-                exchange.confirm(sha)
-            with self.assertRaises(bridge.BridgeError):
-                exchange.record_decision(bridge.canonical({
-                    "sha256": sha, "stato": "RIFIUTATA", "nota": "Versione non corrente"}))
-        self.assertEqual(exchange.confirm(sha_c)["stato"], "INSERITO")
-        self.assertEqual(set(bridge.load_archive()), {sha_c})
-        self.assertEqual(exchange.decision_history(), [])
-        self.assertEqual(exchange.proposal_history(), {sha_a: a, sha_b: b})
+                exchange.record_decision(bridge.canonical(dict(sha256=sha,stato="RIFIUTATA",nota="Synthetic")))
+        self.assertEqual(bridge.load_archive(),{})
+        self.assertEqual(exchange.decision_history(),[])
 
     def test_lifecycle_reject_current_only_and_real_fork_late_replay(self):
         import multiprocessing as mp
         self.original.persist_origin()
         a, b = self._candidate("FORK-A"), self._candidate("FORK-B")
         sha_a = exchange.receive(bridge.canonical(a))
-        sha_b = exchange.receive(bridge.canonical(b))
+        sha_b = exchange.receive(self._delivery(b))
         source = self.sync / exchange.INCOMING_NAME
         source.write_bytes(bridge.canonical(a))
         ctx = mp.get_context("fork")
@@ -828,59 +959,39 @@ class DriveUIHandoffTests(unittest.TestCase):
             output.close()
             output.join_thread()
         self.assertEqual(process.exitcode, 0)
-        exchange.record_decision(bridge.canonical({
-            "sha256": sha_b, "stato": "RIFIUTATA", "nota": "Scelta esplicita B"}))
-        events = exchange.decision_history()
-        self.assertEqual([(e["versione_sha256"], e["stato"]) for e in events],
-                         [(sha_b, "RIFIUTATA")])
+        with self.assertRaises(bridge.BridgeError):
+            exchange.record_decision(bridge.canonical({"sha256":sha_b,"stato":"RIFIUTATA","nota":"Synthetic"}))
+        self.assertEqual(exchange.decision_history(),[])
         self.assertEqual(exchange.proposal_history(), {sha_a: a})
         self.assertEqual(bridge.load_archive(), {})
 
-    def test_lifecycle_unknown_equal_or_older_and_corrupt_history_stop(self):
+    def test_lifecycle_unknown_equal_or_older_and_corrupt_legacy_history_separate(self):
         self.original.persist_origin()
-        old = self._candidate("UNKNOWN-OLD")
-        a, b = self._candidate("HISTORY-A"), self._candidate("HISTORY-B")
-        equal = self._candidate("UNKNOWN-EQUAL")
-        equal["creato_utc"] = b["creato_utc"]
-        sha_a = exchange.receive(bridge.canonical(a))
-        sha_b = exchange.receive(bridge.canonical(b))
-        for proposal in (old, equal):
-            with self.assertRaisesRegex(bridge.BridgeError, "cronologia"):
-                exchange.receive(bridge.canonical(proposal))
-        source = self.sync / exchange.INCOMING_NAME
+        old,a,b=[self._candidate(x) for x in ("UNKNOWN-OLD","HISTORY-A","HISTORY-B")]
+        sha_a=exchange.receive(bridge.canonical(a))
+        sha_b=exchange.receive(self._delivery(b))
+        self.assertEqual(exchange.receive(self._delivery(old)),bridge.digest(old))
+        equal=self._candidate("UNKNOWN-EQUAL");equal["creato_utc"]=b["creato_utc"]
+        with self.assertRaises(bridge.BridgeError):exchange.receive(self._delivery(equal))
+        source=self.sync/exchange.INCOMING_NAME
         source.write_bytes(b'{"incomplete":')
-        with self.assertRaises(exchange.ProposalValidationError):
-            exchange.receive_synced()
-        self.assertEqual(exchange.pending()[0], b)
-        folder = bridge.private_directory(bridge.INBOX)
-        archived = folder / exchange._PROPOSAL_ARCHIVE / (sha_a + ".json")
-        raw = archived.read_bytes()
-        # Equal canonical digest is not enough: original bytes are immutable.
-        archived.write_bytes(raw + b" ")
-        try:
-            self.assertEqual(bridge.digest(bridge.strict_json(archived.read_bytes())), sha_a)
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.pending()
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.confirm(sha_b)
-        finally:
-            archived.write_bytes(raw)
-        archived.unlink()
-        try:
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.pending()
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.confirm(sha_b)
-            source.write_bytes(bridge.canonical(a))
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.receive_synced()
-            self.assertIn("STOP PERSISTENZA PRIVATA", exchange.render_page("TOKEN"))
-        finally:
-            archived.write_bytes(raw)
-            archived.chmod(0o600)
-        self.assertEqual(exchange.pending()[0], b)
-        self.assertEqual(exchange.proposal_history(), {sha_a: a})
-        self.assertEqual(exchange.decision_history(), [])
+        with self.assertRaises(exchange.ProposalValidationError):exchange.receive_synced()
+        self.assertEqual(exchange.pending()[0],b)
+        folder=bridge.private_directory(bridge.INBOX)
+        archived=folder/exchange._PROPOSAL_ARCHIVE/(sha_a+".json")
+        raw=archived.read_bytes()
+        for damaged in (raw+b" ",None):
+            if damaged is None:archived.unlink()
+            else:archived.write_bytes(damaged)
+            try:
+                with self.assertRaises(bridge.BridgeError):exchange.proposal_history()
+                self.assertEqual(exchange.pending()[0],b)
+                self.assertEqual(exchange.receive(self._delivery(old)),bridge.digest(old))
+                self.assertIn("Archivio locale preesistente non verificabile",exchange.render_page("TOKEN"))
+            finally:
+                archived.write_bytes(raw);archived.chmod(0o600)
+        self.assertEqual(exchange.proposal_history(),{sha_a:a})
+        self.assertEqual(exchange.decision_history(),[])
 
     def test_lifecycle_interrupted_archive_index_and_current_commit(self):
         import errno
@@ -899,7 +1010,7 @@ class DriveUIHandoffTests(unittest.TestCase):
             return real_replace(stage, target)
         with mock.patch.object(exchange.os, "replace", side_effect=fail_index):
             with self.assertRaises(bridge.PublicationUncertain):
-                exchange.receive(bridge.canonical(b))
+                exchange.receive(self._delivery(b))
         self.assertEqual(archive.read_bytes(), original)
         self.assertEqual(exchange.pending()[0], a)
         self.assertEqual(exchange.proposal_history(), {})
@@ -909,7 +1020,7 @@ class DriveUIHandoffTests(unittest.TestCase):
             return real_replace(stage, target)
         with mock.patch.object(exchange.os, "replace", side_effect=fail_current):
             with self.assertRaises(bridge.PublicationUncertain):
-                exchange.receive(bridge.canonical(b))
+                exchange.receive(self._delivery(b))
         self.assertEqual(final.read_bytes(), original)
         self.assertEqual(exchange.pending()[0], a)
         self.assertEqual(exchange.proposal_history(), {})
@@ -920,174 +1031,72 @@ class DriveUIHandoffTests(unittest.TestCase):
             return result
         with mock.patch.object(exchange.os, "replace", side_effect=replace_then_fail):
             with self.assertRaises(bridge.PublicationUncertain):
-                exchange.receive(bridge.canonical(b))
+                exchange.receive(self._delivery(b))
         self.assertEqual(exchange.pending()[0], b)
-        self.assertEqual(exchange.receive(bridge.canonical(b)), bridge.digest(b))
+        self.assertEqual(exchange.receive(self._delivery(b)), bridge.digest(b))
         self.assertEqual(archive.read_bytes(), original)
         self.assertEqual(exchange.proposal_history(), {sha_a: a})
         self.assertEqual(exchange.decision_history(), [])
         self.assertEqual(bridge.load_archive(), {})
 
-    def test_rt81_persist_01_blocks_all_new_decisions_until_reconciled(self):
-        import errno
-        import multiprocessing as mp
+    def test_rt81_persist_01_uncertain_current_retries_without_history_growth(self):
+        import errno,multiprocessing as mp
         self.original.persist_origin()
-        a, b = self._candidate("RT81-A"), self._candidate("RT81-B")
-        sha_a = exchange.receive(bridge.canonical(a))
-        sha_b = bridge.digest(b)
-        folder = bridge.private_directory(bridge.INBOX)
-        final = folder / exchange.INCOMING_NAME
-        archived = folder / exchange._PROPOSAL_ARCHIVE / (sha_a + ".json")
-        marker = folder / exchange._PROPOSAL_INDEX
-        raw_a = final.read_bytes()
-        raw_b = bridge.canonical(b) + b"\n"
-        source = self.sync / exchange.INCOMING_NAME
+        a,b=self._candidate("RT81-A"),self._candidate("RT81-B")
+        raw_a,raw_b=self._delivery(a),self._delivery(b)
+        exchange.receive(raw_a)
+        folder=bridge.private_directory(bridge.INBOX)
+        final=folder/exchange.INCOMING_NAME
+        source=self.sync/exchange.INCOMING_NAME
         source.write_bytes(raw_b)
-        actual_sync = bridge._sync_dir
-        attempts = []
+        real_sync=bridge._sync_dir
         def fault(directory):
-            if Path(directory) == folder and final.read_bytes() == raw_b:
-                attempts.append("EIO")
-                raise OSError(errno.EIO, "persistent directory fsync after current rename")
-            return actual_sync(directory)
-        def decision(state):
-            return exchange.record_decision(bridge.canonical({
-                "sha256": sha_b, "stato": state, "nota": "Synthetic explicit decision"}))
-        with mock.patch.object(bridge, "_sync_dir", side_effect=fault):
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.receive_synced()
-            self.assertEqual(final.read_bytes(), raw_b)
-            self.assertEqual(archived.read_bytes(), raw_a)
-            saved_index = marker.read_bytes()
-            for operation in (lambda: exchange.confirm(sha_b),
-                              lambda: decision("RIFIUTATA"), lambda: decision("RINVIATA")):
-                with self.assertRaisesRegex(exchange.PrivatePersistenceError, "riconciliare"):
-                    operation()
-            self.assertEqual(exchange.decision_history(), [])
-            self.assertEqual(bridge.load_archive(), {})
-            # Remove transport to prove that the UI independently reconciles,
-            # not merely that an inbound error hides the buttons.
-            source.unlink()
-            page = self._rt2_http_gets()["/gpt"]
-            self.assertIn(sha_b, page)
-            self.assertIn("RT81-A", page)
-            self.assertIn("STOP PERSISTENZA PRIVATA", page)
-            self.assertNotIn("Confermo questa versione nel KDD", page)
-            self.assertNotIn("Registra evento datato", page)
-            self.assertNotIn("id='kdd-decision-state'", page)
-            # A separate process, still with the persistent disk failure.
-            ctx = mp.get_context("fork")
-            queue = ctx.Queue()
-            def restart_blocked():
-                bridge._LOCAL_ORIGINS.clear()
-                try:
-                    exchange.confirm(sha_b)
-                except exchange.PrivatePersistenceError:
-                    queue.put("STOP")
-                else:
-                    queue.put("UNSAFE")
-            proc = ctx.Process(target=restart_blocked)
-            proc.start()
-            try:
-                self.assertEqual(queue.get(timeout=15), "STOP")
-            finally:
-                proc.join(timeout=15)
-                if proc.is_alive():
-                    proc.terminate()
-                    proc.join()
-                queue.close()
-                queue.join_thread()
-            self.assertEqual(proc.exitcode, 0)
-        self.assertGreaterEqual(len(attempts), 5)
-        self.assertEqual(marker.read_bytes(), saved_index)
-        self.assertEqual(exchange.decision_history(), [])
-        self.assertIn("Confermo questa versione nel KDD", exchange.render_page("TOKEN"))
-        self.assertEqual(exchange.confirm(sha_b)["stato"], "INSERITO")
-        self.assertEqual(exchange._checked_approvals()[sha_b]["proposta"], b)
-        self.assertEqual(archived.read_bytes(), raw_a)
-        self.assertEqual(final.read_bytes(), raw_b)
-        self.assertEqual(marker.read_bytes(), saved_index)
-        # Normal stale FolderSync replay, then simulated private rollback.
-        source.write_bytes(raw_a)
-        self.assertEqual(exchange.receive_synced(), sha_a)
-        self.assertEqual(bridge.digest(exchange.pending()[0]), sha_b)
-        final.write_bytes(raw_a)
-        with self.assertRaisesRegex(exchange.PrivatePersistenceError, "incoerente"):
-            exchange.pending()
-        with self.assertRaisesRegex(exchange.PrivatePersistenceError, "incoerente"):
-            exchange.confirm(sha_a)
-        for state in ("RIFIUTATA", "RINVIATA"):
-            with self.assertRaisesRegex(exchange.PrivatePersistenceError, "incoerente"):
-                exchange.record_decision(bridge.canonical({
-                    "sha256": sha_a, "stato": state, "nota": "Must not resurrect A"}))
-        with self.assertRaises(exchange.PrivatePersistenceError):
-            exchange.receive_synced()
-        page = exchange.render_page("TOKEN")
-        self.assertIn("STOP PERSISTENZA PRIVATA", page)
-        self.assertNotIn("Confermo questa versione nel KDD", page)
-        self.assertNotIn("Registra evento datato", page)
-        self.assertEqual(exchange.decision_history(), [])
-        # Historical declarations remain legal on the independently verified B.
-        self.assertEqual(exchange.record_decision(bridge.canonical({
-            "sha256": sha_b, "stato": "RIESAME", "nota": "Verified historical B"})), "INSERITO")
-        final.write_bytes(raw_b)
-        self.assertEqual(exchange.receive_synced(), sha_a)
-        def restart_recovered():
+            if Path(directory)==folder and final.read_bytes()==raw_b:
+                raise OSError(errno.EIO,"synthetic directory fsync")
+            return real_sync(directory)
+        with mock.patch.object(bridge,"_sync_dir",side_effect=fault):
+            with self.assertRaises(exchange.PrivatePersistenceError):exchange.receive_synced()
+            self.assertEqual(final.read_bytes(),raw_b)
+            with self.assertRaises(exchange.PrivatePersistenceError):exchange.receive_synced()
+        ctx=mp.get_context("fork");queue=ctx.Queue()
+        def restarted():
             bridge._LOCAL_ORIGINS.clear()
-            try:
-                queue2.put((bridge.digest(exchange.pending()[0]),
-                            exchange.confirm(sha_b)["stato"],
-                            list(exchange.proposal_history()),
-                            [e["stato"] for e in exchange.decision_history()]))
-            except Exception as exc:
-                queue2.put(("ERROR", str(exc)))
-        queue2 = ctx.Queue()
-        proc = ctx.Process(target=restart_recovered)
-        proc.start()
-        try:
-            self.assertEqual(queue2.get(timeout=15), (sha_b, "GIA_PRESENTE", [sha_a], ["RIESAME"]))
+            try:queue.put((exchange.receive_synced(),bridge.digest(exchange.pending()[0])))
+            except Exception as exc:queue.put(("ERROR",str(exc)))
+        proc=ctx.Process(target=restarted);proc.start()
+        try:self.assertEqual(queue.get(timeout=15),(bridge.digest(b),bridge.digest(b)))
         finally:
-            proc.join(timeout=15)
-            if proc.is_alive():
-                proc.terminate()
-                proc.join()
-            queue2.close()
-            queue2.join_thread()
-        self.assertEqual(proc.exitcode, 0)
-        self.assertEqual(archived.read_bytes(), raw_a)
-        self.assertEqual(final.read_bytes(), raw_b)
-        self.assertEqual(marker.read_bytes(), saved_index)
-        self.assertEqual(set(exchange._checked_approvals()), {sha_b})
-        self.assertEqual(len(exchange.decision_history()), 1)
+            proc.join(15)
+            if proc.is_alive():proc.terminate();proc.join()
+            queue.close();queue.join_thread()
+        self.assertEqual(proc.exitcode,0)
+        source.write_bytes(raw_a)
+        self.assertEqual(exchange.receive_synced(),bridge.digest(a))
+        self.assertEqual(final.read_bytes(),raw_b)
+        self.assertFalse((folder/exchange._PROPOSAL_ARCHIVE).exists())
+        self.assertEqual(exchange.decision_history(),[])
+        self.assertEqual(bridge.load_archive(),{})
 
-    def test_rt81_persist_01_recovery_allows_explicit_rejection_or_deferral(self):
+    def test_rt81_persist_01_recovery_allows_next_document_without_deliberation(self):
         import errno
         self.original.persist_origin()
-        folder = bridge.private_directory(bridge.INBOX)
-        final = folder / exchange.INCOMING_NAME
-        actual_sync = bridge._sync_dir
-        for state in ("RIFIUTATA", "RINVIATA"):
-            a, b = self._candidate("RECOVERY-A-" + state), self._candidate("RECOVERY-B-" + state)
-            exchange.receive(bridge.canonical(a))
-            sha = bridge.digest(b)
-            raw = bridge.canonical(b) + b"\n"
+        folder=bridge.private_directory(bridge.INBOX)
+        final=folder/exchange.INCOMING_NAME
+        real_sync=bridge._sync_dir
+        for suffix in ("FIRST","SECOND"):
+            proposal=self._candidate("RECOVERY-"+suffix)
+            raw=self._delivery(proposal)
             def fault(directory):
-                if Path(directory) == folder and final.read_bytes() == raw:
-                    raise OSError(errno.EIO, "persistent current fsync")
-                return actual_sync(directory)
-            payload = bridge.canonical({"sha256": sha, "stato": state, "nota": "Explicit after recovery"})
-            with mock.patch.object(bridge, "_sync_dir", side_effect=fault):
-                with self.assertRaises(bridge.PublicationUncertain):
-                    exchange.receive(raw)
-                before = exchange.decision_history()
-                with self.assertRaises(exchange.PrivatePersistenceError):
-                    exchange.record_decision(payload)
-                self.assertEqual(exchange.decision_history(), before)
-            self.assertEqual(exchange.record_decision(payload), "INSERITO")
-            self.assertEqual(exchange.decision_history()[-1]["versione_sha256"], sha)
-            self.assertEqual(exchange.decision_history()[-1]["stato"], state)
-        self.assertEqual(bridge.load_archive(), {})
-        self.assertEqual(len(exchange.decision_history()), 2)
+                if Path(directory)==folder and final.read_bytes()==raw:
+                    raise OSError(errno.EIO,"synthetic current fsync")
+                return real_sync(directory)
+            with mock.patch.object(bridge,"_sync_dir",side_effect=fault):
+                with self.assertRaises(bridge.PublicationUncertain):exchange.receive(raw)
+            self.assertEqual(exchange.receive(raw),bridge.digest(proposal))
+            self.assertEqual(exchange.pending()[0],proposal)
+        self.assertEqual(exchange.proposal_history(),{})
+        self.assertEqual(exchange.decision_history(),[])
+        self.assertEqual(bridge.load_archive(),{})
 
     def test_rt81_origins_batch_reads_measured_on_twenty_distinct_snapshots(self):
         # Real producer and private originals. Each preparation time changes
@@ -1101,7 +1110,15 @@ class DriveUIHandoffTests(unittest.TestCase):
             p = self.original.proposal()
             p["proposta_id"] = "RT81-PERF-%02d" % i
             p["creato_utc"] = now.isoformat()
-            self.assertEqual(exchange.receive(bridge.canonical(p)), bridge.digest(p))
+            folder=bridge.private_directory(bridge.INBOX)
+            final=folder/exchange.INCOMING_NAME
+            if plans:
+                previous=plans[-1]
+                raw=final.read_bytes()
+                _,indexed=exchange._read_proposal_history(folder,previous,raw)
+                exchange._preserve_current(folder,raw,previous,indexed)
+            final.write_bytes(bridge.canonical(p)+b"\n")
+            final.chmod(0o600)
             plans.append(p)
         self.assertEqual(len({p["snapshot_id"] for p in plans}), 20)
         real_read, real_batch = bridge.read_regular, exchange._find_origins
@@ -1141,8 +1158,9 @@ class DriveUIHandoffTests(unittest.TestCase):
         saved = path.read_bytes()
         path.unlink()
         try:
-            with self.assertRaises(exchange.PrivatePersistenceError):
-                exchange.pending()
+            with self.assertRaises(bridge.BridgeError):
+                exchange.proposal_history()
+            self.assertEqual(exchange.pending()[0],plans[-1])
         finally:
             path.write_bytes(saved)
             path.chmod(0o600)
@@ -1163,7 +1181,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         self.assertFalse((folder / exchange._PROPOSAL_INDEX).exists())
         old_raw = final.read_bytes()
         self.assertEqual(exchange.pending()[0], a)
-        sha_b = exchange.receive(bridge.canonical(b))
+        sha_b = exchange.receive(self._delivery(b))
         sha_a = bridge.digest(a)
         self.assertEqual(exchange.proposal_history(), {sha_a: a})
         self.assertEqual((folder / exchange._PROPOSAL_ARCHIVE /
@@ -1185,7 +1203,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         self.assertEqual(exchange.receive(bridge.canonical(a)), a_sha)
         self.assertEqual(exchange.record_decision(bridge.canonical(
             {"sha256": a_sha, "stato": "RINVIATA", "nota": "Riesaminare"})), "INSERITO")
-        self.assertEqual(exchange.receive(bridge.canonical(b)), bridge.digest(b))
+        self.assertEqual(exchange.receive(self._delivery(b)), bridge.digest(b))
         events = exchange.decision_history()
         self.assertEqual(events[0]["proposta"]["posizioni"], a["posizioni"])
         self.assertEqual(events[0]["proposta"]["snapshot_utc"], a["snapshot_utc"])
@@ -1194,29 +1212,24 @@ class DriveUIHandoffTests(unittest.TestCase):
         with mock.patch.object(bridge, "_LOCAL_ORIGINS", set()):
             self.assertEqual(exchange.receive_synced(), a_sha)
             self.assertEqual(exchange.pending()[0], b)
-            self.assertEqual(exchange.confirm(bridge.digest(b))["stato"], "INSERITO")
+            with self.assertRaises(bridge.BridgeError):exchange.confirm(bridge.digest(b))
             self.assertEqual(exchange.pending()[0], b)
             self.assertEqual(len(exchange.decision_history()), 1)
-        self.assertEqual(len(bridge.load_archive()), 1)
+        self.assertEqual(bridge.load_archive(),{})
 
-    def test_approved_a_requires_exact_parent_for_b_and_replay_is_inert(self):
+    def test_historical_approval_does_not_require_parent_for_b(self):
         self.original.persist_origin()
-        a = self._candidate("A")
-        a_sha = exchange.receive(bridge.canonical(a))
-        exchange.confirm(a_sha)
-        b_unlinked = self._candidate("B-UNLINKED")
-        with self.assertRaisesRegex(bridge.BridgeError, "Revisione"):
-            exchange.receive(bridge.canonical(b_unlinked))
-        self.assertEqual(exchange.pending()[0], a)
-        b = self._candidate("B", a_sha)
-        b_sha = exchange.receive(bridge.canonical(b))
-        self.assertEqual(exchange.receive_synced(), None)
-        (self.sync / exchange.INCOMING_NAME).write_bytes(bridge.canonical(a))
-        self.assertEqual(exchange.receive_synced(), a_sha)
-        self.assertEqual(exchange.pending()[0], b)
-        self.assertEqual(exchange.confirm(b_sha)["stato"], "INSERITO")
-        self.assertEqual(len(bridge.load_archive()), 2)
-        self.assertEqual(exchange._approved_head(bridge.load_archive()), b_sha)
+        a=self._candidate("A")
+        sha_a=exchange.receive(bridge.canonical(a))
+        exchange.confirm(sha_a)
+        b=self._candidate("B-UNLINKED")
+        sha_b=exchange.receive(self._delivery(b))
+        self.assertEqual(exchange.pending()[0],b)
+        self.assertEqual(exchange.receive(bridge.canonical(a)),sha_a)
+        self.assertEqual(exchange.pending()[0],b)
+        self.assertEqual(bridge.digest(exchange.pending()[0]),sha_b)
+        self.assertEqual(set(bridge.load_archive()),{sha_a})
+        with self.assertRaises(bridge.BridgeError):exchange.confirm(sha_b)
 
     def test_late_stale_replay_of_decided_a_does_not_hide_current_b(self):
         self.original.persist_origin()
@@ -1225,28 +1238,28 @@ class DriveUIHandoffTests(unittest.TestCase):
         sha_a = exchange.receive(bridge.canonical(a))
         exchange.record_decision(bridge.canonical(
             {"sha256": sha_a, "stato": "RIFIUTATA", "nota": "Superata"}))
-        exchange.receive(bridge.canonical(b))
+        exchange.receive(self._delivery(b))
         (self.sync / exchange.INCOMING_NAME).write_bytes(bridge.canonical(a))
         real_validate = exchange.validate_raw
         def expire_only_old(raw):
-            if bridge.strict_json(raw)["proposta_id"] == "A":
+            if bridge.read_proposal_return(raw)[0]["proposta_id"] == "A":
                 raise bridge.BridgeError("Fotografia A scaduta")
             return real_validate(raw)
         with mock.patch.object(exchange, "validate_raw", side_effect=expire_only_old):
-            self.assertEqual(exchange.receive_synced(), sha_a)
+            with self.assertRaises(bridge.BridgeError):exchange.receive_synced()
         self.assertEqual(exchange.pending()[0], b)
         self.assertEqual(len(exchange.decision_history()), 1)
 
-    def test_deferred_parent_is_not_approved_parent(self):
+    def test_historical_deferred_parent_is_not_a_succession_gate(self):
         self.original.persist_origin()
         a = self._candidate("A")
         a_sha = exchange.receive(bridge.canonical(a))
         exchange.record_decision(bridge.canonical(
             {"sha256": a_sha, "stato": "RIFIUTATA", "nota": "Motivazione"}))
         b = self._candidate("B", a_sha)
-        with self.assertRaisesRegex(bridge.BridgeError, "Revisione"):
-            exchange.receive(bridge.canonical(b))
-        self.assertEqual(exchange.pending()[0], a)
+        self.assertEqual(exchange.receive(self._delivery(b)),bridge.digest(b))
+        self.assertEqual(exchange.pending()[0],b)
+        self.assertEqual(len(exchange.decision_history()),1)
 
     def test_termux_no_os_link_and_interrupted_event_stage_is_inert(self):
         self.original.persist_origin()
@@ -1471,16 +1484,16 @@ class DriveUIHandoffTests(unittest.TestCase):
             dt.datetime.now(dt.timezone.utc).isoformat())
         old_page, old_integrated = self._postflight_home_with_report()
         self.assertIn("SOLO VERSIONE A", old_page)
-        self.assertIn("APPROVATA", old_page)
+        self.assertIn("DOCUMENTO CORRENTE", old_page)
         self.assertNotIn("ORDINE ESEGUITO", old_integrated)
         newer = copy.deepcopy(self.original.plan)
         newer["proposta_id"] = "VERSIONE-B-POSTFLIGHT"
         newer["creato_utc"] = (bridge.instant(newer["creato_utc"]) + dt.timedelta(microseconds=1)).isoformat()
         newer["sostituisce_sha256"] = sha_a
-        sha_b = exchange.receive(bridge.canonical(newer))
+        sha_b = exchange.receive(self._delivery(newer))
         self.assertNotEqual(sha_a, sha_b)
         for page in self._postflight_home_with_report():
-            self.assertIn("NON APPROVATA", page)
+            self.assertIn("DOCUMENTO CORRENTE", page)
             self.assertNotIn("SOLO VERSIONE A", page)
             self.assertIn("href='/gpt'", page)
 
@@ -1547,7 +1560,7 @@ class DriveUIHandoffTests(unittest.TestCase):
 
 
     def test_generated_gpt_javascript_node_syntax_and_decision_http(self):
-        """Check the actual /gpt HTML, invoke JS decision, then use real POST handler."""
+        """Check actual /gpt JavaScript and absence of obsolete POST handlers."""
         import http.client
         import subprocess
         import threading
@@ -1576,9 +1589,9 @@ class DriveUIHandoffTests(unittest.TestCase):
 
         status, page = call("GET", "/gpt")
         self.assertEqual(status, 200)
-        self.assertIn("kddDecision(", page)
-        self.assertIn("id='kdd-decision-state'", page)
-        self.assertIn("id='kdd-decision-note'", page)
+        self.assertNotIn("kddDecision(", page)
+        self.assertNotIn("id='kdd-decision-state'", page)
+        self.assertNotIn("id='kdd-decision-note'", page)
         self.assertIn("<script>", page)
         script = page.split("<script>", 1)[1].split("</script>", 1)[0]
 
@@ -1586,70 +1599,19 @@ class DriveUIHandoffTests(unittest.TestCase):
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
-        # Execute exactly the generated script with DOM values selected by the
-        # user. A stub captures fetch without touching any external service.
-        node = """
-const fs = require('node:fs');
-const vm = require('node:vm');
-const js = fs.readFileSync(0, 'utf8');
-const sha = process.argv[1];
-let posted = null;
-const fields = {
-  'kdd-decision-state': {value: 'RINVIATA'},
-  'kdd-decision-note': {value: 'Riesame deciso dall autore'},
-  'feedback': {textContent: ''}
-};
-const context = {
-  document: {getElementById(id) {
-    if (!(id in fields)) throw Error('Campo assente: ' + id);
-    return fields[id];
-  }},
-  fetch(url, options) {
-    posted = {url, options};
-    return Promise.resolve({ok: false, text: () => Promise.resolve('prova isolata')});
-  },
-  setTimeout() {},
-  location: {reload() {}}
-};
-vm.runInNewContext(js, context);
-if (typeof context.kddDecision !== 'function') throw Error('Funzione non generata');
-context.kddDecision(sha);
-if (!posted) throw Error('Nessuna richiesta prodotta dalla decisione');
-process.stdout.write(JSON.stringify(posted));
-"""
-        invoked = subprocess.run(["node", "-e", node, sha], input=script,
-                                 text=True, capture_output=True, timeout=10)
-        self.assertEqual(invoked.returncode, 0, invoked.stderr)
-        posted = json.loads(invoked.stdout)
-        self.assertEqual(posted["url"], "/gpt/decisione")
-        self.assertEqual(posted["options"]["method"], "POST")
-        self.assertEqual(posted["options"]["headers"]["X-KDD-Token"], serve.TOKEN)
-        self.assertEqual(posted["options"]["headers"]["Content-Type"], "application/json")
-        payload = json.loads(posted["options"]["body"])
-        self.assertEqual(payload, {"sha256": sha, "stato": "RINVIATA",
-                                   "nota": "Riesame deciso dall autore"})
-        self.assertEqual(bridge.load_archive(), {})
+        for endpoint,payload in (("/gpt/conferma",{"sha256":sha}),
+                                 ("/gpt/decisione",{"sha256":sha,"stato":"RINVIATA","nota":"Synthetic"})):
+            status,_=call("POST",endpoint,json.dumps(payload),
+                {"X-KDD-Token":serve.TOKEN,"Content-Type":"application/json"})
+            self.assertEqual(status,404)
+        self.assertEqual(exchange.decision_history(),[])
+        self.assertEqual(bridge.load_archive(),{})
+        self.assertEqual(exchange.pending()[0],self.original.plan)
 
-        # Replay the payload generated by JS through the actual local handler.
-        status, reply = call("POST", posted["url"], posted["options"]["body"],
-                             posted["options"]["headers"])
-        self.assertEqual(status, 200, reply)
-        self.assertIn("INSERITO", reply)
-        history = exchange.decision_history()
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["stato"], "RINVIATA")
-        self.assertEqual(history[0]["nota"], "Riesame deciso dall autore")
-        self.assertEqual(bridge.load_archive(), {})
-        status, page = call("GET", "/gpt")
-        self.assertEqual(status, 200)
-        self.assertIn("RINVIATA", page)
-        self.assertIn("Riesame deciso dall autore", page)
-
-
-    def _chat_stage(self, proposal):
+    def _chat_stage(self, proposal, *, archived=False):
         """Exact bytes sent by a chat transport, stored only in private Termux."""
         import hashlib
-        raw = bridge.canonical(proposal) + b"\n"
+        raw = self._delivery(proposal) if archived else bridge.canonical(proposal) + b"\n"
         file_sha = hashlib.sha256(raw).hexdigest()
         folder = bridge.private_directory(bridge.INBOX, create=True)
         path = folder / (".chat-" + file_sha + ".json")
@@ -1678,8 +1640,8 @@ process.stdout.write(JSON.stringify(posted));
         self.assertEqual(bridge.load_archive(), {})
         home = serve.decision_home()
         self.assertIn(proposal_sha, home)
-        self.assertIn("IN ATTESA DI DECISIONE", home)
-        self.assertIn("NON APPROVATA", exchange.render_page("TOKEN"))
+        self.assertIn("DOCUMENTO CORRENTE", home)
+        self.assertIn("DOCUMENTO CORRENTE", exchange.render_page("TOKEN"))
         # Full existing KDD home over real local HTTP, not just a helper mock.
         import http.client
         import threading
@@ -1704,7 +1666,7 @@ process.stdout.write(JSON.stringify(posted));
                 thread.join(timeout=3)
         self.assertEqual(response.status, 200)
         self.assertIn(proposal_sha, shown)
-        self.assertIn("IN ATTESA DI DECISIONE", shown)
+        self.assertIn("DOCUMENTO CORRENTE", shown)
         self.assertIn("KDD original remains visible", shown)
         self.assertEqual(exchange.receive_chat(byte_sha, proposal_sha, consent),
                          proposal_sha)  # Same pending version is idempotent.
@@ -1751,7 +1713,7 @@ process.stdout.write(JSON.stringify(posted));
         a = self._candidate("CHAT-A")
         b = self._candidate("CHAT-B")
         _, bytes_a, sha_a = self._chat_stage(a)
-        _, bytes_b, sha_b = self._chat_stage(b)
+        _, bytes_b, sha_b = self._chat_stage(b,archived=True)
         self.assertEqual(exchange.receive_chat(
             bytes_a, sha_a, "PUBBLICA_VERSIONE_" + sha_a), sha_a)
         self.assertEqual(exchange.receive_chat(
@@ -1839,11 +1801,11 @@ process.stdout.write(JSON.stringify(posted));
         # The shared file was read successfully but contains malformed JSON:
         # VALIDAZIONE, never a transport EIO attributed to FolderSync.
         self.assertIn("STOP VALIDAZIONE", home)
-        self.assertIn("IN ATTESA DI DECISIONE", home)
+        self.assertIn("DOCUMENTO CORRENTE", home)
         self.assertIn(plan_sha, home)
         page = exchange.render_page("SYNTHETIC")
         self.assertIn("STOP VALIDAZIONE", page)
-        self.assertIn("NON APPROVATA", page)
+        self.assertIn("DOCUMENTO CORRENTE", page)
         self.assertIn(plan_sha, page)
         self.assertEqual(bridge.load_archive(), {})
 
@@ -1943,9 +1905,9 @@ process.stdout.write(JSON.stringify(posted));
             home = serve.decision_home()
             gpt_page = exchange.render_page("SYNTHETIC")
             self.assertIn(proposal_sha, home)
-            self.assertIn("IN ATTESA DI DECISIONE", home)
+            self.assertIn("DOCUMENTO CORRENTE", home)
             self.assertIn(proposal_sha, gpt_page)
-            self.assertIn("NON APPROVATA", gpt_page)
+            self.assertIn("DOCUMENTO CORRENTE", gpt_page)
             self.assertIn("STOP FolderSync legacy", home)
             self.assertIn("STOP FolderSync legacy", gpt_page)
             self.assertEqual(bridge.load_archive(), {})
@@ -2068,7 +2030,7 @@ process.stdout.write(JSON.stringify(posted));
                 "STOP PERSISTENZA PRIVATA" in ui or "STOP DECISIONI" in ui, ui)
             self.assertNotIn("Proposta GPT: ASSENTE", ui)
             self.assertNotIn("Nessuna proposta ricevuta", ui)
-            self.assertNotIn("NON APPROVATA", ui)
+            self.assertNotIn("DOCUMENTO CORRENTE", ui)
             if foldersync:
                 self.assertIn("STOP FolderSync legacy", ui)
         if http:
@@ -2096,7 +2058,7 @@ process.stdout.write(JSON.stringify(posted));
         pages = self._rt2_http_gets()
         for text in pages.values():
             self.assertIn(sha, text)
-            self.assertIn("NON APPROVATA", text)
+            self.assertIn("DOCUMENTO CORRENTE", text)
             self.assertNotIn("STOP PERSISTENZA PRIVATA", text)
         self.assertEqual(bridge.load_archive(), {})
 
@@ -2330,13 +2292,13 @@ process.stdout.write(JSON.stringify(posted));
 
         with mock.patch.object(exchange.os, "stat", side_effect=eio_stat):
             for action in (lambda: exchange.confirm(sha),
-                           lambda: exchange.receive(bridge.canonical(b)),
                            lambda: exchange.record_decision(payload)):
                 with self.assertRaisesRegex(bridge.BridgeError,
                                             "STOP ARCHIVIO DECISIONI"):
                     action()
+            self.assertEqual(exchange.receive(self._delivery(b)),bridge.digest(b))
         self.assertEqual(bridge.load_archive(), {})
-        self.assertEqual(bridge.digest(exchange.pending()[0]), sha)
+        self.assertEqual(bridge.digest(exchange.pending()[0]), bridge.digest(b))
         self.assertEqual(len(exchange.decision_history()), 1)
 
     def test_rt33_rt3_d1_event_directory_open_fstat_and_iter_eio(self):
@@ -2411,22 +2373,22 @@ process.stdout.write(JSON.stringify(posted));
             return real_lstat(path, *args, **kwargs)
         with mock.patch.object(exchange.os, "lstat", side_effect=bad_lstat):
             with self.assertRaises(bridge.BridgeError):
-                exchange.receive(bridge.canonical(b))
+                exchange.receive(self._delivery(b))
         self.assertEqual(final.read_bytes(), before)
         final.unlink()
         target = self.original.home / "RT3-target.json"
         target.write_bytes(before)
         final.symlink_to(target)
         with self.assertRaises(bridge.BridgeError):
-            exchange.receive(bridge.canonical(b))
+            exchange.receive(self._delivery(b))
         final.unlink()
         final.write_bytes(before)
         final.chmod(0o600)
         self.assertEqual(exchange.record_decision(bridge.canonical(
             {"sha256":sha, "stato":"RINVIATA", "nota":"Decisione esplicita"})), "INSERITO")
-        self.assertEqual(exchange.receive(bridge.canonical(b)), bridge.digest(b))
-        with self.assertRaises(bridge.BridgeError):
-            exchange.receive(bridge.canonical(a))
+        self.assertEqual(exchange.receive(self._delivery(b)), bridge.digest(b))
+        self.assertEqual(exchange.receive(bridge.canonical(a)),sha)
+        self.assertEqual(exchange.pending()[0],b)
         self.assertEqual(bridge.load_archive(), {})
 
     def test_rt33_rt3_d3_root_eio_visible_with_valid_private_pending(self):
@@ -2533,8 +2495,9 @@ process.stdout.write(JSON.stringify(posted));
         b = self._candidate("RT3-APROVED-B", parent=None)
         with mock.patch.object(exchange.os, "stat", side_effect=error):
             with self.assertRaisesRegex(bridge.BridgeError, "STOP ARCHIVIO APPROVAZIONI"):
-                exchange.receive(bridge.canonical(b))
-        self.assertIsNone(exchange.pending())
+                exchange._checked_approvals()
+            self.assertEqual(exchange.receive(self._delivery(b)),bridge.digest(b))
+        self.assertEqual(exchange.pending()[0],b)
         self.assertEqual(set(bridge.load_archive()), {sha_a})
 
     def test_rt33_rt3_decision_error_is_visible_not_503_in_http(self):
@@ -2553,7 +2516,8 @@ process.stdout.write(JSON.stringify(posted));
         with mock.patch.object(exchange.os, "stat", side_effect=fail):
             pages = self._rt2_http_gets()
             self.assertIn("STOP DECISIONI", pages["/"])
-            self.assertIn("STOP ARCHIVIO DECISIONI", pages["/gpt"])
+            self.assertIn("STOP DECISIONI STORICHE", pages["/gpt"])
+            self.assertIn("DOCUMENTO CORRENTE",pages["/gpt"])
             for content in pages.values():
                 self.assertNotIn("APPROVATA · ARCHIVIO", content)
                 self.assertNotIn("Confermo questa versione nel KDD</button>", content)
@@ -2664,7 +2628,7 @@ process.stdout.write(JSON.stringify(posted));
         with mock.patch.object(exchange, "_private_file_identity",
                                side_effect=non_cooperative_replacement):
             with self.assertRaisesRegex(bridge.BridgeError, "mutata"):
-                exchange.receive(bridge.canonical(b))
+                exchange.receive(self._delivery(b))
         self.assertEqual(counts[0], 2)
         self.assertEqual(final.read_bytes(), original_bytes)
         self.assertEqual(bridge.digest(exchange.pending()[0]), sha_a)
@@ -2731,7 +2695,7 @@ process.stdout.write(JSON.stringify(posted));
         original = bridge.PRIVATE_ROOT / bridge.ARCHIVE
         original.rename(original.with_name("approvals_hidden_rt4"))
         with self.assertRaisesRegex(bridge.BridgeError, "STOP DECISIONI"):
-            exchange.receive(bridge.canonical(self._candidate("RT4-B")))
+            exchange._checked_approvals()
         original.mkdir(mode=0o700)
         with self.assertRaisesRegex(bridge.BridgeError, "STOP DECISIONI"):
             exchange.record_decision(bridge.canonical({
@@ -2875,7 +2839,7 @@ process.stdout.write(JSON.stringify(posted));
             for content in pages.values():
                 self.assertIn("STOP FolderSync legacy", content)
                 self.assertIn("STOP PERSISTENZA PRIVATA", content)
-                self.assertNotIn("NON APPROVATA", content)
+                self.assertNotIn("DOCUMENTO CORRENTE", content)
         self.assertEqual(bridge.load_archive(), {})
 
         def only_folder(path, *args, **kwargs):
@@ -2887,7 +2851,7 @@ process.stdout.write(JSON.stringify(posted));
             for content in pages.values():
                 self.assertIn("STOP FolderSync legacy", content)
                 self.assertIn(sha, content)
-                self.assertIn("NON APPROVATA", content)
+                self.assertIn("DOCUMENTO CORRENTE", content)
                 self.assertNotIn("STOP PERSISTENZA PRIVATA", content)
 
     def test_rt4_d3_valid_folder_invalid_json_is_validation_domain(self):
@@ -2922,7 +2886,10 @@ process.stdout.write(JSON.stringify(posted));
             exchange.confirm(sha)
         with self.assertRaisesRegex(exchange.DecisionContinuityError,
                                     "STOP DECISIONI"):
-            exchange.receive(bridge.canonical(self._candidate("RT4-LOST-B")))
+            exchange._checked_approvals()
+        b=self._candidate("RT4-LOST-B")
+        self.assertEqual(exchange.receive(self._delivery(b)),bridge.digest(b))
+        self.assertEqual(exchange.pending()[0],b)
         self.assertEqual(bridge.load_archive(), {})
 
     def test_rt4_d1_unfinished_witness_transaction_stops_authority(self):
@@ -3019,7 +2986,7 @@ process.stdout.write(JSON.stringify(posted));
         import serve
         sha, file, original = self._rt5_approve()
         self.assertIn("GPT approvata", bridge.approved_html())
-        self.assertIn("APPROVATA", serve.decision_home())
+        self.assertIn("DOCUMENTO CORRENTE", serve.decision_home())
         changed = copy.deepcopy(original)
         changed["approvato_utc"] = "1999-01-01T00:00:00+00:00"
         self._rt5_save(file, changed)
@@ -3042,7 +3009,7 @@ process.stdout.write(JSON.stringify(posted));
                 exchange.confirm(sha)
         finally:
             self._rt5_save(file, original)
-        self.assertIn("APPROVATA", serve.decision_home())
+        self.assertIn("DOCUMENTO CORRENTE", serve.decision_home())
 
     def test_rt5_c_archive_witness_enrollment_corruption_and_loss(self):
         sha, file, original = self._rt5_approve()
@@ -3157,8 +3124,7 @@ process.stdout.write(JSON.stringify(posted));
         proof = bridge.PRIVATE_ROOT / exchange._WITNESSES / ("a-" + sha + ".json")
         self.assertTrue(proof.is_file())
         self.assertIn("record_sha256", bridge.strict_json(proof.read_bytes()))
-        for action in (lambda: exchange._checked_approvals(), lambda: exchange.confirm(sha),
-                       lambda: exchange.receive(bridge.canonical(self.original.plan))):
+        for action in (lambda: exchange._checked_approvals(), lambda: exchange.confirm(sha)):
             with self.assertRaisesRegex(bridge.BridgeError, "STOP DECISIONI"):
                 action()
 

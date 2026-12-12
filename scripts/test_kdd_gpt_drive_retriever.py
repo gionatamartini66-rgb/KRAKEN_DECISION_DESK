@@ -1535,6 +1535,14 @@ class EconomicCircuitTests(unittest.TestCase):
                 p["posizioni"][0]["azione"]=action
                 if extra is not None:p["confronto_prospettico"]["scenari"]["fonte_eth"]={"operazioni":extra}
                 return p
+            def dated(proposal):
+                raw=bridge.canonical(proposal)+b"\n"
+                stamp=now[0].isoformat()
+                metadata=dict(id="file"+bridge.digest(proposal)[:16],parents=["archive123"],trashed=False,
+                    name=bridge.proposal_archive_name(proposal),mimeType="application/json",
+                    size=str(len(raw)),createdTime=stamp,modifiedTime=stamp,
+                    sha256Checksum=hashlib.sha256(raw).hexdigest())
+                return raw,metadata,bridge.make_proposal_return(raw,metadata,"archive123",now=now[0])
             a=acquire(["ADA","ETH","SOL"])
             self.assertNotIn("BTC",[r["token"] for r in origin["packet"]["patrimonio"]["posizioni"]])
             self.assertNotIn("BTC",[r["token"] for r in origin["packet"].get("opportunita_esterne_scanner",[])])
@@ -1568,17 +1576,16 @@ class EconomicCircuitTests(unittest.TestCase):
             delayed_sha=bridge.digest(delayed)
             bridge.validate_proposal(delayed,origin,economic_evidence=a["evidenza"])
             bridge.require_current_evidence(delayed,origin,a["evidenza"])
-            delayed_raw=bridge.canonical(delayed)+b"\n"
+            delayed_original,delayed_meta,delayed_raw=dated(delayed)
             now[0]+=dt.timedelta(hours=2)
             self.assertEqual(bridge.prospective_comparison(p1,origin,economic_evidence=a["evidenza"]),comp1)
             with mock.patch.object(serve,"dt",local_dt):
-                self.assertNotIn("id='kdd-featured-proposal'",serve.decision_home())
+                self.assertIn("evidenze da riesaminare",serve.decision_home())
             with self.assertRaises(bridge.BridgeError):exchange.confirm(sha1)
             bad=copy.deepcopy(p1);bad["creato_utc"]=now[0].isoformat()
             with self.assertRaises(bridge.BridgeError):exchange.receive(bridge.canonical(bad))
-            # Direct publication remains subject to actual-time freshness.
-            with self.assertRaises(exchange.ProposalValidationError):
-                exchange.receive(delayed_raw)
+            # Receipt preserves a document validated at its creation; stale
+            # evidence does not become an active economic priority.
             incoming=self.sync/exchange.INCOMING_NAME
             wrong=copy.deepcopy(delayed);wrong["evidenze_sha256"]="f"*64
             incoming.write_bytes(bridge.canonical(wrong)+b"\n")
@@ -1589,7 +1596,7 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(status,200)
             self.assertIn(delayed_sha,page)
             self.assertIn("DA AGGIORNARE",page)
-            self.assertIn("Conferma sospesa",page)
+            self.assertIn("il confronto sottostante è quello originale",page)
             self.assertIn("Confronto prospettico",page)
             self.assertNotIn("Confermo questa versione nel KDD",page)
             self.assertIn("value='"+origin_id+"'",page)
@@ -1599,19 +1606,18 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(incoming.read_bytes(),delayed_raw)
             with mock.patch.object(serve,"dt",local_dt):
                 home=serve.decision_home()
-                self.assertIn("id='kdd-pending-document'",home)
+                self.assertIn("evidenze da riesaminare",home)
                 self.assertIn(delayed_sha,home)
-                self.assertNotIn("id='kdd-featured-proposal'",home)
+                self.assertIn("id='kdd-featured-proposal'",home)
             status,_=request_http("POST","/gpt/conferma",{"sha256":delayed_sha})
-            self.assertEqual(status,422)
+            self.assertEqual(status,404)
             self.assertEqual(bridge.load_archive(),{})
             self.assertEqual(exchange.decision_history(),[])
             self.assertEqual(exchange.receive_synced(),delayed_sha)
             incoming.write_bytes(bridge.canonical(p1)+b"\n")
             self.assertEqual(exchange.receive_synced(),sha1)
             self.assertEqual(exchange.pending()[0],delayed)
-            self.assertEqual(exchange.record_decision(bridge.canonical({"sha256":delayed_sha,"stato":"RINVIATA",
-                                                                         "nota":"Riquantificazione"})),"INSERITO")
+            self.assertEqual(exchange.decision_history(),[])
             balance["ADA"]["balance"]="80";balance["USDC"]["balance"]="0"
             prices["USDCEUR"]="0.8"
             b=acquire(["ADA","ETH","BTC"])
@@ -1637,11 +1643,11 @@ class EconomicCircuitTests(unittest.TestCase):
                 bridge.prospective_comparison(reserved,origin,economic_evidence=b["evidenza"])
             with self.assertRaises(bridge.BridgeError):
                 bridge.prospective_comparison(p2,origin,economic_evidence=a["evidenza"])
-            sha2=exchange.receive(bridge.canonical(p2))
-            self.assertEqual(exchange.proposal_history()[sha1],p1)
-            self.assertEqual(exchange.proposal_history()[delayed_sha],delayed)
-            self.assertEqual(exchange.confirm(sha2)["stato"],"INSERITO")
-            self.assertEqual(bridge.load_archive()[sha2]["proposta"],p2)
+            p2_original,p2_meta,p2_return=dated(p2)
+            sha2=exchange.receive(p2_return)
+            self.assertEqual(exchange.proposal_history(),{sha1:p1})
+            self.assertEqual(bridge.load_archive(),{})
+            self.assertEqual(exchange.decision_history(),[])
             now[0]=horizon+dt.timedelta(minutes=1)
             balance.clear();balance.update({"AVAX":{"balance":"3"}})
             prices.update(ADAUSDC="12",ETHEUR="18",BTCUSDC="110",USDCEUR="0.7")
@@ -1650,7 +1656,14 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(review["fonte_osservazione"]["famiglia"],"ECONOMIC_EVIDENCE")
             self.assertEqual(review["scenari"]["mantenimento"]["valore_eur"],"1572")
             self.assertEqual(review["scenari"]["principale"]["valore_eur"],"1562.284")
-            self.assertEqual(review["preregistrazione"],"DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA")
+            self.assertEqual(review["preregistrazione"],"RIFERIMENTO_DRIVE_DA_VERIFICARE_IN_CHAT")
+            later_raw=bridge.canonical(c["evidenza"])+b"\n"
+            later_name=index.economic_name(c["request_id"],c["evidenze_sha256"])
+            drive_review=bridge.review_drive_proposal(p2_original,p2_meta,"archive123",origin,
+                [(later_name,later_raw)],economic_evidence=b["evidenza"],now=now[0])
+            self.assertEqual(drive_review["scenari"],review["scenari"])
+            self.assertEqual(drive_review["preregistrazione"],"DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE")
+            self.assertEqual(drive_review["esecuzione"],"NON_ATTESTATA")
             status,page=request_http("GET","/gpt/riesame?versione="+sha2)
             self.assertEqual(status,200)
             self.assertIn("1562.284",page)

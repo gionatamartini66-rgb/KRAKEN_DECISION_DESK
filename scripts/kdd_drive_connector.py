@@ -105,6 +105,39 @@ def _known_provenance(file: dict, folder_id: str) -> dict:
     return result
 
 
+def proposal_metadata_from_connector(point, folder_id, name, *, search=None):
+    """Reuse the connector's point metadata and positive provider filter.
+
+    The normalized Google tool may omit trashed/parents. Never assume an
+    absent field or an empty search means a verified original.
+    """
+    folder_id=_id(folder_id, minimum=6)
+    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,250}",name):
+        raise retriever.EvidenceFailure("NOME_PROPOSTA_NON_VALIDO")
+    resolved=_normalize_metadata(point)
+    if resolved.get("name")!=name:
+        raise retriever.EvidenceFailure("IDENTITA_METADATI_PUNTUALI_DISCORDE")
+    evidence=_known_provenance(resolved,folder_id)
+    if search is not None or len(evidence)<2:
+        if (not isinstance(search,dict) or search.get("query")!=_candidate_query(folder_id,name)
+                or not isinstance(search.get("results"),list)):
+            raise retriever.EvidenceFailure("FILTRO_CANDIDATO_CONNETTORE_NON_DOCUMENTATO")
+        matches=[_normalize_metadata(row) for row in search["results"]]
+        if len(matches)!=1 or matches[0]["id"]!=resolved["id"] or matches[0].get("name")!=name:
+            raise retriever.EvidenceFailure("IDENTITA_FILTRO_CONNETTORE_DISCORDE")
+        match=matches[0]
+        _known_provenance(match,folder_id)
+        for key in ("size","mimeType","sha256Checksum","md5Checksum","createdTime","modifiedTime"):
+            previous,value=resolved.get(key),match.get(key)
+            if key=="size":previous,value=_size_value(previous),_size_value(value)
+            if previous is not None and value is not None and previous!=value:
+                raise retriever.EvidenceFailure("METADATI_PUNTUALI_DISCORDI_DA_INVENTARIO")
+        # These values are the documented predicates of the positive result.
+        resolved["parents"]=[folder_id]
+        resolved["trashed"]=False
+    return resolved
+
+
 class ConnectorCaptureReader:
     """Read two independently captured list_folder_page scans in core order."""
 

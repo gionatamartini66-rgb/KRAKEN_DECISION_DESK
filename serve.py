@@ -290,10 +290,11 @@ def decision_home():
                       "Il cruscotto originale resta consultabile.</p>")
         report = None
 
-    # Read historical proposals without equating reception, approval and execution.
+    # The current document does not depend on the legacy decision archive.
     proposal, proposal_state, proposal_sha, events = None, "ASSENTE", None, []
-    proposal_bundle, author_events, author_ambiguous = None, [], False
-    approved = None
+    proposal_bundle=None
+    historical_error=None
+    archive_ref=None
     legacy_sync_error = sync_private_error = sync_validation_error = None
     try:
         from scripts import kdd_drive_exchange as exchange
@@ -307,26 +308,15 @@ def decision_home():
             sync_validation_error = str(exc)
         except exchange.bridge.BridgeError:
             sync_validation_error = "STOP VALIDAZIONE: ricezione KDD non verificabile"
-        item = exchange.pending()
-        approved = exchange._checked_approvals()
-        events = exchange.decision_history()
+        item,archive_ref=exchange.current_document()
         if item:
-            candidate, proposal_bundle = item
-            proposal_sha = exchange.bridge.digest(candidate)
-            matching = [e for e in events if e["versione_sha256"] == proposal_sha
-                        and e["stato"] in ("RIFIUTATA", "RINVIATA")]
-            author_events, author_ambiguous = exchange.latest_events(matching)
-            if author_ambiguous:
-                proposal_state = "DELIBERAZIONE NON ORDINABILE · STOP"
-            elif proposal_sha in approved and matching:
-                proposal_state = "STATO DELIBERATIVO CONTRADDITTORIO · STOP"
-            elif matching:
-                proposal_state = author_events[-1]["stato"]
-            elif proposal_sha in approved:
-                proposal_state = "APPROVATA · ARCHIVIO"
-            else:
-                proposal_state = "NON APPROVATA · IN ATTESA DI DECISIONE"
-            proposal = candidate
+            proposal,proposal_bundle=item
+            proposal_sha=exchange.bridge.digest(proposal)
+            proposal_state="DOCUMENTO CORRENTE"
+        try:
+            events=exchange.decision_history()
+        except (ValueError,OSError) as exc:
+            historical_error=str(exc)
     except Exception as exc:
         # The private incoming read is optional to the Spot home, but never
         # optional to diagnostic truth: an unreadable private file is not
@@ -335,9 +325,8 @@ def decision_home():
             str(exc) if isinstance(exc, exchange.PrivatePersistenceError)
             else "ARCHIVIO NON VERIFICABILE · STOP")
 
-    # Deliberation controls GPT priorities; historical events are a separate
-    # read-only timeline bound to this exact version, with no invented order
-    # inside whole-second legacy ties. This is independent of report presence.
+    # Historical author statements remain a separate read-only timeline.
+    # No decision status controls the current document or data freshness.
     author_history = ""
     if proposal_sha is not None and proposal is not None:
         related = [e for e in events if e["versione_sha256"] == proposal_sha]
@@ -380,26 +369,21 @@ def decision_home():
         blocks.append("<p role='status'>STOP VALIDAZIONE: "
                       + esc(sync_validation_error) + "</p>")
 
-    archive_html=exchange.bridge.approved_html(verified_records=approved) if approved is not None else (
-        "<section id='kdd-gpt-patrimonio'><h2>Proposte patrimoniali GPT</h2>"
-        " <p>Archivio GPT temporaneamente non verificabile: STOP. Archivio non verificabile. Nessuna proposta è stata certificata.</p></section>")
+    archive_html=("<section id='kdd-gpt-patrimonio'><h2>Archivio proposte GPT</h2>"+
+        exchange.drive_archive_html(archive_ref)+("<p>STOP DECISIONI STORICHE: "+esc(historical_error)+"</p>" if historical_error else "")+
+        "<p><a href='/gpt'>Consulta anche gli originali ed eventi locali preesistenti</a></p></section>")
     if report is None:
-        blocks.append("<p>Proposta GPT: " + esc(proposal_state) +
-                      ". <a href='/gpt'>Apri il ponte e l'archivio</a>.</p>")
         if proposal is not None:
-            blocks.append("<p>Versione " + esc(proposal_sha) + " · fotografia GPT " +
-                          esc(proposal.get("snapshot_utc", "n.d.")) +
-                          ". Nessun giudizio attribuito a un portafoglio non leggibile.</p>")
-            if isinstance(proposal.get("posizioni"), list):
-                blocks.append("<details><summary>Posizioni della proposta storica "
-                              "(non riconciliate col report corrente)</summary>" +
-                              "".join("<p>" + esc(row.get("token", "?")) + " · GPT: " +
-                                      esc(row.get("azione", "n.d.")) + "</p>"
-                                      for row in proposal["posizioni"] if isinstance(row, dict)) +
-                              "</details>")
+            blocks.insert(1,"<section id='kdd-featured-proposal'><h3>Proposta GPT · DOCUMENTO CORRENTE</h3>"+
+                "<p>Creata "+esc(proposal.get("creato_utc","non documentata"))+" · fotografia "+esc(proposal["snapshot_utc"])+" · "+esc(proposal_sha)+"</p>"+
+                "<p>Scenario: "+esc(proposal["scenario"])+"</p><p>Alternativa: "+esc(proposal["scenario_alternativo"])+"</p>"+
+                "<p>Posizioni della proposta: "+", ".join(esc(r["token"]) for r in proposal["posizioni"])+"</p>"+
+                "<p>Report corrente non verificabile; nessuna attualità economica attestata. <a href='/gpt'>Apri la proposta completa</a>.</p></section>")
+        else:
+            blocks.append("<p>Proposta GPT: "+esc(proposal_state)+". <a href='/gpt'>Apri il ponte e l'archivio</a>.</p>")
         blocks.append(author_history)
-        blocks.append("<details id='kdd-historical-proposals'><summary>Storico prove e proposte</summary>"+archive_html+"</details>")
-        return "".join(blocks) + "</section>"
+        blocks.append("<details id='kdd-historical-proposals'><summary>Archivio su Drive</summary>"+archive_html+"</details>")
+        return "".join(blocks)+"</section>"
 
     try:
         decisions = desk.load_decisions()
@@ -462,6 +446,7 @@ def decision_home():
         blocks.append("</details>")
 
     historical_start = len(blocks)
+    original_document=proposal
     economic_proposal=bool(proposal and proposal.get("schema") in exchange.bridge.EVIDENCE_SCHEMAS)
     proposal_economic_evidence=None
     if proposal is None:
@@ -481,7 +466,7 @@ def decision_home():
                 report.get("fotografia_portafoglio_sha256")))
         blocks.append("<article><h3>Proposta GPT · " + esc(proposal_state) +
                       "</h3><p>Versione SHA256 " + esc(proposal_sha) +
-                      " · fotografia GPT " + esc(proposal.get("snapshot_utc", "n.d.")) +
+                      " · creata "+esc(proposal.get("creato_utc","non documentata"))+" · fotografia GPT " + esc(proposal.get("snapshot_utc", "n.d.")) +
                       " · " + esc(_decision_age(proposal.get("snapshot_utc"), now=now)) +
                       ". Storico: un refresh del KDD non ricalcola il ragionamento GPT.</p>"
                       "<p><b>Scenario:</b> " + esc(proposal.get("scenario", "")) +
@@ -491,16 +476,8 @@ def decision_home():
                       "</p><p><b>Liquidità/limiti:</b> " +
                       esc(proposal.get("liquidita", "")) +
                       "</p><p><b>Riesame:</b> " + esc(proposal.get("revisione", "")) +
-                      "</p><p><a href='/gpt'>Apri fonte, storico e scelta dell'autore</a>. "
+                      "</p><p><a href='/gpt'>Apri proposta completa e archivio</a>. "
                       "La proposta non dimostra un ordine eseguito.</p></article>")
-        if author_events:
-            blocks.append("<p><b>Deliberazione dell'autore su questa versione:</b> " +
-                          ("ordine reciproco degli eventi non documentato. "
-                           if author_ambiguous else "") +
-                          "; ".join(esc(e["stato"]) + " · " +
-                                    esc(e["creato_utc"]) + " · " + esc(e["nota"])
-                                    for e in author_events) +
-                          ". Nessuna operazione eseguita deducibile.</p>")
         if economic_proposal:
             blocks.append("<p>Le quantità e i costi della proposta appartengono alla nuova acquisizione economica, "
                           "non al report storico mostrato sotto.</p>")
@@ -525,14 +502,13 @@ def decision_home():
     # Economic freshness is independent of document/wallet identity and
     # approval. A later market refresh never refreshes the author's GPT thesis.
     proposal_current = bool(
-        proposal is not None and proposal_state in
-        ("NON APPROVATA · IN ATTESA DI DECISIONE", "APPROVATA · ARCHIVIO")
+        proposal is not None
         and report.get("rilevazione_utc") == proposal.get("snapshot_utc")
         and _decision_age(report.get("rilevazione_utc"), now=now) == "RECENTE"
         and _decision_age(proposal.get("snapshot_utc"), now=now) == "RECENTE")
     if economic_proposal:
         proposal_current=False
-        if proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
+        if proposal is not None:
             try:
                 proposal_economic_evidence=exchange.proposal_evidence(proposal)
                 exchange.bridge.require_current_evidence(proposal,proposal_bundle,proposal_economic_evidence,now=now)
@@ -545,7 +521,7 @@ def decision_home():
     if proposal is not None and not proposal_current:
         blocks.append("<p role='status'>La proposta resta attribuibile allo stesso "
                       "patrimonio ma NON È UNA PRIORITÀ GPT CORRENTE: "
-                      "fotografia di mercato o deliberazione da riesaminare.</p>")
+                      "fotografia di mercato o evidenze da riesaminare.</p>")
 
     # Keep the full proposal, event timeline, versions and rejection details,
     # but do not lead the mobile home with historical synthetic material.
@@ -566,28 +542,21 @@ def decision_home():
             and not proposal_base_recent):
         proposal_current=False
         blocks.append("<p role='status'>Proposta prospettica non attuale: saldo, mercato o ricezione da verificare.</p>")
-    proposal_featured=(proposal_current and proposal_base_recent
-                       and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE")
+    proposal_featured=original_document is not None
     current_article="".join(blocks[historical_start:]) if proposal_featured else ""
-    public_futures=False
     if proposal_featured:
-        if proposal.get("schema")==exchange.bridge.SCHEMA_FUTURES:
-            view=exchange.bridge.prospective_comparison(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
-            public_futures=view.get("riconciliazione") is None
-        current_article+=exchange.bridge.prospective_html(proposal,proposal_bundle,economic_evidence=proposal_economic_evidence)
-    historical_proposals = ("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
+        try:
+            original_evidence=exchange.proposal_evidence(original_document)
+            current_article+=exchange.bridge.prospective_html(original_document,proposal_bundle,economic_evidence=original_evidence)
+        except (ValueError,OSError,KeyError,TypeError):
+            current_article+="<p>Confronto originale non verificabile.</p>"
+    historical_proposals=("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
     del blocks[historical_start:]
     if proposal_featured:
-        # Keep the actual original article only here; the late GPT section
-        # below links to it without another copy of the scenario.
         blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"+
-            ("<p><strong>Analisi pubblica Futures condizionale · SOLO PROVA</strong></p>" if public_futures else "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>")+current_article+"</section>")
-    elif economic_proposal and proposal_state=="NON APPROVATA · IN ATTESA DI DECISIONE":
-        blocks.insert(1,"<section id='kdd-pending-document' aria-label='Proposta ricevuta da riesaminare'>"
-            "<p><strong>Proposta GPT ricevuta · DA AGGIORNARE</strong></p>"
-            "<p>Versione "+esc(proposal_sha)+" · confronto originale consultabile; "
-            "non è una priorità economica corrente. "
-            "<a href='/gpt'>Apri la proposta e aggiorna le evidenze</a>.</p></section>")
+            ("<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>" if proposal_current and proposal_base_recent
+             else "<p><strong>Proposta corrente · evidenze da riesaminare · SOLO PROVA</strong></p>")+
+            current_article+"</section>")
 
     # Pair provenance belongs to the same completed snapshot and wallet digest.
     dossier = None
@@ -798,20 +767,20 @@ def decision_home():
                           "<details><summary>Analisi Spot, coppie e limiti</summary>" +
                           body + "</details></article>")
     blocks.append("<p><a href='/mercati/spot'>Esplora il catalogo completo Kraken Spot</a>"
-                  " · <a href='/gpt'>Discuti le ipotesi in ChatGPT e consulta decisioni/storico</a>.</p>")
-    blocks.append("<section id='kdd-gpt-current'><h3>GPT e decisioni</h3>")
+                  " · <a href='/gpt'>Discuti le ipotesi in ChatGPT e consulta l'archivio</a>.</p>")
+    blocks.append("<section id='kdd-gpt-current'><h3>GPT e proposte</h3>")
     if proposal_featured:
         blocks.append("<p><a href='#kdd-featured-proposal'>Torna alla proposta corrente</a>.</p>")
     elif proposal_current:
         blocks.append("<p><strong>Proposta GPT attuale riconciliata</strong> · " +
                       esc(proposal_state) + " · " +
                       esc(proposal.get("scenario", "")) +
-                      ". <a href='/gpt'>Apri la proposta e decidi</a>.</p>")
+                      ". <a href='/gpt'>Apri la proposta</a>.</p>")
     else:
         blocks.append("<p role='status'><strong>Nessuna proposta GPT attuale</strong>. "
                       "Le prove e le proposte precedenti non sono decisioni sulle posizioni di oggi. "
                       "<a href='/gpt'>Consulta il ponte GPT</a>.</p>")
-    blocks.append("<details id='kdd-historical-proposals'><summary>Storico prove e proposte</summary>" +
+    blocks.append("<details id='kdd-historical-proposals'><summary>Archivio proposte su Drive</summary>" +
                   historical_proposals + "</details></section>")
     return "".join(blocks) + "</section>"
 
@@ -1776,7 +1745,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.check_host():
             return
         path = urllib.parse.urlsplit(self.path).path
-        if path in ("/gpt/prepara", "/gpt/prepara-chat", "/gpt/ricevi", "/gpt/conferma", "/gpt/decisione", "/gpt/evidenze"):
+        if path in ("/gpt/prepara", "/gpt/prepara-chat", "/gpt/ricevi", "/gpt/evidenze"):
             if not hmac.compare_digest(self.headers.get("X-KDD-Token", ""), TOKEN):
                 self.send_error(403, "Verifica richiesta non riuscita")
                 return
@@ -1861,13 +1830,36 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+
+def proposal_receiver(stop, *, interval=10):
+    """Observe only the existing FolderSync inbox; no market or private API."""
+    from scripts import kdd_drive_exchange as exchange
+    previous=None
+    while not stop.is_set():
+        try:
+            source=exchange.EXCHANGE_ROOT/exchange.INCOMING_NAME
+            info=source.lstat()
+            signature=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            if signature!=previous:
+                exchange.receive_synced()
+                previous=signature
+        except (OSError,ValueError):
+            # Leave current intact. Retry a partial transfer or a transient error.
+            pass
+        stop.wait(interval)
+
+
 def main():
     with ThreadingHTTPServer((HOST, PORT), Handler) as server:
         # Pending explicit dossier requests survive an interrupted web process.
         kick_dossier_queue()
         print(f"Kraken Decision Desk pronto: http://{HOST}:{PORT}/", flush=True)
         print("Termux CTRL+C per fermare il servizio. Nessuna API privata.", flush=True)
-        server.serve_forever(poll_interval=0.3)
+        stop=threading.Event()
+        receiver=threading.Thread(target=proposal_receiver,args=(stop,),daemon=True,name="kdd-proposal-inbox")
+        receiver.start()
+        try:server.serve_forever(poll_interval=0.3)
+        finally:stop.set()
 
 
 if __name__ == "__main__":

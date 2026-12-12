@@ -4896,6 +4896,7 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
         self.mocks = [
             unittest.mock.patch.object(exchange, "receive_synced", return_value=None),
             unittest.mock.patch.object(exchange, "pending", return_value=(self.proposal, {})),
+            unittest.mock.patch.object(exchange, "current_document", side_effect=lambda:(exchange.pending(),None)),
             unittest.mock.patch.object(exchange.bridge, "load_archive", return_value={}),
             unittest.mock.patch.object(exchange, "decision_history", return_value=[]),
             # HTML-only fixture: all approval state is synthetic; the actual
@@ -4913,8 +4914,8 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
         page=self.render_home()
         self.assertIn("id='kdd-refresh-button'",page)
         self.assertIn("Valore indicativo:",page)
-        self.assertIn("Nessuna proposta GPT attuale",page)
-        self.assertIn("Storico prove e proposte",page)
+        self.assertIn("Proposta corrente · evidenze da riesaminare",page)
+        self.assertIn("Archivio proposte su Drive",page)
         self.assertIn("id='kdd-all-positions'",page)
         self.assertEqual(page.count("class='kdd-position'"),10)
         self.assertLess(page.index("id='kdd-all-positions'"),
@@ -4945,15 +4946,16 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
         original,bundle=self.r2_origin()
         with unittest.mock.patch.object(exchange,"pending",return_value=(original,bundle)):
             page=self.render_home()
-        self.assertIn("Proposta GPT attuale riconciliata",page)
+        self.assertIn("Proposta corrente · evidenze da riesaminare",page)
+        self.assertIn("DOCUMENTO CORRENTE",page)
         self.assertNotIn("Nessuna proposta GPT attuale",page)
-        self.assertIn("Storico prove e proposte",page)
+        self.assertIn("Archivio proposte su Drive",page)
         self.assertEqual(page.count("class='kdd-position'"),10)
 
     def test_decision_first_real_render_and_complete_wallet(self):
         page = self.render_home()
         self.assertLess(page.index("id='kdd-decisioni'"), page.index("id='piano-gpt'"))
-        self.assertIn("NON APPROVATA", page)
+        self.assertIn("DOCUMENTO CORRENTE", page)
         self.assertIn("Valutazione storica su dieci asset", page)
         self.assertIn("Riesame al nuovo snapshot", page)
         self.assertIn("10 posizioni", page)
@@ -5074,7 +5076,7 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;not-a-source&lt;/script&gt;", page)
         self.assertIn("OSSERVAZIONE KDD", page)
         self.assertIn("nessuna proposta operativa validata e collegata", page)
-        self.assertIn("IN ATTESA DI DECISIONE", page)
+        self.assertIn("DOCUMENTO CORRENTE", page)
         self.assertNotIn("ORDINE ESEGUITO", page)
 
     def test_real_local_http_home_keeps_navigation_and_integrated_order(self):
@@ -5184,12 +5186,12 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
         (self.root / "ultimo_report.json").write_text(json.dumps(report_b))
         with unittest.mock.patch.object(exchange, "pending", return_value=(orig, bundle)):
             page = self.render_home()
-        self.assertIn("NON APPROVATA", page)
+        self.assertIn("DOCUMENTO CORRENTE", page)
         self.assertIn("Valutazione storica su dieci asset", page)
         self.assertIn("href='/gpt'", page)
         self.assertIn("VALUTAZIONE STORICA DA NON RIATTRIBUIRE", page)
         self.assertNotIn("ipotesi GPT ALLEGGERIRE", page)
-        self.assertNotIn("<b>GPT · NON APPROVATA · IN ATTESA DI DECISIONE:</b> ALLEGGERIRE", page)
+        self.assertNotIn("<b>GPT · DOCUMENTO CORRENTE:</b> ALLEGGERIRE", page)
         self.assertIn("non riconcili", page.lower())
 
     def test_r2_03_rest_pair_key_mismatch_is_never_a_direct_link(self):
@@ -5228,7 +5230,7 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
             page = self.render_home()
             self.assertIn("ipotesi GPT ALLEGGERIRE", page)
             self.assertNotIn("NON RICONCILIATA", page)
-            self.assertIn("GPT · NON APPROVATA · IN ATTESA DI DECISIONE", page)
+            self.assertIn("GPT · DOCUMENTO CORRENTE", page)
             # This HTML-only subcase explicitly simulates a *different*
             # already-approved state. Keep both synthetic archive readers
             # aligned for this scope; restore the default empty state on exit.
@@ -5237,14 +5239,16 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
                  unittest.mock.patch.object(exchange, "_checked_approvals",
                                             return_value={sha: {"proposta": orig}})):
                 approved = self.render_home()
-            self.assertIn("APPROVATA · ARCHIVIO", approved)
+            self.assertIn("DOCUMENTO CORRENTE", approved)
             self.assertIn("ipotesi GPT ALLEGGERIRE", approved)
             with unittest.mock.patch.object(exchange, "decision_history",
                          return_value=[{"versione_sha256": sha, "stato": "RINVIATA",
                                         "creato_utc": self.now.isoformat(),
                                         "nota": "Riesame successivo"}]):
                 delayed = self.render_home()
-            self.assertIn("Proposta GPT · RINVIATA", delayed)
+            self.assertIn("Proposta GPT · DOCUMENTO CORRENTE", delayed)
+            self.assertIn("Riesame successivo", delayed)
+            self.assertIn("ipotesi GPT ALLEGGERIRE", delayed)
             self.assertNotIn("APPROVATA · ARCHIVIO", delayed)
 
     def test_r2_03_valid_usdc_pair_and_conflicting_alias_are_distinguished(self):
@@ -5276,7 +5280,7 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
         self.assertIn("href='/mercati/spot'", page_ambiguous)
 
 
-    def test_r3_01_rejected_deferred_are_not_active_gpt_priorities(self):
+    def test_r3_01_historical_events_do_not_change_economic_priorities(self):
         from scripts import kdd_drive_exchange as exchange
         from scripts import kdd_bridge_g2 as bridge
         proposal, bundle = self.r2_origin()
@@ -5289,9 +5293,9 @@ class IntegratedDecisionHomeTests(unittest.TestCase):
                 with self.subTest(state=state), unittest.mock.patch.object(
                         exchange, "decision_history", return_value=[event]):
                     page = self.render_home()
-                    self.assertIn("Proposta GPT · " + state, page)
+                    self.assertIn("Proposta GPT · DOCUMENTO CORRENTE", page)
                     self.assertIn("Motivo concreto di " + state, page)
-                    self.assertNotIn("ipotesi GPT ALLEGGERIRE", page)
+                    self.assertIn("ipotesi GPT ALLEGGERIRE", page)
                     self.assertIn("href='/gpt'", page)
 
     def test_r3_02_same_token_quantity_different_cost_is_historical_only(self):
@@ -5432,6 +5436,16 @@ class R3RealOriginIntegrationTests(unittest.TestCase):
             "<h2>2 · Candidati da valutare</h2><p>Scanner originale</p>"
             "<h2>3 · Macroeconomia e geopolitica</h2></body></html>")
 
+    def delivery(self, proposal):
+        raw=self.bridge.canonical(proposal)+b"\n"
+        import hashlib
+        stamp=proposal["creato_utc"]
+        meta=dict(id="file123456",parents=["archive123"],trashed=False,
+                  name=self.bridge.proposal_archive_name(proposal),
+                  mimeType="application/json",size=str(len(raw)),
+                  createdTime=stamp,modifiedTime=stamp,sha256Checksum=hashlib.sha256(raw).hexdigest())
+        return self.bridge.make_proposal_return(raw,meta,"archive123")
+
     def test_real_producer_inbox_decision_archive_and_home(self):
         self.assertEqual(self.bridge.digest(self.exchange.pending()[0]), self.sha)
         self.assertTrue(
@@ -5455,19 +5469,19 @@ class R3RealOriginIntegrationTests(unittest.TestCase):
         self.assertEqual(rows[0]["versione_sha256"], self.sha)
         self.assertEqual(rows[0]["stato"], "RINVIATA")
         after = self.html()
-        self.assertIn("Proposta GPT · RINVIATA", after)
+        self.assertIn("Proposta GPT · DOCUMENTO CORRENTE", after)
         self.assertIn("Rinviata per dati e liquidità ancora incerti", after)
         self.assertIn(rows[0]["creato_utc"], after)
         self.assertIn(self.sha, after)
-        self.assertNotIn("ipotesi GPT ALLEGGERIRE", after)
+        self.assertIn("ipotesi GPT ALLEGGERIRE", after)
         self.assertIn("KDD (osservazione)", after)
         # A second legitimate version must not inherit A's human event.
         next_proposal = dict(self.proposal, proposta_id="R3-INTEGRATED-002",
                              creato_utc=(self.now + dt.timedelta(microseconds=1)).isoformat())
-        next_sha = self.exchange.receive(self.bridge.canonical(next_proposal))
+        next_sha = self.exchange.receive(self.delivery(next_proposal))
         self.assertNotEqual(self.sha, next_sha)
         next_page = self.html()
-        self.assertIn("Proposta GPT · NON APPROVATA", next_page)
+        self.assertIn("Proposta GPT · DOCUMENTO CORRENTE", next_page)
         self.assertIn("ipotesi GPT ALLEGGERIRE", next_page)
 
     def test_legacy_packet_stays_readable_but_not_attributable(self):
@@ -5494,7 +5508,7 @@ class R3RealOriginIntegrationTests(unittest.TestCase):
         originals = self.bridge.private_directory(self.bridge.OUTBOX, create=True)
         self.bridge.exclusive_json(originals, self.bridge.digest(old) + ".json", old)
         self.bridge.verify_local_origin(old)
-        self.exchange.receive(self.bridge.canonical(old_proposal))
+        self.exchange.receive(self.delivery(old_proposal))
         self.assertEqual(self.exchange.pending()[0]["proposta_id"], "R3-LEGACY-001")
         page = self.html()
         self.assertIn("Scenario R3 di integrazione", page)
