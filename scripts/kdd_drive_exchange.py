@@ -337,6 +337,16 @@ def _decision_writer():
             yield
 
 
+
+@contextlib.contextmanager
+def _proposal_writer():
+    """Same existing lock, without deliberation enrollment or witnesses."""
+    with _DECISION_LOCK:
+        inbox=bridge.private_directory(bridge.INBOX,create=True)
+        with bridge._archive_write_lock(inbox):
+            yield
+
+
 def _publish_export_file(root, name, raw, *, before_commit=None):
     """Immutable final name; optional validation at the actual rename boundary.
 
@@ -765,7 +775,7 @@ def find_origin(proposal):
 
 def validate_raw(raw, *, require_current=False):
     try:
-        proposal = bridge.strict_json(raw)
+        proposal, _ = bridge.read_proposal_return(raw)
     except bridge.BridgeError as exc:
         raise ProposalValidationError("STOP VALIDAZIONE: documento non valido") from exc
     bundle = find_origin(proposal)
@@ -855,7 +865,7 @@ def _successor(new, old):
             and bridge.instant(new["snapshot_utc"]) >= bridge.instant(old["snapshot_utc"]))
 
 
-def _read_proposal_history(folder, current, current_raw=None, current_bundle=None):
+def _read_proposal_history(folder, current, current_raw=None, current_bundle=None, *, closed=False):
     """Verify immutable versions and the durable ordered index, not human choices.
 
     The sole permitted unindexed original is the still-current proposal:
@@ -939,7 +949,7 @@ def _read_proposal_history(folder, current, current_raw=None, current_bundle=Non
     if (not expected.issubset(records)
             or set(records) - expected - ({current_sha} if current_sha else set())
             or (current_sha in expected and indexed[-1] != current_sha)
-            or (current is None and (records or indexed))):
+            or (current is None and not closed and (records or indexed))):
         raise bridge.BridgeError("Indice e originali storici non riconciliati")
     ordered = [records[sha] for sha in indexed if sha != current_sha]
     if current is not None:
@@ -950,7 +960,7 @@ def _read_proposal_history(folder, current, current_raw=None, current_bundle=Non
             (indexed, byte_hashes))
 
 
-def _write_history_file(folder, name, raw, *, immutable=False):
+def _write_history_file(folder, name, raw, *, immutable=False, before_commit=None):
     """Same-directory durable publication, under the existing decision flock."""
     if len(raw) > bridge.MAX_BYTES:
         raise bridge.BridgeError("Documento storico troppo grande: STOP")
@@ -971,6 +981,7 @@ def _write_history_file(folder, name, raw, *, immutable=False):
         os.chmod(stage, 0o600)
         if immutable and bridge._path_present(target):
             raise bridge.BridgeError("Collisione originale storico: STOP")
+        if before_commit is not None:before_commit()
         try:
             os.replace(stage, target)
             stage = None
@@ -1037,103 +1048,57 @@ def _reconcile_current(folder, item, approved, events):
 
 
 def receive(raw):
-    """Validate and import, without interpreting supersession as a decision."""
-    with _decision_writer():
+    """Import the operational copy; no decision or local growing archive."""
+    with _proposal_writer():
         return _receive_locked(raw)
 
 
 def _receive_locked(raw, *, synced=False):
+    proposal,bundle=validate_raw(raw)
+    proposal,ref=bridge.read_proposal_return(raw)
+    sha=bridge.digest(proposal)
+    folder=bridge.private_directory(bridge.INBOX,create=True)
+    final=folder/INCOMING_NAME
+    before=_private_file_identity(final)
+    item,oldraw,oldref=_current_state(folder)
+    if item is not None:
+        previous=item[0]
+        if bridge.digest(previous)==sha:
+            if oldref is not None or ref is None:
+                try:bridge._sync_dir(folder)
+                except (OSError,bridge.BridgeError) as exc:
+                    raise bridge.PublicationUncertain("PUBBLICAZIONE_INCERTA: inbox da riconciliare") from exc
+                return sha
+        else:
+            order=bridge.proposal_order(proposal,ref)
+            oldorder=bridge.proposal_order(previous,oldref)
+            if order<oldorder:
+                return sha  # late delivery never rolls back the current copy
+            if order==oldorder:
+                raise ProposalValidationError("cronologia proposta ambigua")
+        if ref is None:
+            raise ProposalValidationError("Nuova proposta senza originale datato Drive")
+        if oldref is None:
+            # One-time preservation of the pre-existing legacy current.
+            # Never remove unique legacy bytes or modify earlier originals.
+            # This closed legacy archive is not used for new deposits.
+            _,indexed=_read_proposal_history(folder,previous,oldraw,item[1])
+            _preserve_current(folder,oldraw,previous,indexed)
+    elif ref is None:
+        # A pre-existing raw file can be restored/read, but never start a
+        # growing local archive. Subsequent deposits require the Drive path.
+        pass
+    def before_commit():
+        if _private_file_identity(final)!=before:
+            raise PrivatePersistenceError("Inbox privata mutata durante ricezione")
     try:
-        proposal = bridge.strict_json(raw)
-    except bridge.BridgeError as exc:
-        raise ProposalValidationError("STOP VALIDAZIONE: documento non valido") from exc
-    sha = bridge.digest(proposal)
-    folder = bridge.private_directory(bridge.INBOX, create=True)
-    final = folder / INCOMING_NAME
-    approved = _checked_approvals()
-    events = decision_history()
-    try:
-        before = _private_file_identity(final)
-    except (bridge.BridgeError, OSError) as exc:
-        raise PrivatePersistenceError(_PRIVATE_STOP) from exc
-    item, current_raw, history, indexed = _pending_state(folder)
-    _check_current_chain(item, approved, events)
-    existing = item[0] if item is not None else None
-    old = bridge.digest(existing) if existing is not None else None
-    decided = sha in approved or any(e["versione_sha256"] == sha for e in events)
-    if decided and not synced:
-        raise bridge.BridgeError("Versione già deliberata: nessuna riattivazione")
-    if decided or sha == old or sha in history:
-        # Known exact digests are recognized BEFORE validating the old inbound
-        # candidate's freshness. Never reactivate an older proposal.
-        try:
-            bridge._sync_dir(folder)
-        except (OSError, bridge.BridgeError) as exc:
-            raise bridge.PublicationUncertain(
-                "PUBBLICAZIONE_INCERTA: inbox da riconciliare") from exc
-        return sha
-
-    # A synced document may arrive after its economic observations expire.
-    # Validate its original evidence and chronology, without making receipt
-    # an economic decision. Direct publication retains the freshness gate.
-    proposal, candidate_bundle = validate_raw(raw,require_current=not synced)
-    # Only approvals can be named as an approved predecessor.
-    if proposal["sostituisce_sha256"] != _approved_head(approved):
-        raise bridge.BridgeError("Revisione non collegata all'ultima versione approvata")
-    # The latest received document, not delivery order or the decision time,
-    # anchors succession. Legacy decisions with full proposals also give
-    # lower bounds when the inbox was legitimately absent.
-    anchors = ([existing] if existing is not None else [])
-    anchors += [entry["proposta"] for entry in approved.values()]
-    anchors += [e["proposta"] for e in events if "proposta" in e]
-    if ((not anchors and events)
-            or any(not _successor(proposal, p) for p in anchors)):
-        raise ProposalValidationError(
-            "STOP VALIDAZIONE: cronologia proposta non successiva o ambigua")
-    if existing is not None:
-        try:
-            _preserve_current(folder, current_raw, existing, indexed)
-        except bridge.PublicationUncertain:
-            raise
-        except (bridge.BridgeError, OSError) as exc:
-            raise PrivatePersistenceError(
-                "STOP PERSISTENZA PRIVATA: storico proposte non conservato") from exc
-
-    stage = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix=".kdd-proposal-", suffix=".tmp",
-                                         dir=folder, delete=False) as f:
-            stage = Path(f.name)
-            f.write(bridge.canonical(proposal) + b"\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(stage, 0o600)
-        if _private_file_identity(final) != before:
-            raise bridge.BridgeError("Inbox privata mutata durante ricezione: STOP")
-        if not synced:
-            try:
-                bridge.require_current_evidence(proposal,candidate_bundle,proposal_evidence(proposal))
-            except bridge.BridgeError as exc:
-                raise ProposalValidationError("Evidenze scadute prima della ricezione: nuova quantificazione") from exc
-        try:
-            os.replace(stage, final)
-        except OSError as exc:
-            raise bridge.PublicationUncertain(
-                "PUBBLICAZIONE_INCERTA: sostituzione inbox da verificare") from exc
-        stage = None
-        try:
-            bridge._sync_dir(folder)
-        except (OSError, bridge.BridgeError) as exc:
-            raise bridge.PublicationUncertain(
-                "PUBBLICAZIONE_INCERTA: inbox da riconciliare") from exc
-    except bridge.PublicationUncertain:
+        # Use the existing durable, atomic writer. Keep exact received bytes.
+        _write_history_file(folder,INCOMING_NAME,raw if ref is not None else bridge.canonical(proposal)+b"\n",
+                            before_commit=before_commit)
+    except (bridge.PublicationUncertain,PrivatePersistenceError):
         raise
-    except OSError as exc:
-        raise PrivatePersistenceError(
-            "STOP PERSISTENZA PRIVATA: scrittura proposta non verificabile") from exc
-    finally:
-        if stage is not None:
-            stage.unlink(missing_ok=True)
+    except (OSError,bridge.BridgeError) as exc:
+        raise PrivatePersistenceError("STOP PERSISTENZA PRIVATA: copia corrente non conservata") from exc
     return sha
 
 
@@ -1182,7 +1147,7 @@ def receive_synced():
     except bridge.BridgeError as exc:
         raise ProposalValidationError("STOP VALIDAZIONE: proposta ricevuta malformata") from exc
     try:
-        with _decision_writer():
+        with _proposal_writer():
             return _receive_locked(raw, synced=True)
     except bridge.PublicationUncertain as exc:
         raise PrivatePersistenceError(str(exc)) from exc
@@ -1211,57 +1176,94 @@ def _missing_private_inbox():
     return _missing_private_directory(bridge.INBOX)
 
 
-def _pending_state(folder):
-    """Read the current original and reconcile the document history together."""
+def _current_state(folder):
+    """Read only the operational copy, not the historic decision chain."""
     try:
-        path = folder / INCOMING_NAME
-        verified_folder = bridge._check_dir(folder)
+        path=folder/INCOMING_NAME
+        identity=bridge._check_dir(folder)
         try:
             os.lstat(path)
         except FileNotFoundError:
-            if bridge._check_dir(folder) != verified_folder:
-                raise bridge.BridgeError("Inbox privata cambiata durante la lettura")
-            history, indexed = _read_proposal_history(folder, None)
-            return None, None, history, indexed
-        raw = bridge.read_regular(path, expected_parent=folder)
-        item = validate_raw(raw)
-        history, indexed = _read_proposal_history(folder, item[0], raw, item[1])
-        if bridge._check_dir(folder) != verified_folder:
-            raise bridge.BridgeError("Inbox privata cambiata durante la lettura")
-        return item, raw, history, indexed
-    except (bridge.BridgeError, OSError, TypeError, KeyError) as exc:
+            if bridge._check_dir(folder)!=identity:raise bridge.BridgeError("Inbox sostituita")
+            return None,None,None
+        raw=bridge.read_regular(path,expected_parent=folder)
+        item=validate_raw(raw)
+        _,ref=bridge.read_proposal_return(raw)
+        if bridge._check_dir(folder)!=identity:raise bridge.BridgeError("Inbox sostituita")
+        return item,raw,ref
+    except (bridge.BridgeError,OSError,TypeError,KeyError) as exc:
         raise PrivatePersistenceError(_PRIVATE_STOP) from exc
+
+
+def _pending_state(folder):
+    """Legacy-only archive reading; the new current is not part of it."""
+    item,raw,ref=_current_state(folder)
+    if ref is not None:
+        history,indexed=_read_proposal_history(folder,None,closed=True)
+    elif item is not None:
+        history,indexed=_read_proposal_history(folder,item[0],raw,item[1])
+    else:
+        history,indexed=_read_proposal_history(folder,None,closed=True)
+    return item,raw,history,indexed
 
 
 def _document_state():
-    events, approved = _verify_continuity()
     try:
-        try:
-            folder = bridge.private_directory(bridge.INBOX)
-        except bridge.BridgeError:
-            if _missing_private_inbox():
-                return None, None, {}, ([], {})
-            raise
-        state = _pending_state(folder)
-        _check_current_chain(state[0], approved, events)
-        return state
-    except PrivatePersistenceError:
+        folder=bridge.private_directory(bridge.INBOX)
+    except bridge.BridgeError:
+        if _missing_private_inbox():return None,None,{},([], {})
         raise
-    except (bridge.BridgeError, OSError) as exc:
+    return _pending_state(folder)
+
+
+def current_document():
+    """Return one verified snapshot of the operational document and its reference."""
+    try:
+        folder=bridge.private_directory(bridge.INBOX)
+    except bridge.BridgeError as exc:
+        try:
+            if _missing_private_inbox():return None,None
+        except (bridge.BridgeError,OSError) as inner:
+            raise PrivatePersistenceError(_PRIVATE_STOP) from inner
         raise PrivatePersistenceError(_PRIVATE_STOP) from exc
+    item,_,ref=_current_state(folder)
+    return item,ref
 
 
 def pending():
-    """None means VERIFIED ABSENCE, never an unreadable private proposal."""
-    return _document_state()[0]
+    return current_document()[0]
+
+
+def current_archive_reference():
+    return current_document()[1]
 
 
 def proposal_history():
-    """Original documents no longer current; no implied author decision."""
+    """Frozen pre-existing local history only; new originals reside on Drive."""
     return _document_state()[2]
 
 
-def _first_review_snapshot(horizon,now):
+def drive_archive_html(ref=None):
+    if ref is None:
+        return "<p>Le proposte datate si consultano su Drive, cartella KDD_ARCHIVIO_PROPOSTE.</p>"
+    esc=lambda x:html.escape(str(x),quote=True)
+    return ("<p><a href='https://drive.google.com/drive/folders/"+esc(ref["folder_id"])+
+            "'>Apri archivio proposte su Drive</a> · <a href='https://drive.google.com/file/d/"+
+            esc(ref["file_id"])+"/view'>Originale datato della proposta</a></p>"+
+            "<p>Nome originale: "+esc(ref["nome"])+"</p>")
+
+
+def _review_snapshot_clock(bundle,*,native_clock=False):
+    pkt=bundle["packet"]
+    composed=bridge.instant(pkt["rilevazione_kdd_utc"])
+    mark=pkt.get("quotazioni_riesame")
+    observed=(bridge.instant(mark["osservato_utc"]) if native_clock and isinstance(mark,dict)
+              and mark.get("osservato_utc") else composed)
+    if observed>composed:raise bridge.BridgeError("Ticker archivio futuro")
+    return observed
+
+
+def _first_review_snapshot(horizon,now,*,native_clock=False):
     """First archived market snapshot at/after the declared horizon.
     No fall-forward to a later, more favourable or better-covered observation.
     """
@@ -1274,9 +1276,10 @@ def _first_review_snapshot(horizon,now):
         if (bundle.get("schema")!=bridge.SCHEMA_BUNDLE or not isinstance(pkt,dict)
                 or bridge.digest(bundle)!=path.stem or bridge.digest(pkt)!=bundle.get("packet_sha256")):
             raise bridge.BridgeError("Archivio fotografie non verificabile")
-        observed=bridge.instant(pkt["rilevazione_kdd_utc"])
+        observed=_review_snapshot_clock(bundle,native_clock=native_clock)
+        composed=bridge.instant(pkt["rilevazione_kdd_utc"])
         generated=bridge.instant(pkt["generato_utc"])
-        if not observed<=generated<=now:
+        if not observed<=composed<=generated<=now:
             raise bridge.BridgeError("Cronologia archivio fotografie non verificabile")
         if observed<horizon:continue
         if chosen is None or observed<chosen[0]:
@@ -1337,12 +1340,17 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
     if (not isinstance(version,str) or not bridge.HEX.fullmatch(version)
             or later_snapshot is not None and (not isinstance(later_snapshot,str) or not bridge.HEX.fullmatch(later_snapshot))):
         raise bridge.BridgeError("Identita riesame non valida")
-    current,_,history,_=_document_state()
-    events,approvals=_verify_continuity()
+    current,ref=current_document()
+    try:history=proposal_history()
+    except (bridge.BridgeError,OSError):history={}
+    try:events,approvals=_verify_continuity()
+    except (bridge.BridgeError,OSError):events,approvals=[],{}
     proposal=history.get(version)
     if current and bridge.digest(current[0])==version:proposal=current[0]
     if proposal is None and version in approvals:proposal=approvals[version]["proposta"]
-    if proposal is None:raise bridge.BridgeError("Versione da riesaminare assente")
+    if proposal is None:
+        proposal=next((e["proposta"] for e in events if e["versione_sha256"]==version and "proposta" in e),None)
+    if proposal is None:raise bridge.BridgeError("Versione non locale: recupera originale datato da Drive in chat")
     moment=bridge.checked_now(now)
     origin=find_origin(proposal)
     evidence=proposal_evidence(proposal)
@@ -1355,9 +1363,14 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
         needed={sym for row in comp["scenari"].values() for sym,p in row["posizioni_futures"].items() if Decimal(p["q"])}
         candidates=rt.review_futures_observations(horizon,moment,origin_id=proposal["snapshot_id"],contracts=needed) if moment>=horizon else []
         if len({x["sha256"] for x in candidates})>1:raise bridge.BridgeError("Prima evidenza Futures ambigua")
-        later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
+        later=_first_review_snapshot(horizon,moment,native_clock=True) if moment>=horizon else None
         observed=candidates[0] if candidates else None
-        if observed is not None and (later is None or bridge.instant(observed["osservato_utc"])<=bridge.instant(later["packet"]["rilevazione_kdd_utc"])):
+        if observed is not None and later is not None and bridge.instant(observed["osservato_utc"])==_review_snapshot_clock(later,native_clock=True):
+            pkt=later["packet"]
+            if ([observed["quotazioni"],observed["mercati"],bridge.instant(observed["assembled"])]
+                    !=[pkt.get("quotazioni_riesame"),(pkt.get("futures_v001") or {}).get("mercati"),bridge.instant(pkt["generato_utc"])]):
+                raise bridge.BridgeError("Prima osservazione Futures dopo orizzonte ambigua")
+        if observed is not None and (later is None or bridge.instant(observed["osservato_utc"])<=_review_snapshot_clock(later,native_clock=True)):
             result=bridge.review_futures_marks(proposal,comp,observed["quotazioni"],observed["mercati"],
                 observed_utc=observed["osservato_utc"],observation_id=observed["observation_id"],
                 assembled=observed["assembled"],now=moment)
@@ -1425,8 +1438,19 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
             recorded.append((e["stato"],bridge.instant(e["creato_utc"])))
     # An approval/rifiuto is human decision evidence, never actual execution.
     eligible=[(state,t) for state,t in recorded if created<=t<later_time]
-    result["preregistrazione"]=("DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA"
-                                 if len(eligible)==1 and len(recorded)==1 else "NON_ATTESTATA")
+    # Legacy events remain evidence of human statements only. The new
+    # prospective proof is the actual original and provider metadata on Drive.
+    result["preregistrazione"]="NON_ATTESTATA"
+    # Historical full records remain evidence that an exact document existed
+    # then; no old decision is required for new Drive-based reviews.
+    frozen=((version in approvals and approvals[version]["proposta"]==proposal)
+            or any(e.get("proposta")==proposal for e in events if e["versione_sha256"]==version))
+    if frozen and len(eligible)==1 and len(recorded)==1:
+        result["preregistrazione"]="DECISIONE_ARCHIVIATA_PRIMA_DELLA_FOTOGRAFIA"
+        result["provenienza_preregistrazione"]="Documento integrale conservato nel record storico, non esecuzione."
+    if ref is not None and current is not None and bridge.digest(current[0])==version:
+        result["archivio_drive"]=ref
+        result["preregistrazione"]="RIFERIMENTO_DRIVE_DA_VERIFICARE_IN_CHAT"
     result["decisione_precedente"]=(dict(stato=eligible[0][0],utc=eligible[0][1].isoformat())
                                     if len(eligible)==1 and len(recorded)==1 else None)
     return result
@@ -1467,6 +1491,8 @@ def review_html(version):
 
 
 def confirm(sha):
+    if current_archive_reference() is not None:
+        raise bridge.BridgeError("La proposta è un documento: nessuna conferma richiesta")
     with _decision_writer():
         item = pending()
         if item is None:
@@ -1649,7 +1675,9 @@ def decision_history():
 
 
 def record_decision(raw):
-    """Persist one dated human statement, distinct from an actual Kraken trade."""
+    """Legacy historical statements; no decision gate for current documents."""
+    if current_archive_reference() is not None:
+        raise bridge.BridgeError("Circuito deliberativo superato")
     with _decision_writer():
         obj = bridge.strict_json(raw)
         if not isinstance(obj, dict) or set(obj) != {"sha256", "stato", "nota"}:
@@ -1730,22 +1758,14 @@ def render_page(token):
         validation_error = "STOP VALIDAZIONE: ricezione KDD non verificabile"
     document_history = None
     evidence_origin = evidence_tokens = ""
-    deliberation_error = None
-    approvals, events = {}, []
+    ref = None
     try:
-        with _decision_writer():
-            item, _, document_history, _ = _document_state()
-            events, approvals = _verify_continuity()
-            try:
-                _reconcile_current(bridge.private_directory(bridge.INBOX), item, approvals, events)
-            except PrivatePersistenceError as exc:
-                # Verified content remains consultable; new deliberations do not.
-                deliberation_error = str(exc)
-        error = None
-    except (bridge.BridgeError, OSError) as exc:
-        item, error = None, str(exc)
-        if not isinstance(exc, PrivatePersistenceError):
-            error = _PRIVATE_STOP + " | " + error
+        item,ref=current_document()
+        error=None
+    except (bridge.BridgeError,OSError) as exc:
+        item,error=None,str(exc)
+    try:document_history=proposal_history()
+    except (bridge.BridgeError,OSError):pass
     if error:
         preview = "<p class='warn'>STOP: " + esc(error) + "</p>"
     elif item is None:
@@ -1766,9 +1786,6 @@ def render_page(token):
         if evidence is not None:
             try:bridge.require_current_evidence(proposal,bundle,evidence)
             except bridge.BridgeError:economic_current=False
-        already_approved = sha in approvals
-        decisions = [x for x in events if x["versione_sha256"] == sha]
-        declined = any(x["stato"] in ("RIFIUTATA", "RINVIATA") for x in decisions)
         rows = "".join(
             "<article><b>" + esc(r["token"]) + " · " + esc(r["azione"]) + "</b><p>" +
             esc(r["tesi"]) + "</p><details><summary>Rischi, alternative, costi, evidenze e riesame</summary>" +
@@ -1793,9 +1810,10 @@ def render_page(token):
             if not economic_current:
                 economic_notice+=("<p class='warn' role='status'>Proposta ricevuta e conservata; "
                     "il confronto sottostante è quello originale, non una quantificazione attuale. "
-                    "Conferma sospesa. <a href='#kdd-evidence-refresh'>Acquisisci evidenze mirate</a>, "
-                    "discuti gli effetti in chat e ricevi la nuova versione prima di confermare.</p>")
-        preview = ("<p>SOLO PROVA DI FUNZIONALITÀ · nessun GO finanziario.</p><p><b>" + ("VERSIONE APPROVATA · STORICO" if already_approved else ("RIFIUTATA / RINVIATA" if declined else "NON APPROVATA")) + "</b> · SHA256 " + esc(sha) +
+                    "<a href='#kdd-evidence-refresh'>Acquisisci evidenze mirate</a> "
+                    "se vuoi riconsiderare le condizioni attuali in chat.</p>")
+        preview = ("<p>SOLO PROVA DI FUNZIONALITÀ · nessun GO finanziario.</p><p><b>DOCUMENTO CORRENTE</b> · " +
+                   esc(proposal["proposta_id"]) + " · creata " + esc(proposal["creato_utc"]) + " · SHA256 " + esc(sha) +
                    "</p><p>Fotografia " + esc(proposal["snapshot_utc"]) +
                    " · mercato " + esc(state["mercato"]["stato"]) +
                    " · saldo " + esc(state["saldo"]["stato"]) + "</p>" + economic_notice +
@@ -1804,10 +1822,7 @@ def render_page(token):
                    "</p><p>Rischi comuni: " + esc(proposal["rischi_comuni"]) +
                    "</p><p>Liquidità: " + esc(proposal["liquidita"]) +
                    "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + bridge.prospective_html(proposal,bundle,economic_evidence=evidence) + review_link + rows +
-                   "<p>La conferma archivia una proposta, NON esegue operazioni finanziarie.</p>" +
-                   "<button onclick='kddSend(\"/gpt/conferma\",JSON.stringify({sha256:" +
-                   json.dumps(sha) +
-                   "}),\"application/json\")'>Confermo questa versione nel KDD</button>")
+                   "<p>La proposta è un contributo alla discussione, non un ordine o una decisione da registrare.</p>")
     if sync_error:
         preview = ("<p class='warn'>STOP FolderSync legacy: "
                    + esc(sync_error) + "</p>" + preview)
@@ -1817,58 +1832,39 @@ def render_page(token):
     if validation_error:
         preview = ("<p class='warn'>STOP VALIDAZIONE: "
                    + esc(validation_error) + "</p>" + preview)
-    if deliberation_error:
-        preview = "<p class='warn'>" + esc(deliberation_error) + "</p>" + preview
-    if item is not None and not error and (already_approved or declined
-                                           or deliberation_error or private_sync_error or not economic_current):
-        preview = preview.split("<button onclick=", 1)[0]
     try:
-        events = decision_history()
-        approvals = _checked_approvals()
-        ambiguous_seconds = uncertain_event_seconds(events)
-        def event_line(x):
-            source = x.get("proposta") or approvals.get(x["versione_sha256"], {}).get("proposta")
-            attribution = ""
-            if isinstance(source, dict):
-                tokens = ", ".join(str(p["token"]) for p in source.get("posizioni", []) if isinstance(p, dict) and "token" in p)
-                attribution = " · fotografia " + esc(source.get("snapshot_utc", "?")) + " · asset compresi nella proposta: " + esc(tokens)
-            else:
-                attribution = " · dettaglio asset non ricostruibile dal record storico"
-            order_note = (" · ordine nel secondo non documentato"
-                          if _event_second(x) in ambiguous_seconds else "")
-            return ("<p>" + esc(x["creato_utc"]) + " · " + esc(event_label(x["stato"])) +
-                    " · " + esc(x["versione_sha256"][:12]) + attribution +
-                    order_note + " · " + esc(x["nota"]) + "</p>")
-        history = "".join(event_line(x) for x in events)
-        historical_documents = []
-        for version, original in reversed(list((document_history or {}).items())):
-            author_states = []
-            if version in approvals:
-                author_states.append("APPROVATA")
-            author_states.extend(event_label(e["stato"]) for e in events
-                                 if e["versione_sha256"] == version)
-            decision = (" · decisioni esplicite: " + esc(", ".join(author_states))
-                        if author_states else " · nessuna decisione dell'autore")
-            historical_documents.append(
-                "<details><summary>SUPERATA DA UNA PROPOSTA SUCCESSIVA · "
-                + esc(original["proposta_id"]) + decision
-                + "</summary><p>SHA256 " + esc(version)
-                + " · fotografia " + esc(original["snapshot_utc"])
-                + " · creata " + esc(original["creato_utc"])
-                + "</p>" + ("<p><a href='/gpt/riesame?versione="+version+"'>Riesame prospettico</a></p>"
-                            if original["schema"] in bridge.PROSPECTIVE_SCHEMAS else "")
-                + "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"
-                + esc(json.dumps(original, ensure_ascii=False, indent=2))
-                + "</pre></details>")
-        archive = ("<h3>Proposte superate · storico documentale</h3>"
-                   + ("<p class=\'warn\'>STOP PERSISTENZA PRIVATA: storico documentale non verificabile.</p>"
-                      if document_history is None else
-                      ("".join(historical_documents) or "<p>Nessuna proposta superata.</p>"))
-                   + bridge.approved_html(verified_records=approvals)
-                   + "<h3>Decisioni e riesami datati</h3>"
-                   + (history or "<p>Nessun evento registrato.</p>"))
-    except Exception:
-        archive = "<p>Archivio non verificabile: nessuna approvazione attestata.</p>"
+        events,approvals=_verify_continuity()
+        ambiguous_seconds=uncertain_event_seconds(events)
+        def event_line(e):
+            source=e.get("proposta") or approvals.get(e["versione_sha256"],{}).get("proposta")
+            detail=(" · fotografia "+esc(source["snapshot_utc"])+" · asset compresi nella proposta: "+
+                esc(", ".join(r["token"] for r in source["posizioni"])) if isinstance(source,dict)
+                else " · dettaglio asset non ricostruibile dal record storico")
+            order_note=" · ordine nel secondo non documentato" if _event_second(e) in ambiguous_seconds else ""
+            return "<p>"+esc(e["creato_utc"])+" · "+esc(event_label(e["stato"]))+" · "+esc(e["versione_sha256"])+detail+order_note+" · "+esc(e["nota"])+"</p>"
+        history="".join(event_line(e) for e in events)
+        history+="".join("<p>Approvazione storica · "+esc(sha)+" · "+esc(entry["approvato_utc"])+"</p>"
+                         for sha,entry in approvals.items())
+    except (bridge.BridgeError,OSError,KeyError,TypeError):
+        events,approvals=[],{}
+        history="<p>STOP DECISIONI STORICHE: eventi locali preesistenti non verificabili; documento corrente indipendente.</p>"
+    historical_documents=[]
+    legacy=dict(document_history or {})
+    legacy.update({sha:entry["proposta"] for sha,entry in approvals.items()})
+    legacy.update({e["versione_sha256"]:e["proposta"] for e in events if "proposta" in e})
+    current_sha=bridge.digest(item[0]) if item is not None else None
+    for version,original in reversed(list(legacy.items())):
+        if version==current_sha:continue
+        historical_documents.append("<details><summary>Originale preesistente · "+
+            esc(original["creato_utc"])+" · "+esc(original["proposta_id"])+"</summary><p>SHA256: "+esc(version)+"</p>"+
+            ("<p><a href='/gpt/riesame?versione="+version+"'>Riesame prospettico</a></p>"
+             if original["schema"] in bridge.PROSPECTIVE_SCHEMAS else "")+
+            "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"+
+            esc(json.dumps(original,ensure_ascii=False,indent=2))+"</pre></details>")
+    archive=drive_archive_html(ref)+("<details><summary>Originali ed eventi locali preesistenti (sola consultazione)</summary>"+
+        ("".join(historical_documents) or "<p>Nessun originale storico locale.</p>")+
+        "<p>Dichiarazioni storiche, non prova di operazioni.</p>"+history+"</details>")
+    if document_history is None:archive+="<p>Archivio locale preesistente non verificabile.</p>"
     script = """<script>
 const KDD_TOKEN=__TOKEN__;
 async function kddSend(path,body,kind){
@@ -1897,12 +1893,6 @@ function kddEvidence(){
  }
  kddSend("/gpt/evidenze",JSON.stringify(body),"application/json");
 }
-function kddDecision(sha){
- const stato=document.getElementById("kdd-decision-state").value;
- const nota=document.getElementById("kdd-decision-note").value;
- if(!nota.trim())return;
- kddSend("/gpt/decisione",JSON.stringify({sha256:sha,stato:stato,nota:nota}),"application/json");
-}
 async function kddFile(){
  const f=document.getElementById('gpt-json').files[0];
  if(!f){document.getElementById('feedback').textContent='Scegli il JSON da Drive.';return;}
@@ -1910,21 +1900,6 @@ async function kddFile(){
  await kddSend('/gpt/ricevi',await f.arrayBuffer(),'application/json');
 }
 </script>""".replace("__TOKEN__", json.dumps(token))
-    decision_form = ""
-    if item is not None and not error:
-        sha = bridge.digest(item[0])
-        states = (("ESECUZIONE_DICHIARATA", "RIESAME", "RISCONTRO_DICHIARATO")
-                  if sha in approvals else
-                  (() if deliberation_error or private_sync_error else ("RIFIUTATA", "RINVIATA")))
-        if states and not (sha not in approvals and any(
-                x["versione_sha256"] == sha and x["stato"] in ("RIFIUTATA", "RINVIATA")
-                for x in events)):
-            decision_form = ("<h3>Registra scelta o evento dell'autore</h3>"
-                "<select id='kdd-decision-state'>" +
-                "".join("<option value='" + x + "'>" + esc(event_label(x)) + "</option>" for x in states) +
-                "</select><input id='kdd-decision-note' maxlength='1500' placeholder='Motivo, prova o riscontro' required>"
-                "<button onclick='kddDecision(" + json.dumps(sha) + ")'>Registra evento datato</button>"
-                "<p>Il riscontro è una dichiarazione dell'autore dopo il riesame, non una verifica autonoma di prezzi, ordini o risultati.</p>")
     return ("""<!doctype html><html lang="it"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KDD · GPT e archivio</title><style>
@@ -1934,7 +1909,10 @@ border-radius:10px}button,input{font:inherit;padding:10px;margin:6px}button{curs
 .warn{color:#fbbf24}a{color:#7dd3fc}details{margin:10px 0}
 </style></head><body><p><a href="/">Torna al KDD</a></p>
 <h1>Proposte GPT · Drive e FolderSync</h1>
-<section><h2>1 · Prepara la fotografia KDD per Drive</h2><p>Il KDD conserva
+<section id="kdd-current-document"><h2>Proposta corrente</h2>""" + preview +
+        """</section><section><h2>Archivio delle proposte</h2>""" + archive +
+        """</section>
+<section><h2>Prepara la fotografia KDD per Drive</h2><p>Il KDD conserva
 l'origine privata verificabile ed esporta una copia nella cartella FolderSync.
 Il trasporto previsto è KDD ↔ FolderSync ↔ Google Drive ↔ ChatGPT;
 la disponibilità della sincronizzazione non è attestata da questo pulsante.</p><p>""" +
@@ -1966,20 +1944,14 @@ sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier
 <p>Se il trasferimento non è autorizzato, le evidenze private restano locali. Nessun job periodico o ordine.</p></details>
 <button onclick="kddEvidence()">Acquisisci evidenze mirate</button>
 <p><a href="/dossier/stato">Stato richieste</a></p></section>
-<section><h2>2 · Ricezione della proposta da Drive</h2><p>FolderSync
-deposita proposta_portafoglio.json nella cartella KDD_TEST_SAMSUNG;
-il KDD controlla origine, integrità e versione prima di presentarla.
-La ricezione conserva il documento senza approvarlo o eseguire operazioni. La proposta valida e temporalmente successiva diventa il documento più recente; la precedente resta nello storico. Se le evidenze economiche sono scadute, il confronto originale resta consultabile e la conferma richiede una nuova quantificazione.</p>
-<details><summary>Apri la proposta da Drive (legacy)</summary><p>La sincronizzazione
-deve essere configurata e verificata separatamente. Se il file non è leggibile
-il KDD segnala STOP e conserva visibile la proposta privata già valida.</p></details>
-<details><summary>Recupero manuale straordinario</summary>
+<section><h2>Ricezione automatica da Drive</h2><p>GPT conserva prima l'originale datato in un archivio Drive separato,
+poi aggiorna proposta_portafoglio.json nel canale di ritorno. FolderSync trasferisce soltanto la copia corrente;
+le versioni precedenti si aprono da Drive e si allegano personalmente alla chat. Le evidenze scadute restano storicamente leggibili.</p>
+<details><summary>Recupero manuale straordinario del file di ritorno</summary>
 <input id="gpt-json" type="file" accept=".json,application/json">
 <button onclick="kddFile()">Importa da file locale</button></details>
-<p id="feedback" role="status"></p></section>
-<section><h2>3 · Esamina e decidi</h2>""" + preview +
-        decision_form + "</section><section><h2>4 · Archivio KDD</h2>" +
-        archive + "</section>" + script + "</body></html>")
+<p id="feedback" role="status"></p></section>""" + script + "</body></html>")
+
 
 
 def handle(action, raw):
@@ -2014,16 +1986,7 @@ def handle(action, raw):
         req=store.enqueue_economic(origin,obj["tokens"],**options)
         return "Richiesta economica accodata: "+req["request_id"]
     if action == "ricevi":
-        return "Ricezione NON approvata; versione ricevuta o già nota: " + receive(raw)
-    if action == "decisione":
-        return "Evento decisionale conservato: " + record_decision(raw)
-    if action == "conferma":
-        if len(raw) > 4096:
-            raise bridge.BridgeError("Conferma troppo lunga")
-        obj = bridge.strict_json(raw)
-        if set(obj) != {"sha256"}:
-            raise bridge.BridgeError("Conferma non valida")
-        return "Decisione conservata nel KDD: " + confirm(obj["sha256"])["stato"]
+        return "Documento corrente ricevuto o già noto: " + receive(raw)
     raise bridge.BridgeError("Azione non autorizzata")
 
 
@@ -2046,7 +2009,7 @@ def receive_chat(file_sha256, proposal_sha256, publication_consent):
     raw = bridge.read_regular(source, expected_parent=folder)
     if hashlib.sha256(raw).hexdigest() != file_sha256:
         raise bridge.BridgeError("Chat: digest dei byte non corrispondente")
-    proposal = bridge.strict_json(raw)
+    proposal,_ = bridge.read_proposal_return(raw)
     if bridge.digest(proposal) != proposal_sha256:
         raise bridge.BridgeError("Chat: versione JSON non corrispondente")
     # Single existing validator, replay/succession guard and private writer.
@@ -2092,7 +2055,7 @@ def main(argv=None):
             return 0
         sha = receive_chat(args.file_sha256, args.proposta_sha256,
                            args.consenso_pubblicazione)
-        print("CHAT -> KDD: PUBBLICATA NON APPROVATA | versione:", sha)
+        print("CHAT -> KDD: DOCUMENTO RICEVUTO | versione:", sha)
         return 0
     except (bridge.BridgeError, OSError) as exc:
         # Never echo proposal, timestamps, prices, balances or filesystem paths.

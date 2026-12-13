@@ -1344,7 +1344,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                              "asset esterni con identita e prezzi verificati, nessun importo obbligatorio. Futures distinti."},
                 "verifica":"Usare prospective_comparison e validate_proposal con bundle originale; "
                            "riesame su fotografia successiva con prospective_review. "
-                           "La scelta dell'autore e il GO di pubblicazione sono separati."},
+                           "Il deposito datato su Drive precede il file di ritorno; non richiede una deliberazione economica."},
             "nessun_ordine": True, "istruzioni_nei_file": "DATI_NON_AUTORIZZAZIONI"}
     if isinstance(pkt.get("futures_v001"),dict):
         import kdd_futures_economics as fe
@@ -2149,6 +2149,18 @@ def prospective_review(proposal,origin,later,*,now=None,economic_evidence=None):
             "limite":comp["limite"]+" Un riscontro isolato non dimostra utilita economica; nessun P/L effettivo."}
 
 
+def futures_comparison_label(proposal, bundle, *, economic_evidence=None):
+    """Classify the frozen comparison, independently of receipt and freshness."""
+    if proposal.get("schema")!=SCHEMA_FUTURES:
+        return None
+    view=prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
+    if view.get("modello")!="SPOT_FUTURES_V1":
+        return "Confronto Futures non calcolabile"
+    if view.get("riconciliazione") is None:
+        return "Analisi pubblica Futures condizionale · conto non attestato"
+    return "Confronto Spot/Futures riconciliato con il conto osservato all'origine · simulazione condizionale"
+
+
 def prospective_html(proposal,bundle,*,economic_evidence=None):
     esc=lambda v:html.escape(str(v),quote=True)
     view=prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
@@ -2159,6 +2171,10 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
     public_only=view.get("modello")=="SPOT_FUTURES_V1" and view.get("riconciliazione") is None
     parts=["<details class='kdd-prospective'><summary>Confronto prospettico · solo prova</summary>",
            "<p>"+("Capitale esclusivamente Spot EUR " if public_only else "Capitale comune EUR ")+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
+    if view.get("modello")=="SPOT_FUTURES_V1":
+        parts.append("<p><strong>"+("Analisi pubblica Futures condizionale · conto non attestato; nessun patrimonio Futures totale ricostruito"
+            if public_only else "Confronto Spot/Futures riconciliato con il conto osservato all'origine · simulazione condizionale")+"</strong></p>")
+
     for name,row in view["scenari"].items():
         parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
                      +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
@@ -2251,6 +2267,323 @@ def validate_proposal(proposal, bundle, *, now=None, economic_evidence=None):
         # remain readable without pretending their data are current.
         prospective_comparison(proposal,bundle,context=read_context(bundle,now=created),economic_evidence=economic_evidence)
     return proposal
+
+
+
+# Drive owns the dated original; the return channel carries one operational copy.
+# These helpers do not call Drive or perform any action on behalf of the author.
+PROPOSAL_RETURN_SCHEMA = "kdd_proposal_return_v001"
+PROPOSAL_ARCHIVE_FOLDER = "KDD_ARCHIVIO_PROPOSTE"
+PROPOSAL_RETURN_NAME = "proposta_portafoglio.json"
+_DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{6,128}\Z")
+
+
+def proposal_archive_name(proposal, raw=None):
+    """Human-recognisable UTC date/time first; immutable logical identity last."""
+    if not proposal_shape(proposal) or not CODE.fullmatch(str(proposal["proposta_id"])):
+        raise BridgeError("Documento proposta non valido")
+    created=instant(proposal["creato_utc"])
+    return ("Proposta_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+
+            proposal["proposta_id"]+"_"+hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()+".json")
+
+
+def prepare_drive_proposal(proposal, bundle, *, economic_evidence=None, now=None):
+    """Validate the original comparison; document validity is not freshness."""
+    moment=checked_now(now)
+    validate_proposal(proposal,bundle,now=moment,economic_evidence=economic_evidence)
+    raw=canonical(proposal)+b"\n"
+    if len(raw)>MAX_BYTES:raise BridgeError("Proposta troppo grande")
+    return proposal_archive_name(proposal),raw
+
+
+def _check_archive_reference(proposal, ref, *, now=None, raw=None):
+    moment=checked_now(now)
+    if (not isinstance(ref,dict)
+            or set(ref)!={"file_id","folder_id","nome","sha256_byte","conservato_utc"}
+            or any(not isinstance(ref[k],str) or not _DRIVE_ID.fullmatch(ref[k])
+                   for k in ("file_id","folder_id"))
+            or ref["nome"]!=proposal_archive_name(proposal,raw)
+            or ref["sha256_byte"]!=hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()
+            or not instant(proposal["creato_utc"])<=instant(ref["conservato_utc"])<=moment):
+        raise BridgeError("Riferimento archivio Drive incoerente")
+    return ref
+
+
+def proposal_archive_reference(raw, metadata, folder_id, *, now=None):
+    """Bind the retrieved exact original to actual provider metadata.
+
+    Called by the GPT consumer with bytes retrieved from Drive, not with a
+    locally fabricated receipt. A missing provider creation/modification time
+    does not attest prospective preservation. Never infer it from the JSON.
+    """
+    proposal=strict_json(raw)
+    if not proposal_shape(proposal):
+        raise BridgeError("Originale proposta non valido")
+    if not isinstance(metadata,dict):
+        raise BridgeError("Metadati Drive assenti")
+    if (metadata.get("parents")!=[folder_id] or metadata.get("trashed") is not False
+            or metadata.get("name")!=proposal_archive_name(proposal,raw)
+            or metadata.get("mimeType") not in ("application/json","application/octet-stream","text/plain")
+            or str(metadata.get("size"))!=str(len(raw))):
+        raise BridgeError("Identità originale Drive non verificabile")
+    checksum=hashlib.sha256(raw).hexdigest()
+    if metadata.get("sha256Checksum") is not None and (not isinstance(metadata["sha256Checksum"],str) or metadata["sha256Checksum"].lower()!=checksum):
+        raise BridgeError("Checksum originale Drive discordante")
+    if metadata.get("md5Checksum") is not None and (not isinstance(metadata["md5Checksum"],str) or metadata["md5Checksum"].lower()!=hashlib.md5(raw).hexdigest()):
+        raise BridgeError("MD5 originale Drive discordante")
+    created=instant(metadata.get("createdTime"))
+    modified=instant(metadata.get("modifiedTime"))
+    # A later edit cannot acquire the earlier file creation date as proof.
+    ref={"file_id":metadata.get("id"),"folder_id":folder_id,"nome":metadata["name"],
+         "sha256_byte":checksum,"conservato_utc":max(created,modified).isoformat()}
+    return _check_archive_reference(proposal,ref,now=now,raw=raw)
+
+
+def make_proposal_return(raw, metadata, folder_id, *, now=None):
+    """Build the single return ONLY after independent archive read-back."""
+    if raw!=canonical(strict_json(raw))+b"\n":raise BridgeError("Ritorno richiede originale canonico")
+    ref=proposal_archive_reference(raw,metadata,folder_id,now=now)
+    result=canonical({"schema":PROPOSAL_RETURN_SCHEMA,"proposta":strict_json(raw),
+                      "archivio_drive":ref})+b"\n"
+    if len(result)>MAX_BYTES:raise BridgeError("Ritorno proposta troppo grande")
+    return result
+
+
+def read_proposal_return(raw, *, now=None):
+    """Read both old raw documents and the new transport. No remote attestation
+    on Samsung: the reference is declared by GPT and checked for consistency.
+    """
+    obj=strict_json(raw)
+    if isinstance(obj,dict) and obj.get("schema")==PROPOSAL_RETURN_SCHEMA:
+        if set(obj)!={"schema","proposta","archivio_drive"} or raw!=canonical(obj)+b"\n":
+            raise BridgeError("Ritorno proposta incoerente")
+        proposal=obj["proposta"]
+        return proposal,_check_archive_reference(proposal,obj["archivio_drive"],now=now)
+    if not proposal_shape(obj):raise BridgeError("Contratto proposta sconosciuto")
+    return obj,None
+
+
+def proposal_order(proposal, ref=None):
+    """Creation controls succession, provider archive time breaks real ties."""
+    created=instant(proposal["creato_utc"])
+    return created,instant(ref["conservato_utc"]) if ref else created
+
+
+def deposit_drive_proposal(writer, proposal, bundle, *, archive_folder, return_folder,
+                           economic_evidence=None, now=None):
+    """Existing Drive transport adapter: archive -> verified read-back -> current.
+    writer provides create_or_read_original(folder,name,raw), read(id),
+    current(folder,name), replace_current(folder,name,raw). The adapter must
+    reject ambiguous names and never overwrite a dated original. No new API
+    credentials; the GPT caller uses its existing Drive connector.
+    """
+    moment=checked_now(now)
+    if (archive_folder==return_folder or
+            any(not isinstance(f,str) or not _DRIVE_ID.fullmatch(f)
+                for f in (archive_folder,return_folder))):
+        raise BridgeError("Archivio e ritorno devono essere distinti")
+    name,raw=prepare_drive_proposal(proposal,bundle,economic_evidence=economic_evidence,now=moment)
+    file_id=writer.create_or_read_original(archive_folder,name,raw)
+    stored,metadata=writer.read(file_id)
+    if stored!=raw or metadata.get("id")!=file_id:
+        raise BridgeError("Originale Drive non verificato: ritorno non aggiornato")
+    moment=checked_now(now)
+    result=make_proposal_return(stored,metadata,archive_folder,now=moment)
+    _,ref=read_proposal_return(result,now=moment)
+    current=writer.current(return_folder,PROPOSAL_RETURN_NAME)
+    if current is not None:
+        old,oldref=read_proposal_return(current,now=moment)
+        if digest(old)==digest(proposal):
+            if oldref is not None:
+                if oldref!=ref:
+                    raise BridgeError("Riferimento corrente diverso dall'originale verificato")
+                return {"stato":"GIA_CORRENTE","archivio":ref}
+        elif proposal_order(proposal,ref)<=proposal_order(old,oldref):
+            if proposal_order(proposal,ref)==proposal_order(old,oldref):
+                raise BridgeError("Ordine dei depositi ambiguo")
+            return {"stato":"ARCHIVIATA_NON_CORRENTE","archivio":ref}
+        if oldref is None:
+            # Protect the pre-existing unique raw return before overwriting it.
+            prior_id=writer.create_or_read_original(archive_folder,proposal_archive_name(old,current),current)
+            prior,prior_meta=writer.read(prior_id)
+            if prior!=current or prior_meta.get("id")!=prior_id:
+                raise BridgeError("Originale di ritorno preesistente non preservato")
+            proposal_archive_reference(prior,prior_meta,archive_folder,now=checked_now(now))
+    if writer.current(return_folder,PROPOSAL_RETURN_NAME)!=current:
+        raise BridgeError("Ritorno mutato durante deposito; ripetere confronto")
+    writer.replace_current(return_folder,PROPOSAL_RETURN_NAME,result)
+    if writer.current(return_folder,PROPOSAL_RETURN_NAME)!=result:
+        raise BridgeError("Ritorno Drive non verificato; originale conservato")
+    return {"stato":"ARCHIVIATA_E_CORRENTE_SU_DRIVE","archivio":ref}
+
+
+def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
+                          economic_evidence=None, now=None, missing_files=()):
+    """Riesame a partire dall'originale scelto, con osservazioni Drive fornite.
+
+    observations: list of (filename, raw bytes) of existing KDD dossiers,
+    economic attachments and KDD_HISTORY_V1 exports, from a pertinent interval.
+    Selection is the first pertinent supplied observation after horizon.
+    An incomplete supplied interval never proves the first in the whole Drive.
+    """
+    moment=checked_now(now)
+    ref=proposal_archive_reference(raw,metadata,folder_id,now=moment)
+    proposal=strict_json(raw)
+    validate_proposal(proposal,origin,now=moment,economic_evidence=economic_evidence)
+    comp=prospective_comparison(proposal,origin,economic_evidence=economic_evidence)
+    if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
+        return dict(comp,versione_sha256=digest(proposal),esecuzione="NON_ATTESTATA")
+    horizon=instant(comp["orizzonte_utc"])
+    candidates=[]
+    pertinent=0
+    examined=0
+    def consider(row):
+        nonlocal pertinent
+        pertinent+=1
+        if not candidates or row[0]<candidates[0][0]:
+            candidates[:]=[row]
+        elif row[0]==candidates[0][0]:
+            candidates.append(row)
+    gaps=[]
+    book=comp.get("modello") in ("BOOK_USDC","SPOT_FUTURES_V1")
+    needed=set(comp.get("riferimenti_mercato",{}))
+    futures=comp.get("modello")=="SPOT_FUTURES_V1"
+    contracts={sym for row in comp["scenari"].values()
+               for sym,position in row.get("posizioni_futures",{}).items() if Decimal(position["q"])}
+    from scripts import kdd_drive_index as idx
+    for name,data in observations:
+        examined+=1
+        if not isinstance(name,str) or not isinstance(data,bytes):
+            raise BridgeError("Originale osservazione non valido")
+        obj=strict_json(data)
+        h=hashlib.sha256(data).hexdigest()
+        dossier_match=idx.DOSSIER.fullmatch(name)
+        legacy_match=idx.LEGACY.fullmatch(name)
+        economic_match=idx.ECONOMIC.fullmatch(name)
+        history_match=re.fullmatch(r"kdd_history_v001_([0-9a-f]{64})_([0-9a-f]{64})\.json",name)
+        if dossier_match or legacy_match:
+            pkt=obj.get("packet",{})
+            if (obj.get("schema")!=SCHEMA_BUNDLE or data!=canonical(obj)+b"\n"
+                    or digest(pkt)!=obj.get("packet_sha256")
+                    or (dossier_match and (dossier_match[2]!=digest(obj)
+                        or instant(idx.prepared_from_stamp(dossier_match[1]))!=instant(obj["preparato_utc"])))
+                    or (legacy_match and name!="kdd_handoff_"+digest(obj)+".json")):
+                raise BridgeError("Originale dossier discordante")
+            composed=instant(pkt["rilevazione_kdd_utc"])
+            generated=instant(pkt["generato_utc"])
+            marks=pkt.get("quotazioni_riesame")
+            observed=(instant(marks["osservato_utc"]) if book and isinstance(marks,dict) and marks.get("osservato_utc") else composed)
+            if not observed<=composed<=generated<=moment or instant(obj["preparato_utc"])!=generated:
+                raise BridgeError("Orario dossier discordante")
+            if observed>=horizon:
+                # A portfolio dossier is a pertinent observation even when
+                # its Futures marks are missing: keep the earliest and expose
+                # incomplete coverage rather than looking forward.
+                consider((observed,obj["packet_sha256"],"DOSSIER",obj,None,None))
+        elif economic_match:
+            if (data!=canonical(obj)+b"\n" or economic_match[2]!=digest(obj)
+                    or economic_match[1]!=obj.get("request_id")):
+                raise BridgeError("Originale evidenza discordante")
+            if obj.get("schema") not in (wallet.ECONOMIC_EVIDENCE_SCHEMA,wallet.FUTURES_EVIDENCE_SCHEMA):
+                raise BridgeError("Schema evidenza discordante")
+            public=obj["pubblico"]
+            wallet.economic_evidence_at_read(obj,moment,origin_snapshot_id=obj["snapshot_origine"])
+            observed=instant(public["ticker_utc"])
+            if observed>moment:raise BridgeError("Osservazione futura")
+            if observed<horizon:continue
+            if not book or not needed<=set(public["richiesti"])|set(public["valutazione_richiesta"]):
+                gaps.append({"nome":name,"motivo":"ACQUISIZIONE_MIRATA_DI_AMBITO_DIVERSO"})
+                continue
+            if futures and (obj.get("schema")!=wallet.FUTURES_EVIDENCE_SCHEMA
+                    or obj.get("snapshot_origine")!=proposal["snapshot_id"]
+                    or not contracts<=set(obj["futures"]["roster"])):
+                gaps.append({"nome":name,"motivo":"AMBITO_FUTURES_DIVERSO"})
+                continue
+            f=obj.get("futures",{})
+            consider((observed,digest(obj),"EVIDENZA",public["marks"],
+                               f.get("mercati") if futures else None,f.get("osservato_utc") if futures else None))
+        elif history_match:
+            identity=(["DOSSIER_FRESHNESS",obj["observed_at"],obj["payload_sha256"]]
+                      if obj.get("family")=="DOSSIER_FRESHNESS"
+                      else [obj["run_id"],obj["family"],obj["observed_at"],obj["payload_sha256"]])
+            if (obj.get("schema")!="KDD_HISTORY_V1" or h!=history_match[2]
+                    or obj.get("observation_id")!=history_match[1]
+                    or digest(obj["payload"])!=obj["payload_sha256"]
+                    or digest(identity)!=obj["observation_id"]):
+                raise BridgeError("Originale storico discordante")
+            stamp=instant(obj["observed_at"])
+            if not stamp<=instant(obj["received_at"])<=moment:
+                raise BridgeError("Cronologia osservazione discordante")
+            if obj["family"] not in ("market_catalog","legacy_public_and_wallet_refresh","DOSSIER_FRESHNESS"):
+                continue
+            if stamp<horizon:continue
+            if obj["state"]!="OSSERVATO":
+                gaps.append({"nome":name,"motivo":"ACQUISIZIONE_NON_OSSERVATA"})
+                continue
+            if comp.get("modello")!="BOOK_USDC":continue
+            payload=obj["payload"]
+            if obj["family"]=="legacy_public_and_wallet_refresh":
+                if payload.get("schema")!="kdd27_monitor_observation_v001":
+                    raise BridgeError("Schema osservazione monitor discordante")
+                payload=payload["snapshot"]
+            marks=payload.get("quotazioni_riesame")
+            clock=(payload.get("ticker_osservato_utc") if obj["family"]=="market_catalog"
+                   else (payload.get("orari_fonti") or {}).get("kraken_ticker_risposta_utc"))
+            if isinstance(marks,dict) and marks.get("osservato_utc"):
+                observed=instant(marks["osservato_utc"])
+                if (clock and observed!=instant(clock)) or instant(marks["rilevazione_utc"])!=stamp:
+                    raise BridgeError("Orologio ticker storico discordante")
+            else:
+                observed=instant(clock) if clock else stamp
+                marks=None
+            if not observed<=stamp:raise BridgeError("Cronologia ticker discordante")
+            if observed>=horizon:
+                consider((observed,obj["observation_id"],"STORICO",marks,None,None))
+        else:
+            raise BridgeError("Nome osservazione KDD non riconosciuto")
+    missing_files=list(missing_files)
+    if any(not isinstance(x,str) or not x for x in missing_files):
+        raise BridgeError("Lacune di inventario non valide")
+    coverage={"inventario":"ORIGINALI_FORNITI_NON_GARANZIA_DI_CONTINUITA",
+              "file_non_acquisiti":sorted(set(missing_files)),
+              "osservazioni_non_pertinenti":gaps,
+              "file_esaminati":examined,"pertinenti_dopo_orizzonte":pertinent,
+              "stato_selezione":("PROVVISORIA_FILE_NON_ACQUISITI" if missing_files else "PRIMA_TRA_LE_OSSERVAZIONI_LETTE"),
+              "continuita_monitoraggio":"NON_ATTESTATA"}
+    if not candidates:
+        return {"stato":"NESSUNA_OSSERVAZIONE_FORNITA_DOPO_ORIZZONTE","versione_sha256":digest(proposal),
+                "orizzonte_utc":comp["orizzonte_utc"],"copertura_ricerca":coverage,"esecuzione":"NON_ATTESTATA"}
+    earliest=min(c[0] for c in candidates)
+    first=[c for c in candidates if c[0]==earliest]
+    def comparable(c):
+        if comp.get("modello")=="BOOK_USDC":
+            return c[3]["packet"].get("quotazioni_riesame") if c[2]=="DOSSIER" else c[3]
+        if futures:
+            if c[2]=="DOSSIER":
+                pkt=c[3]["packet"]
+                return [pkt.get("quotazioni_riesame"),(pkt.get("futures_v001") or {}).get("mercati"),pkt["generato_utc"]]
+            return [c[3],c[4],c[5]]
+        return [c[2],c[3],c[4],c[5]]
+    if len({digest(comparable(c)) for c in first})!=1:
+        raise BridgeError("Prima osservazione fornita ambigua")
+    observed,ident,kind,payload,markets,assembled=sorted(first,key=lambda c:(c[2],c[1]))[0]
+    if kind=="DOSSIER":
+        result=prospective_review(proposal,origin,payload,now=moment,economic_evidence=economic_evidence)
+    elif futures:
+        result=review_futures_marks(proposal,comp,payload,markets,observed_utc=observed.isoformat(),
+                                    observation_id=ident,assembled=assembled,now=moment)
+    else:
+        result=review_economic_observation(proposal,comp,payload,observed_utc=observed.isoformat(),
+                                          observation_id=ident,now=moment)
+    actual=instant(result["osservato_utc"])
+    result.update(preregistrazione=("DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE"
+                   if instant(ref["conservato_utc"])<actual else "ANTERIORITA_NON_ATTESTATA"),
+                  archivio_drive=ref,selezione_fotografia=("PRIMA_TRA_LE_LETTE_NON_CONCLUSIVA" if missing_files
+                    else "PRIMA_OSSERVAZIONE_PERTINENTE_FRA_QUELLE_FORNITE"),
+                  copertura_ricerca=coverage,
+                  ritardo_orizzonte_secondi=(actual-horizon).total_seconds(),
+                  esecuzione="NON_ATTESTATA")
+    return result
 
 
 def validate_approval_record(entry, *, expected_sha=None):

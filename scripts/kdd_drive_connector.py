@@ -105,6 +105,40 @@ def _known_provenance(file: dict, folder_id: str) -> dict:
     return result
 
 
+def proposal_metadata_from_connector(point, folder_id, name, *, search=None):
+    """Reuse the connector's point metadata and positive provider filter.
+
+    The normalized Google tool may omit trashed/parents. Never assume an
+    absent field or an empty search means a verified original.
+    """
+    folder_id=_id(folder_id, minimum=6)
+    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,250}",name):
+        raise retriever.EvidenceFailure("NOME_PROPOSTA_NON_VALIDO")
+    resolved=_normalize_metadata(point)
+    if resolved.get("name")!=name:
+        raise retriever.EvidenceFailure("IDENTITA_METADATI_PUNTUALI_DISCORDE")
+    evidence=_known_provenance(resolved,folder_id)
+    if search is not None or len(evidence)<2:
+        if (not isinstance(search,dict) or search.get("query")!=_candidate_query(folder_id,name)
+                or not isinstance(search.get("results"),list)
+                or search.get("next_page_token") is not None):
+            raise retriever.EvidenceFailure("FILTRO_CANDIDATO_CONNETTORE_NON_DOCUMENTATO")
+        matches=[_normalize_metadata(row) for row in search["results"]]
+        if len(matches)!=1 or matches[0]["id"]!=resolved["id"] or matches[0].get("name")!=name:
+            raise retriever.EvidenceFailure("IDENTITA_FILTRO_CONNETTORE_DISCORDE")
+        match=matches[0]
+        _known_provenance(match,folder_id)
+        for key in ("size","mimeType","sha256Checksum","md5Checksum","createdTime","modifiedTime"):
+            previous,value=resolved.get(key),match.get(key)
+            if key=="size":previous,value=_size_value(previous),_size_value(value)
+            if previous is not None and value is not None and previous!=value:
+                raise retriever.EvidenceFailure("METADATI_PUNTUALI_DISCORDI_DA_INVENTARIO")
+        # These values are the documented predicates of the positive result.
+        resolved["parents"]=[folder_id]
+        resolved["trashed"]=False
+    return resolved
+
+
 class ConnectorCaptureReader:
     """Read two independently captured list_folder_page scans in core order."""
 
@@ -203,6 +237,349 @@ class ConnectorCaptureReader:
         return resolved, evidence
 
 
+
+# KDD-25/26/29: staged ordinary-chat calls over the existing connector.
+# The capture is disposable chat workspace, never an archive on Samsung.
+# Provider operations remain with the connected chat; this module has no
+# credentials, network or independent transport.
+class ProposalAction(Exception):
+    def __init__(self,result):
+        self.result=result
+
+
+def _proposal_action(state, **fields):
+    raise ProposalAction({"stato":state,**fields})
+
+
+def _complete_proposal_scan(reader):
+    """Reuse the connector's successful paginated folder responses."""
+    cursor=None;seen=set();tokens=set();rows=[]
+    for _ in range(retriever.MAX_LIST_PAGES):
+        page=reader.list_page(cursor,timeout=retriever.MAX_SECONDS)
+        for row in page["files"]:
+            ident=_id(row["id"])
+            if ident in seen or len(seen)>=retriever.MAX_INVENTORY_FILES:
+                raise retriever.EvidenceFailure("INVENTARIO_PROPOSTE_DUPLICATO_O_TROPPO_GRANDE")
+            seen.add(ident)
+            if not isinstance(row.get("name"),str) or not row["name"]:
+                raise retriever.EvidenceFailure("NOME_FILE_MANCANTE")
+            _known_provenance(row,reader.folder_id)
+            rows.append(row)
+        cursor=page["nextPageToken"]
+        if cursor is None:return rows
+        if not isinstance(cursor,str) or not cursor or cursor in tokens:
+            raise retriever.EvidenceFailure("PAGINAZIONE_PROPOSTE_INCOERENTE")
+        tokens.add(cursor)
+    raise retriever.EvidenceFailure("LIMITE_PAGINE_PROPOSTE")
+
+
+class ProposalFolder:
+    """One current capture, with before/after inventory and file proof.
+
+    The caller records unaltered successful list_folder_page result payloads
+    (including terminal token), get_file_metadata, exact-name positive search
+    when needed, and exact downloaded bytes. A new capture is required after
+    any write or uncertain result; no write receipt alone can complete a step.
+    """
+    def __init__(self,folder_id,capture):
+        self.id=_id(folder_id,minimum=6)
+        self.root=Path(capture)
+        self.reader=ConnectorCaptureReader(self.id,self.root)
+        self.before=self._scan("prima")
+        self.before_ids={r["id"]:r for r in self.before}
+        self._after=None
+
+    def _scan(self,phase):
+        if not (self.root/(phase+".json")).is_file():
+            _proposal_action("ACQUISIRE_INVENTARIO",folder_id=self.id,capture=str(self.root),
+                fase=phase,tool="list_folder_page",args={"url":"https://drive.google.com/drive/folders/"+self.id,"page_size":100},
+                istruzione="Seguire tutti i next_page_token, conservare le risposte; dopo ogni scrittura ricatturare entrambe le scansioni.")
+        self.reader.scan=-1 if phase=="prima" else 0
+        return _complete_proposal_scan(self.reader)
+
+    @property
+    def after(self):
+        if self._after is None:self._after=self._scan("dopo")
+        return self._after
+
+    @staticmethod
+    def _named(rows,name):
+        matches=[r for r in rows if r["name"]==name]
+        if len(matches)>1:raise retriever.EvidenceFailure("NOME_DRIVE_AMBIGUO")
+        return matches[0] if matches else None
+
+    def named(self,name):
+        before=self._named(self.before,name)
+        if before is None and self._named(self.after,name) is not None:
+            raise retriever.EvidenceFailure("INVENTARIO_PROPOSTA_MUTATO_RICATTURARE")
+        return before
+
+    def _point(self,row,n):
+        ident=row["id"];phase=("prima-prove","dopo-prove")[n]
+        path=self.root/phase/(ident+".json")
+        if not path.is_file():
+            _proposal_action("ACQUISIRE_METADATI",folder_id=self.id,file_id=ident,nome=row["name"],
+                fase=phase,capture=str(self.root),tool="get_file_metadata",
+                args={"fileId":ident,"fields":POINT_FIELDS},
+                query=_candidate_query(self.id,row["name"]))
+        self.reader.scan=n
+        point,evidence=self.reader.attest_candidate(row,timeout=retriever.MAX_SECONDS)
+        if set(evidence)!={"cartella","cestino"}:
+            raise retriever.EvidenceFailure("PROVENIENZA_PROPOSTA_NON_ATTESTATA")
+        receipt=_read_json(path,retriever.MAX_METADATA_BYTES,"PROVE_CANDIDATO_CONNETTORE_ASSENTI")
+        return proposal_metadata_from_connector(point,self.id,row["name"],search=receipt.get("search"))
+
+    def read(self,ident):
+        ident=_id(ident)
+        a=self.before_ids.get(ident)
+        if a is None or self._named(self.before,a["name"])!=a:
+            raise retriever.EvidenceFailure("FILE_NON_PRESENTE_NELLA_PRIMA_SCANSIONE")
+        first=self._point(a,0)
+        path=self.root/"blobs"/ident
+        if not path.is_file():
+            _proposal_action("ACQUISIRE_BYTE",folder_id=self.id,file_id=ident,nome=a["name"],
+                capture=str(self.root),destinazione=str(path),tool="fetch",
+                args={"url":"https://drive.google.com/file/d/"+ident+"/view","download_raw_file":True,"include_base64":False},
+                istruzione="Conservare il download integrale; ricatturare dopo.json e dopo-prove successivamente all'ultimo download.")
+        size=retriever._candidate_size(retriever._file_metadata(first),retriever.MAX_BYTES)
+        raw,_=retriever._checked_download(self.reader,retriever._file_metadata(first),size,time.monotonic()+retriever.MAX_SECONDS)
+        b=self._named(self.after,a["name"])
+        if b!=a:
+            raise retriever.EvidenceFailure("FILE_MUTATO_O_NON_PRESENTE_NELLE_DUE_SCANSIONI")
+        last=self._point(b,1)
+        if first!=last:
+            raise retriever.EvidenceFailure("METADATI_MUTATI_DURANTE_DOWNLOAD")
+        return raw,last
+
+
+class ProposalCaptureWriter:
+    """Adapter of the existing archive-first bridge to a real chat's captures.
+
+    Each invocation either proves an already completed phase or returns ONE
+    connector action with exact target, expected old digest and bytes to send.
+    After execution, the chat refreshes captures, then invokes again. This is
+    not a journal or remote write API, and does not claim compare-and-swap.
+    """
+    def __init__(self,archive_folder,return_folder,capture):
+        if archive_folder==return_folder:
+            raise retriever.EvidenceFailure("ARCHIVIO_E_RITORNO_NON_DISTINTI")
+        self.root=Path(capture)
+        self.archive=ProposalFolder(archive_folder,self.root/"archive")
+        self.return_id=_id(return_folder,minimum=6)
+        self._returned=None
+        self.last_current=None
+
+    @property
+    def returned(self):
+        if self._returned is None:
+            self._returned=ProposalFolder(self.return_id,self.root/"return")
+        return self._returned
+
+    def _upload(self,folder,name,raw,existing=None):
+        import hashlib
+        output=self.root/"output"
+        output.mkdir(mode=0o700,parents=True,exist_ok=True)
+        path=output/name
+        # Workspace files are ephemeral; no upload action is claimed.
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"wb") as stream:
+            os.fchmod(stream.fileno(),0o600)
+            stream.write(raw)
+        sha=hashlib.sha256(raw).hexdigest()
+        args={"mime_type":"application/json"}
+        if existing is None:
+            args.update(parent_folder_id=folder.id,file_name=name)
+            tool="upload_file"
+        else:
+            args.update(fileId=existing["id"])
+            tool="update_file"
+        _proposal_action("SCRITTURA_CONNETTORE_DA_ESEGUIRE",tool=tool,args=args,
+            file_locale=str(path),richiede_file_uri=True,sha256_byte=sha,dimensione_byte=len(raw),folder_id=folder.id,nome=name,
+            precedente_sha256=(hashlib.sha256(self.last_current).hexdigest() if self.last_current is not None and folder.id==self.return_id else None),
+            istruzione="Usare riferimento file effettivo, non il segnaposto. Verificare nuovamente unicità e versione corrente prima della scrittura; poi rifare le catture e rileggere i byte. Non ripetere una scrittura incerta prima del readback.")
+
+    def create_or_read_original(self,folder,name,raw):
+        assert folder==self.archive.id
+        existing=self.archive.named(name)
+        if existing is None:self._upload(self.archive,name,raw)
+        return existing["id"]
+
+    def read(self,ident):
+        return self.archive.read(ident)
+
+    def current(self,folder,name):
+        assert folder==self.returned.id
+        existing=self.returned.named(name)
+        self.last_current=None if existing is None else self.returned.read(existing["id"])[0]
+        return self.last_current
+
+    def replace_current(self,folder,name,raw):
+        assert folder==self.returned.id
+        self._upload(self.returned,name,raw,self.returned.named(name))
+
+
+def proposal_deposit_step(proposal,origin,*,archive_folder,return_folder,capture,economic_evidence=None,now=None):
+    """Return a machine-readable next action or the verified final state."""
+    from scripts import kdd_bridge_g2 as bridge
+    bridge.prepare_drive_proposal(proposal,origin,economic_evidence=economic_evidence,now=now)
+    try:
+        writer=ProposalCaptureWriter(archive_folder,return_folder,capture)
+        result=bridge.deposit_drive_proposal(writer,proposal,origin,archive_folder=archive_folder,
+                 return_folder=return_folder,economic_evidence=economic_evidence,now=now)
+        if result["stato"]=="GIA_CORRENTE":
+            result["stato"]="ORIGINALE_E_RITORNO_VERIFICATI_SU_DRIVE"
+        return result
+    except ProposalAction as step:
+        return step.result
+
+
+
+def _proposal_origin(folder, proposal):
+    """Select the bound origin, never substitute the newest dossier."""
+    import hashlib
+    from scripts import kdd_bridge_g2 as bridge, kdd_drive_index as idx
+    snap=bridge.instant(proposal["snapshot_utc"])
+    created=bridge.instant(proposal["creato_utc"])
+    originals=[]
+    for row in folder.before:
+        name=row["name"];match=idx.INDEX.fullmatch(name)
+        if match:
+            prepared=bridge.instant(idx.prepared_from_stamp(match[1]))
+            if not snap<=prepared<=created:continue
+            raw,_=folder.read(row["id"])
+            manifest=bridge.strict_json(raw)
+            idx.check_index(manifest,*match.groups())
+            if raw!=idx.canonical(manifest)+b"\n":
+                raise retriever.EvidenceFailure("INDICE_ORIGINE_NON_CANONICO")
+            if manifest["snapshot_id"]!=proposal["snapshot_id"]:continue
+            file=folder.named(manifest["dossier"])
+            if file is None:raise retriever.EvidenceFailure("DOSSIER_ORIGINE_MANCANTE")
+            data,_=folder.read(file["id"])
+            if len(data)!=manifest["dimensione_byte"] or hashlib.sha256(data).hexdigest()!=manifest["sha256_byte"]:
+                raise retriever.EvidenceFailure("BYTE_DOSSIER_ORIGINE_DISCORDANTI")
+            bundle=bridge.strict_json(data)
+            if (data!=bridge.canonical(bundle)+b"\n" or bridge.digest(bundle)!=manifest["dossier_sha256"]
+                    or bundle["packet_sha256"]!=manifest["snapshot_id"]
+                    or bridge.instant(bundle["packet"]["rilevazione_kdd_utc"])!=bridge.instant(manifest["snapshot_utc"])
+                    or bridge.instant(bundle["preparato_utc"])!=prepared):
+                raise retriever.EvidenceFailure("DOSSIER_ORIGINE_DISCORDE")
+            originals.append(bundle)
+        elif idx.LEGACY.fullmatch(name):
+            raw,_=folder.read(row["id"])
+            bundle=bridge.strict_json(raw)
+            if name!="kdd_handoff_"+bridge.digest(bundle)+".json":
+                raise retriever.EvidenceFailure("DOSSIER_LEGACY_DISCORDE")
+            if bundle.get("packet_sha256")==proposal["snapshot_id"]:
+                originals.append(bundle)
+    for row in folder.after:
+        if row["id"] in folder.before_ids:continue
+        name=row["name"];m=idx.INDEX.fullmatch(name)
+        if idx.LEGACY.fullmatch(name) or (m and snap<=bridge.instant(idx.prepared_from_stamp(m[1]))<=created):
+            raise retriever.EvidenceFailure("INVENTARIO_ORIGINE_MUTATO_RICATTURARE")
+    if not originals or len({bridge.digest(x) for x in originals})!=1:
+        raise retriever.EvidenceFailure("ORIGINE_PROPOSTA_ASSENTE_O_AMBIGUA")
+    origin=originals[0]
+    bridge.read_context(origin,now=created)
+    return origin
+
+
+def _proposal_evidence(folder,proposal):
+    from scripts import kdd_bridge_g2 as bridge, kdd_drive_index as idx
+    expected=proposal.get("evidenze_sha256")
+    if expected is None:return None
+    rows=[row for row in folder.before if (m:=idx.ECONOMIC.fullmatch(row["name"])) and m[2]==expected]
+    if len(rows)!=1:raise retriever.EvidenceFailure("EVIDENZA_ORIGINE_ASSENTE_O_AMBIGUA")
+    raw,_=folder.read(rows[0]["id"])
+    if [row for row in folder.after if (m:=idx.ECONOMIC.fullmatch(row["name"])) and m[2]==expected]!=rows:
+        raise retriever.EvidenceFailure("INVENTARIO_EVIDENZA_MUTATO_RICATTURARE")
+    obj=bridge.strict_json(raw)
+    if (bridge.digest(obj)!=expected or raw!=bridge.canonical(obj)+b"\n"
+            or obj.get("request_id")!=idx.ECONOMIC.fullmatch(rows[0]["name"])[1]):
+        raise retriever.EvidenceFailure("EVIDENZA_ORIGINE_DISCORDE")
+    return obj
+
+
+def proposal_original_step(*,archive_folder,proposal_id,capture,now=None):
+    """Read the selected archived original without changing the current slot."""
+    from scripts import kdd_bridge_g2 as bridge
+    try:
+        folder=ProposalFolder(archive_folder,Path(capture)/"archive")
+        raw,meta=folder.read(proposal_id)
+        ref=bridge.proposal_archive_reference(raw,meta,archive_folder,now=now)
+        obj=bridge.strict_json(raw)
+        return {"stato":"ORIGINALE_PROPOSTA_VERIFICATO","archivio":ref,
+                "file_locale":str(folder.root/"blobs"/proposal_id),
+                "versione_sha256":bridge.digest(obj),"snapshot_id":obj["snapshot_id"],
+                "snapshot_utc":obj["snapshot_utc"],"evidenze_sha256":obj.get("evidenze_sha256"),
+                "orizzonte_utc":obj.get("confronto_prospettico",{}).get("orizzonte_utc")}
+    except ProposalAction as step:return step.result
+
+def proposal_review_step(*,archive_folder,proposal_id,observation_folder,capture,
+                         origin=None,economic_evidence=None,now=None,allow_partial=False):
+    """Recover the chosen original, then enumerate ALL observation candidates.
+
+    Only dated dossier preparation BEFORE horizon is a safe name-only
+    exclusion. Economic and history names carry no observation clock; fetch
+    their original contents rather than inferring it from Drive modification.
+    A partial review names every not-acquired candidate; never attests global
+    first observation or continuity of monitoring.
+    """
+    from scripts import kdd_bridge_g2 as bridge, kdd_drive_index as idx
+    try:
+        archive=ProposalFolder(archive_folder,Path(capture)/"archive")
+        raw,meta=archive.read(proposal_id)
+        bridge.proposal_archive_reference(raw,meta,archive_folder,now=now)
+        proposal=bridge.strict_json(raw)
+        folder=ProposalFolder(observation_folder,Path(capture)/"observations")
+        if origin is None:origin=_proposal_origin(folder,proposal)
+        if economic_evidence is None:economic_evidence=_proposal_evidence(folder,proposal)
+        bridge.validate_proposal(proposal,origin,economic_evidence=economic_evidence,now=now)
+        comp=bridge.prospective_comparison(proposal,origin,economic_evidence=economic_evidence)
+        if comp["stato"]!="SIMULAZIONE_NON_APPROVATA":
+            return bridge.review_drive_proposal(raw,meta,archive_folder,origin,[],economic_evidence=economic_evidence,now=now)
+        # Plan from the first inventory; compare the terminal inventory only
+        # after raw downloads. Newly visible candidates are not silently omitted.
+        rows={r["id"]:r for r in folder.before}
+        missing=[];count=0
+        horizon=bridge.instant(comp["orizzonte_utc"])
+        def relevant_name(name):
+            d=idx.DOSSIER.fullmatch(name)
+            if d and bridge.instant(idx.prepared_from_stamp(d[1]))<horizon:return False
+            return bool(d or idx.LEGACY.fullmatch(name) or idx.ECONOMIC.fullmatch(name)
+                    or re.fullmatch(r"kdd_history_v001_[0-9a-f]{64}_[0-9a-f]{64}\.json",name))
+        def observations():
+            nonlocal count
+            for ident,row in sorted(rows.items()):
+                name=row["name"]
+                if not relevant_name(name):continue
+                count+=1
+                try:
+                    data,_=folder.read(ident)
+                except ProposalAction:
+                    if not allow_partial:raise
+                    missing.append(name+" ["+ident+"]")
+                except (retriever.EvidenceFailure,OSError,ValueError):
+                    if not allow_partial:raise
+                    missing.append(name+" ["+ident+"]")
+                else:
+                    yield name,data
+            for row in folder.after:
+                if row["id"] in rows or not relevant_name(row["name"]):continue
+                count+=1;missing.append(row["name"]+" ["+row["id"]+"]")
+            if missing and not allow_partial:
+                raise retriever.EvidenceFailure("INVENTARIO_OSSERVAZIONI_MUTATO_RICATTURARE")
+        result=bridge.review_drive_proposal(raw,meta,archive_folder,origin,observations(),
+                 economic_evidence=economic_evidence,now=now,missing_files=missing)
+        if "copertura_ricerca" in result:
+            result["copertura_ricerca"].update(cartella_osservazioni=observation_folder,
+                candidati_inventariati=count,
+                inventario=("CANDIDATI_VISIBILI_ESAMINATI; CONTINUITA_MONITORAGGIO_NON_ATTESTATA"
+                  if not missing else "INVENTARIO_CON_LACUNE; PRIMA_GLOBALE_NON_ATTESTATA"))
+        return result
+    except ProposalAction as step:
+        return step.result
+
+
 def plan_downloads(reader: ConnectorCaptureReader, *, needs_evidence: bool = False,
                    economic_request_id=None) -> dict:
     deadline = time.monotonic() + retriever.MAX_SECONDS
@@ -239,7 +616,51 @@ def plan_downloads(reader: ConnectorCaptureReader, *, needs_evidence: bool = Fal
     ]}
 
 
+
+def proposal_cli(argv=None):
+    from scripts import kdd_bridge_g2 as bridge
+    parser=argparse.ArgumentParser(description="KDD-25/26/29: procedura con connettore Drive esistente")
+    parser.add_argument("action",choices=("proposal-deposit","proposal-original","proposal-review"))
+    parser.add_argument("--capture",type=Path,required=True)
+    parser.add_argument("--archive-folder",required=True)
+    parser.add_argument("--return-folder")
+    parser.add_argument("--observation-folder")
+    parser.add_argument("--proposal",type=Path)
+    parser.add_argument("--proposal-id")
+    parser.add_argument("--origin",type=Path)
+    parser.add_argument("--economic-evidence",type=Path)
+    parser.add_argument("--allow-partial",action="store_true")
+    args=parser.parse_args(argv)
+    def document(path):
+        return bridge.strict_json(_read_local(path,bridge.MAX_BYTES,"DOCUMENTO_ASSENTE")) if path else None
+    try:
+        if args.action=="proposal-deposit":
+            if not args.proposal or not args.origin or not args.return_folder or args.allow_partial:
+                parser.error("deposito: --proposal --origin --return-folder obbligatori; nessun parziale")
+            result=proposal_deposit_step(document(args.proposal),document(args.origin),
+                archive_folder=args.archive_folder,return_folder=args.return_folder,
+                capture=args.capture,economic_evidence=document(args.economic_evidence))
+        elif args.action=="proposal-original":
+            if not args.proposal_id:parser.error("--proposal-id obbligatorio")
+            result=proposal_original_step(archive_folder=args.archive_folder,
+                proposal_id=args.proposal_id,capture=args.capture)
+        else:
+            if not args.proposal_id or not args.observation_folder:
+                parser.error("--proposal-id e --observation-folder obbligatori")
+            result=proposal_review_step(archive_folder=args.archive_folder,proposal_id=args.proposal_id,
+                observation_folder=args.observation_folder,capture=args.capture,
+                origin=document(args.origin),economic_evidence=document(args.economic_evidence),
+                allow_partial=args.allow_partial)
+    except (retriever.EvidenceFailure,ValueError,OSError,TypeError,KeyError,RecursionError) as exc:
+        print(json.dumps({"stato":"STOP_PROPOSTA_NON_VERIFICABILE","codice":str(exc)},ensure_ascii=False))
+        return 2
+    print(json.dumps(result,ensure_ascii=False,allow_nan=False))
+    return 0
+
 def main() -> int:
+    import sys
+    if len(sys.argv)>1 and sys.argv[1].startswith("proposal-"):
+        return proposal_cli(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("select", "plan", "validate"))
     parser.add_argument("folder_id")

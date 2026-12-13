@@ -871,17 +871,13 @@ assert bridge.PRIVATE_ROOT.is_relative_to(Path.home())
 assert kraken_readonly.AUTH.is_relative_to(Path.home())
 assert kdd27_runtime.private_root() == root / '.kdd27_private'
 assert exchange.receive_synced() is None
-# Absence of enrollment is NOT verified absence. Keep the genuine STOP,
-# then initialize ONLY this explicitly synthetic, disposable test history.
-try:
-    exchange.pending()
-except exchange.DecisionContinuityError:
-    pass
-else:
-    raise AssertionError('uninitialized history did not STOP')
-exchange.initialize_decision_continuity(
-    mode='NEW', acknowledgement='INIZIALIZZO_NUOVO_STORICO')
+# The current document no longer depends on a deliberation enrollment.
+# Verified absence of the disposable inbox must not initialize any archive.
+assert exchange.current_document() == (None, None)
 assert exchange.pending() is None
+assert not (bridge.PRIVATE_ROOT / exchange._ENROLLMENT).exists()
+assert not (bridge.PRIVATE_ROOT / exchange._WITNESSES).exists()
+assert not (bridge.PRIVATE_ROOT / bridge.ARCHIVE).exists()
 # Genuine filesystem validator against a disposable private file.
 outbox = bridge.private_directory(bridge.OUTBOX, create=True)
 p = outbox / 'isolation-probe.json'
