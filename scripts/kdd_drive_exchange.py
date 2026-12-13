@@ -1253,7 +1253,17 @@ def drive_archive_html(ref=None):
             "<p>Nome originale: "+esc(ref["nome"])+"</p>")
 
 
-def _first_review_snapshot(horizon,now):
+def _review_snapshot_clock(bundle,*,native_clock=False):
+    pkt=bundle["packet"]
+    composed=bridge.instant(pkt["rilevazione_kdd_utc"])
+    mark=pkt.get("quotazioni_riesame")
+    observed=(bridge.instant(mark["osservato_utc"]) if native_clock and isinstance(mark,dict)
+              and mark.get("osservato_utc") else composed)
+    if observed>composed:raise bridge.BridgeError("Ticker archivio futuro")
+    return observed
+
+
+def _first_review_snapshot(horizon,now,*,native_clock=False):
     """First archived market snapshot at/after the declared horizon.
     No fall-forward to a later, more favourable or better-covered observation.
     """
@@ -1266,9 +1276,10 @@ def _first_review_snapshot(horizon,now):
         if (bundle.get("schema")!=bridge.SCHEMA_BUNDLE or not isinstance(pkt,dict)
                 or bridge.digest(bundle)!=path.stem or bridge.digest(pkt)!=bundle.get("packet_sha256")):
             raise bridge.BridgeError("Archivio fotografie non verificabile")
-        observed=bridge.instant(pkt["rilevazione_kdd_utc"])
+        observed=_review_snapshot_clock(bundle,native_clock=native_clock)
+        composed=bridge.instant(pkt["rilevazione_kdd_utc"])
         generated=bridge.instant(pkt["generato_utc"])
-        if not observed<=generated<=now:
+        if not observed<=composed<=generated<=now:
             raise bridge.BridgeError("Cronologia archivio fotografie non verificabile")
         if observed<horizon:continue
         if chosen is None or observed<chosen[0]:
@@ -1352,9 +1363,14 @@ def review_archived_proposal(version,later_snapshot=None,*,now=None):
         needed={sym for row in comp["scenari"].values() for sym,p in row["posizioni_futures"].items() if Decimal(p["q"])}
         candidates=rt.review_futures_observations(horizon,moment,origin_id=proposal["snapshot_id"],contracts=needed) if moment>=horizon else []
         if len({x["sha256"] for x in candidates})>1:raise bridge.BridgeError("Prima evidenza Futures ambigua")
-        later=_first_review_snapshot(horizon,moment) if moment>=horizon else None
+        later=_first_review_snapshot(horizon,moment,native_clock=True) if moment>=horizon else None
         observed=candidates[0] if candidates else None
-        if observed is not None and (later is None or bridge.instant(observed["osservato_utc"])<=bridge.instant(later["packet"]["rilevazione_kdd_utc"])):
+        if observed is not None and later is not None and bridge.instant(observed["osservato_utc"])==_review_snapshot_clock(later,native_clock=True):
+            pkt=later["packet"]
+            if ([observed["quotazioni"],observed["mercati"],bridge.instant(observed["assembled"])]
+                    !=[pkt.get("quotazioni_riesame"),(pkt.get("futures_v001") or {}).get("mercati"),bridge.instant(pkt["generato_utc"])]):
+                raise bridge.BridgeError("Prima osservazione Futures dopo orizzonte ambigua")
+        if observed is not None and (later is None or bridge.instant(observed["osservato_utc"])<=_review_snapshot_clock(later,native_clock=True)):
             result=bridge.review_futures_marks(proposal,comp,observed["quotazioni"],observed["mercati"],
                 observed_utc=observed["osservato_utc"],observation_id=observed["observation_id"],
                 assembled=observed["assembled"],now=moment)

@@ -141,19 +141,6 @@ class DriveUIHandoffTests(unittest.TestCase):
         with mock.patch.object(drive,"read",side_effect=damaged):
             with self.assertRaises(bridge.BridgeError):deposit(c)
         self.assertEqual(drive.returned,second)
-        # Actual normalized connector shape can omit the trash predicate;
-        # positive exact provider filter supplies it, never an empty search.
-        from scripts import kdd_drive_connector as connector
-        raw,meta=drive.read(da["archivio"]["file_id"])
-        point=dict(id=meta["id"],title=meta["name"],parent_ids=meta["parents"],
-                   mime_type=meta["mimeType"],size=meta["size"],
-                   created_time=meta["createdTime"],modified_time=meta["modifiedTime"],
-                   sha256_checksum=meta["sha256Checksum"])
-        search=dict(query=connector._candidate_query("archive123",meta["name"]),
-                    results=[point])
-        self.assertEqual(connector.proposal_metadata_from_connector(point,"archive123",meta["name"],search=search),meta)
-        with self.assertRaises(connector.retriever.EvidenceFailure):
-            connector.proposal_metadata_from_connector(point,"archive123",meta["name"],search=dict(search,results=[]))
         self.assertIsNone(exchange.pending())
         # Both published before the same FolderSync cycle, only B arrives.
         (self.sync/exchange.INCOMING_NAME).write_bytes(second)
@@ -593,6 +580,35 @@ class DriveUIHandoffTests(unittest.TestCase):
             self.assertIn("Fonte osservazione",page)
             self.assertIn("RIFIUTATA",page)
             self.assertIn("non calcolabile",page)
+
+        # Actual archived worker observations serialized in the existing
+        # KDD_HISTORY_V1 format. Ordinary chat must retain the first one.
+        db=runtime.Store(monitor_root)
+        with db.connection() as c:
+            records=c.execute("SELECT observation_id,run_id,family,observed_at,received_at,sha256,payload_z,state "
+                "FROM observations WHERE family=? ORDER BY observed_at DESC",(runtime.MONITOR_JOB,)).fetchall()
+        self.assertEqual(len(records),2)
+        exports=[]
+        for ident,run,family,observed,received,sha,compressed,state in records:
+            body=runtime.encode(dict(schema="KDD_HISTORY_V1",observation_id=ident,run_id=run,
+                family=family,observed_at=observed,received_at=received,payload_sha256=sha,
+                payload=json.loads(runtime.zlib.decompress(compressed)),state=state))
+            name="kdd_history_v001_"+ident+"_"+hashlib.sha256(body).hexdigest()+".json"
+            exports.append((name,body))
+        raw=bridge.canonical(proposal)+b"\n"
+        stamp=(origin_time+dt.timedelta(minutes=1)).isoformat()
+        meta=dict(id="file-history-review",parents=["archive123"],trashed=False,
+            name=bridge.proposal_archive_name(proposal),mimeType="application/json",
+            size=str(len(raw)),sha256Checksum=hashlib.sha256(raw).hexdigest(),
+            createdTime=stamp,modifiedTime=stamp)
+        review=bridge.review_drive_proposal(raw,meta,"archive123",origin,exports,
+                  now=max(bridge.checked_now(None),horizon+dt.timedelta(days=2)))
+        self.assertEqual(review["stato"],"COPERTURA_INCOMPLETA")
+        self.assertEqual(review["ritardo_orizzonte_secondi"],0)
+        self.assertEqual(review["snapshot_successivo"],records[-1][0])
+        self.assertEqual(review["scenari"],r["scenari"])
+        self.assertEqual(review["copertura_ricerca"]["pertinenti_dopo_orizzonte"],2)
+
 
     def test_kdd25_current_proposal_first_and_one_archive_mobile(self):
         import serve

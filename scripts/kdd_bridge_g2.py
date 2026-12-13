@@ -2149,6 +2149,18 @@ def prospective_review(proposal,origin,later,*,now=None,economic_evidence=None):
             "limite":comp["limite"]+" Un riscontro isolato non dimostra utilita economica; nessun P/L effettivo."}
 
 
+def futures_comparison_label(proposal, bundle, *, economic_evidence=None):
+    """Classify the frozen comparison, independently of receipt and freshness."""
+    if proposal.get("schema")!=SCHEMA_FUTURES:
+        return None
+    view=prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
+    if view.get("modello")!="SPOT_FUTURES_V1":
+        return "Confronto Futures non calcolabile"
+    if view.get("riconciliazione") is None:
+        return "Analisi pubblica Futures condizionale · conto non attestato"
+    return "Confronto Spot/Futures riconciliato con il conto osservato all'origine · simulazione condizionale"
+
+
 def prospective_html(proposal,bundle,*,economic_evidence=None):
     esc=lambda v:html.escape(str(v),quote=True)
     view=prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
@@ -2159,6 +2171,10 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
     public_only=view.get("modello")=="SPOT_FUTURES_V1" and view.get("riconciliazione") is None
     parts=["<details class='kdd-prospective'><summary>Confronto prospettico · solo prova</summary>",
            "<p>"+("Capitale esclusivamente Spot EUR " if public_only else "Capitale comune EUR ")+esc(view["capitale_iniziale_eur"])+" · orizzonte "+esc(view["orizzonte_utc"])+"</p>"]
+    if view.get("modello")=="SPOT_FUTURES_V1":
+        parts.append("<p><strong>"+("Analisi pubblica Futures condizionale · conto non attestato; nessun patrimonio Futures totale ricostruito"
+            if public_only else "Confronto Spot/Futures riconciliato con il conto osservato all'origine · simulazione condizionale")+"</strong></p>")
+
     for name,row in view["scenari"].items():
         parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
                      +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
@@ -2378,7 +2394,10 @@ def deposit_drive_proposal(writer, proposal, bundle, *, archive_folder, return_f
     if current is not None:
         old,oldref=read_proposal_return(current,now=moment)
         if digest(old)==digest(proposal):
-            if oldref is not None:return {"stato":"GIA_CORRENTE","archivio":ref}
+            if oldref is not None:
+                if oldref!=ref:
+                    raise BridgeError("Riferimento corrente diverso dall'originale verificato")
+                return {"stato":"GIA_CORRENTE","archivio":ref}
         elif proposal_order(proposal,ref)<=proposal_order(old,oldref):
             if proposal_order(proposal,ref)==proposal_order(old,oldref):
                 raise BridgeError("Ordine dei depositi ambiguo")
@@ -2399,7 +2418,7 @@ def deposit_drive_proposal(writer, proposal, bundle, *, archive_folder, return_f
 
 
 def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
-                          economic_evidence=None, now=None):
+                          economic_evidence=None, now=None, missing_files=()):
     """Riesame a partire dall'originale scelto, con osservazioni Drive fornite.
 
     observations: list of (filename, raw bytes) of existing KDD dossiers,
@@ -2416,12 +2435,24 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
         return dict(comp,versione_sha256=digest(proposal),esecuzione="NON_ATTESTATA")
     horizon=instant(comp["orizzonte_utc"])
     candidates=[]
+    pertinent=0
+    examined=0
+    def consider(row):
+        nonlocal pertinent
+        pertinent+=1
+        if not candidates or row[0]<candidates[0][0]:
+            candidates[:]=[row]
+        elif row[0]==candidates[0][0]:
+            candidates.append(row)
+    gaps=[]
+    book=comp.get("modello") in ("BOOK_USDC","SPOT_FUTURES_V1")
     needed=set(comp.get("riferimenti_mercato",{}))
     futures=comp.get("modello")=="SPOT_FUTURES_V1"
     contracts={sym for row in comp["scenari"].values()
                for sym,position in row.get("posizioni_futures",{}).items() if Decimal(position["q"])}
     from scripts import kdd_drive_index as idx
     for name,data in observations:
+        examined+=1
         if not isinstance(name,str) or not isinstance(data,bytes):
             raise BridgeError("Originale osservazione non valido")
         obj=strict_json(data)
@@ -2434,16 +2465,21 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
             pkt=obj.get("packet",{})
             if (obj.get("schema")!=SCHEMA_BUNDLE or data!=canonical(obj)+b"\n"
                     or digest(pkt)!=obj.get("packet_sha256")
-                    or (dossier_match and dossier_match[2]!=digest(obj))
+                    or (dossier_match and (dossier_match[2]!=digest(obj)
+                        or instant(idx.prepared_from_stamp(dossier_match[1]))!=instant(obj["preparato_utc"])))
                     or (legacy_match and name!="kdd_handoff_"+digest(obj)+".json")):
                 raise BridgeError("Originale dossier discordante")
             composed=instant(pkt["rilevazione_kdd_utc"])
             generated=instant(pkt["generato_utc"])
             marks=pkt.get("quotazioni_riesame")
-            observed=(instant(marks["osservato_utc"]) if isinstance(marks,dict) and marks.get("osservato_utc") else composed)
-            if not observed<=composed<=generated<=moment:raise BridgeError("Orario dossier discordante")
+            observed=(instant(marks["osservato_utc"]) if book and isinstance(marks,dict) and marks.get("osservato_utc") else composed)
+            if not observed<=composed<=generated<=moment or instant(obj["preparato_utc"])!=generated:
+                raise BridgeError("Orario dossier discordante")
             if observed>=horizon:
-                candidates.append((observed,obj["packet_sha256"],"DOSSIER",obj,None,None))
+                # A portfolio dossier is a pertinent observation even when
+                # its Futures marks are missing: keep the earliest and expose
+                # incomplete coverage rather than looking forward.
+                consider((observed,obj["packet_sha256"],"DOSSIER",obj,None,None))
         elif economic_match:
             if (data!=canonical(obj)+b"\n" or economic_match[2]!=digest(obj)
                     or economic_match[1]!=obj.get("request_id")):
@@ -2452,41 +2488,81 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
                 raise BridgeError("Schema evidenza discordante")
             public=obj["pubblico"]
             wallet.economic_evidence_at_read(obj,moment,origin_snapshot_id=obj["snapshot_origine"])
-            if not needed<=set(public["richiesti"])|set(public["valutazione_richiesta"]):continue
-            if futures and (obj.get("schema")!=wallet.FUTURES_EVIDENCE_SCHEMA
-                    or obj.get("snapshot_origine")!=proposal["snapshot_id"]
-                    or not contracts<=set(obj["futures"]["roster"])):continue
-            if comp.get("modello") not in ("BOOK_USDC","SPOT_FUTURES_V1"):continue
             observed=instant(public["ticker_utc"])
             if observed>moment:raise BridgeError("Osservazione futura")
-            if observed>=horizon:
-                f=obj.get("futures",{})
-                candidates.append((observed,digest(obj),"EVIDENZA",public["marks"],
-                                   f.get("mercati") if futures else None,f.get("osservato_utc") if futures else None))
+            if observed<horizon:continue
+            if not book or not needed<=set(public["richiesti"])|set(public["valutazione_richiesta"]):
+                gaps.append({"nome":name,"motivo":"ACQUISIZIONE_MIRATA_DI_AMBITO_DIVERSO"})
+                continue
+            if futures and (obj.get("schema")!=wallet.FUTURES_EVIDENCE_SCHEMA
+                    or obj.get("snapshot_origine")!=proposal["snapshot_id"]
+                    or not contracts<=set(obj["futures"]["roster"])):
+                gaps.append({"nome":name,"motivo":"AMBITO_FUTURES_DIVERSO"})
+                continue
+            f=obj.get("futures",{})
+            consider((observed,digest(obj),"EVIDENZA",public["marks"],
+                               f.get("mercati") if futures else None,f.get("osservato_utc") if futures else None))
         elif history_match:
+            identity=(["DOSSIER_FRESHNESS",obj["observed_at"],obj["payload_sha256"]]
+                      if obj.get("family")=="DOSSIER_FRESHNESS"
+                      else [obj["run_id"],obj["family"],obj["observed_at"],obj["payload_sha256"]])
             if (obj.get("schema")!="KDD_HISTORY_V1" or h!=history_match[2]
                     or obj.get("observation_id")!=history_match[1]
                     or digest(obj["payload"])!=obj["payload_sha256"]
-                    or digest([obj["run_id"],obj["family"],obj["observed_at"],obj["payload_sha256"]])!=obj["observation_id"]):
+                    or digest(identity)!=obj["observation_id"]):
                 raise BridgeError("Originale storico discordante")
-            if (obj["state"]!="OSSERVATO" or obj["family"]!="market_catalog"
-                    or comp.get("modello")!="BOOK_USDC"):continue
-            payload=obj["payload"];marks=payload.get("quotazioni_riesame")
             stamp=instant(obj["observed_at"])
-            observed=instant(marks["osservato_utc"]) if isinstance(marks,dict) and marks.get("osservato_utc") else stamp
-            if not observed<=stamp<=instant(obj["received_at"])<=moment:raise BridgeError("Cronologia osservazione discordante")
+            if not stamp<=instant(obj["received_at"])<=moment:
+                raise BridgeError("Cronologia osservazione discordante")
+            if obj["family"] not in ("market_catalog","legacy_public_and_wallet_refresh","DOSSIER_FRESHNESS"):
+                continue
+            if stamp<horizon:continue
+            if obj["state"]!="OSSERVATO":
+                gaps.append({"nome":name,"motivo":"ACQUISIZIONE_NON_OSSERVATA"})
+                continue
+            if comp.get("modello")!="BOOK_USDC":continue
+            payload=obj["payload"]
+            if obj["family"]=="legacy_public_and_wallet_refresh":
+                if payload.get("schema")!="kdd27_monitor_observation_v001":
+                    raise BridgeError("Schema osservazione monitor discordante")
+                payload=payload["snapshot"]
+            marks=payload.get("quotazioni_riesame")
+            clock=(payload.get("ticker_osservato_utc") if obj["family"]=="market_catalog"
+                   else (payload.get("orari_fonti") or {}).get("kraken_ticker_risposta_utc"))
+            if isinstance(marks,dict) and marks.get("osservato_utc"):
+                observed=instant(marks["osservato_utc"])
+                if (clock and observed!=instant(clock)) or instant(marks["rilevazione_utc"])!=stamp:
+                    raise BridgeError("Orologio ticker storico discordante")
+            else:
+                observed=instant(clock) if clock else stamp
+                marks=None
+            if not observed<=stamp:raise BridgeError("Cronologia ticker discordante")
             if observed>=horizon:
-                candidates.append((observed,obj["observation_id"],"STORICO",marks,None,None))
+                consider((observed,obj["observation_id"],"STORICO",marks,None,None))
         else:
             raise BridgeError("Nome osservazione KDD non riconosciuto")
+    missing_files=list(missing_files)
+    if any(not isinstance(x,str) or not x for x in missing_files):
+        raise BridgeError("Lacune di inventario non valide")
+    coverage={"inventario":"ORIGINALI_FORNITI_NON_GARANZIA_DI_CONTINUITA",
+              "file_non_acquisiti":sorted(set(missing_files)),
+              "osservazioni_non_pertinenti":gaps,
+              "file_esaminati":examined,"pertinenti_dopo_orizzonte":pertinent,
+              "stato_selezione":("PROVVISORIA_FILE_NON_ACQUISITI" if missing_files else "PRIMA_TRA_LE_OSSERVAZIONI_LETTE"),
+              "continuita_monitoraggio":"NON_ATTESTATA"}
     if not candidates:
         return {"stato":"NESSUNA_OSSERVAZIONE_FORNITA_DOPO_ORIZZONTE","versione_sha256":digest(proposal),
-                "orizzonte_utc":comp["orizzonte_utc"],"esecuzione":"NON_ATTESTATA"}
+                "orizzonte_utc":comp["orizzonte_utc"],"copertura_ricerca":coverage,"esecuzione":"NON_ATTESTATA"}
     earliest=min(c[0] for c in candidates)
     first=[c for c in candidates if c[0]==earliest]
     def comparable(c):
         if comp.get("modello")=="BOOK_USDC":
             return c[3]["packet"].get("quotazioni_riesame") if c[2]=="DOSSIER" else c[3]
+        if futures:
+            if c[2]=="DOSSIER":
+                pkt=c[3]["packet"]
+                return [pkt.get("quotazioni_riesame"),(pkt.get("futures_v001") or {}).get("mercati"),pkt["generato_utc"]]
+            return [c[3],c[4],c[5]]
         return [c[2],c[3],c[4],c[5]]
     if len({digest(comparable(c)) for c in first})!=1:
         raise BridgeError("Prima osservazione fornita ambigua")
@@ -2502,7 +2578,9 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
     actual=instant(result["osservato_utc"])
     result.update(preregistrazione=("DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE"
                    if instant(ref["conservato_utc"])<actual else "ANTERIORITA_NON_ATTESTATA"),
-                  archivio_drive=ref,selezione_fotografia="PRIMA_OSSERVAZIONE_PERTINENTE_FRA_QUELLE_FORNITE",
+                  archivio_drive=ref,selezione_fotografia=("PRIMA_TRA_LE_LETTE_NON_CONCLUSIVA" if missing_files
+                    else "PRIMA_OSSERVAZIONE_PERTINENTE_FRA_QUELLE_FORNITE"),
+                  copertura_ricerca=coverage,
                   ritardo_orizzonte_secondi=(actual-horizon).total_seconds(),
                   esecuzione="NON_ATTESTATA")
     return result

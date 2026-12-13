@@ -274,6 +274,16 @@ def _decision_proposal_matches(proposal, bundle, positions, current_wallet_sha):
     return True
 
 
+def _original_futures_summary(exchange,proposal,bundle):
+    if proposal.get("schema")!=exchange.bridge.SCHEMA_FUTURES:return ""
+    try:
+        evidence=exchange.proposal_evidence(proposal)
+        label=exchange.bridge.futures_comparison_label(proposal,bundle,economic_evidence=evidence)
+        return "<p><strong>"+html.escape(str(label),quote=True)+" · evidenze da riesaminare</strong></p>"+exchange.bridge.prospective_html(proposal,bundle,economic_evidence=evidence)
+    except (ValueError,OSError,KeyError,TypeError):
+        return "<p>Confronto Futures non verificabile.</p>"
+
+
 def decision_home():
     """Decision-first composition of the existing KDD report and GPT archive."""
     esc = lambda value: html.escape(str(value), quote=True)
@@ -388,7 +398,8 @@ def decision_home():
                 "<p>Creata "+esc(proposal.get("creato_utc","non documentata"))+" · fotografia "+esc(proposal["snapshot_utc"])+" · "+esc(proposal_sha)+"</p>"+
                 "<p>Scenario: "+esc(proposal["scenario"])+"</p><p>Alternativa: "+esc(proposal["scenario_alternativo"])+"</p>"+
                 "<p>Posizioni della proposta: "+", ".join(esc(r["token"]) for r in proposal["posizioni"])+"</p>"+
-                "<p>Report corrente non verificabile; nessuna attualità economica attestata. <a href='/gpt'>Apri la proposta completa</a>.</p></section>")
+                "<p>Report corrente non verificabile; nessuna attualità economica attestata. <a href='/gpt'>Apri la proposta completa</a>.</p>"+
+                _original_futures_summary(exchange,proposal,proposal_bundle)+"</section>")
         else:
             blocks.append("<p>Proposta GPT: "+esc(proposal_state)+". <a href='/gpt'>Apri il ponte e l'archivio</a>.</p>")
         blocks.append(author_history)
@@ -554,17 +565,23 @@ def decision_home():
         blocks.append("<p role='status'>Proposta prospettica non attuale: saldo, mercato o ricezione da verificare.</p>")
     proposal_featured=original_document is not None
     current_article="".join(blocks[historical_start:]) if proposal_featured else ""
+    futures_label=None
     if proposal_featured:
         try:
             original_evidence=exchange.proposal_evidence(original_document)
+            futures_label=exchange.bridge.futures_comparison_label(original_document,proposal_bundle,economic_evidence=original_evidence)
             current_article+=exchange.bridge.prospective_html(original_document,proposal_bundle,economic_evidence=original_evidence)
         except (ValueError,OSError,KeyError,TypeError):
+            if original_document.get("schema")==exchange.bridge.SCHEMA_FUTURES:
+                futures_label="Confronto Futures non verificabile"
             current_article+="<p>Confronto originale non verificabile.</p>"
     historical_proposals=("" if proposal_featured else "".join(blocks[historical_start:]))+archive_html
     del blocks[historical_start:]
     if proposal_featured:
         blocks.insert(1,"<section id='kdd-featured-proposal' aria-label='Proposta di prova corrente'>"+
-            ("<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>" if proposal_current and proposal_base_recent
+            ("<p><strong>"+esc(futures_label)+(" · evidenze recenti" if proposal_current and proposal_base_recent else " · evidenze da riesaminare")+
+                " · SOLO PROVA</strong></p>" if futures_label else
+             "<p><strong>Proposta GPT attuale riconciliata · SOLO PROVA</strong></p>" if proposal_current and proposal_base_recent
              else "<p><strong>Proposta corrente · evidenze da riesaminare · SOLO PROVA</strong></p>")+
             current_article+"</section>")
 

@@ -1095,6 +1095,126 @@ class EconomicCircuitTests(unittest.TestCase):
         self.sync=self.fixture.sync
         self._persist_bundle=self.fixture._persist_bundle
 
+    def test_kdd252629_ordinary_chat_connector_capture_deposit_and_review(self):
+        """Actual chat adapter, genuine original bridge; provider captures synthetic."""
+        from pathlib import Path
+        from scripts import kdd_bridge_g2 as bridge
+        from scripts import test_kdd_bridge_g2 as fixtures
+        moment=fixtures.T
+        origin=self.fixture._prospective_fixture(moment)
+        a=self.fixture._prospective_proposal(origin,moment)
+        a["proposta_id"]="CHAT-DATED-A"
+        b=self.fixture._prospective_proposal(origin,moment+dt.timedelta(seconds=1))
+        b["proposta_id"]="CHAT-DATED-B"
+        archive_id,return_id,obs_id="archive123","return123","observations123"
+        capture=self.original.home/"chat-proposal-capture"
+        when=moment+dt.timedelta(seconds=10)
+        def meta(name,ident,data,folder,stamp=when):
+            return {**file_metadata(name,ident,data,stamp),"parents":[folder]}
+        def capture_folder(kind,folder,rows,*,after=None):
+            path=capture/kind
+            for sub in ("blobs","prima-prove","dopo-prove"):
+                (path/sub).mkdir(parents=True,exist_ok=True)
+            for phase,files in (("prima",rows),("dopo",rows if after is None else after)):
+                listing=[]
+                for metadata,data in files:
+                    point=dict(metadata);point.pop("trashed",None)
+                    listing.append(point)
+                    receipt={"metadata":point,
+                       "search":{"query":connector._candidate_query(folder,point["name"]),
+                                 "results":[point],"next_page_token":None}}
+                    (path/(phase+"-prove")/(point["id"]+".json")).write_bytes(r.canonical(receipt))
+                    (path/"blobs"/point["id"]).write_bytes(data)
+                scan={"folder_id":folder,"pages":[
+                    {"requested_page_token":None,"response":{"files":[],"next_page_token":"opaque"}},
+                    {"requested_page_token":"opaque","response":{"files":listing,"next_page_token":None}}]}
+                (path/(phase+".json")).write_bytes(r.canonical(scan))
+        def step(p):
+            return connector.proposal_deposit_step(p,origin,archive_folder=archive_id,
+                return_folder=return_id,capture=capture,now=when)
+        def emitted(result):
+            raw=Path(result["file_locale"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),result["sha256_byte"])
+            self.assertTrue(result["richiede_file_uri"])
+            self.assertNotIn("file_uri",result["args"])
+            return raw
+        self.assertEqual(step(a)["stato"],"ACQUISIRE_INVENTARIO")
+        capture_folder("archive",archive_id,[])
+        x=step(a)
+        self.assertEqual((x["tool"],x["args"]["parent_folder_id"]),("upload_file",archive_id))
+        raw_a=emitted(x);meta_a=meta(x["nome"],"archive-file-a",raw_a,archive_id)
+        # Re-read provider data, only then plan creation of current.
+        capture_folder("archive",archive_id,[(meta_a,raw_a)])
+        self.assertEqual(step(a)["stato"],"ACQUISIRE_INVENTARIO")
+        capture_folder("return",return_id,[])
+        x=step(a)
+        self.assertEqual((x["tool"],x["args"]["file_name"]),("upload_file",bridge.PROPOSAL_RETURN_NAME))
+        ret_a=emitted(x)
+        self.assertEqual(bridge.read_proposal_return(ret_a,now=when)[0],a)
+        ret_meta=meta(x["nome"],"fixed-return-id",ret_a,return_id)
+        capture_folder("return",return_id,[(ret_meta,ret_a)])
+        self.assertEqual(step(a)["stato"],"ORIGINALE_E_RITORNO_VERIFICATI_SU_DRIVE")
+        x=step(b)
+        self.assertEqual((x["tool"],x["folder_id"]),("upload_file",archive_id))
+        raw_b=emitted(x);meta_b=meta(x["nome"],"archive-file-b",raw_b,archive_id)
+        originals=[(meta_a,raw_a),(meta_b,raw_b)]
+        capture_folder("archive",archive_id,originals)
+        x=step(b)
+        self.assertEqual((x["tool"],x["args"]["fileId"]),("update_file","fixed-return-id"))
+        self.assertEqual(x["precedente_sha256"],hashlib.sha256(ret_a).hexdigest())
+        ret_b=emitted(x)
+        capture_folder("return",return_id,[(meta(x["nome"],"fixed-return-id",ret_b,return_id),ret_b)])
+        self.assertEqual(step(b)["stato"],"ORIGINALE_E_RITORNO_VERIFICATI_SU_DRIVE")
+        self.assertEqual(step(a)["stato"],"ARCHIVIATA_NON_CORRENTE")
+        # No return update on ambiguity or a damaged read-back.
+        capture_folder("archive",archive_id,originals+[(dict(meta_b,id="duplicate-b"),raw_b)])
+        with self.assertRaises(r.EvidenceFailure):step(b)
+        capture_folder("archive",archive_id,[(meta_a,raw_a),(meta_b,raw_b+b" ")])
+        with self.assertRaises(r.EvidenceFailure):step(b)
+        capture_folder("archive",archive_id,originals)
+        # Same normalized metadata predicate evidence retained from prior PR107.
+        point=dict(id=meta_a["id"],title=meta_a["name"],parent_ids=meta_a["parents"],
+                   mime_type=meta_a["mimeType"],size=meta_a["size"],
+                   created_time=meta_a["createdTime"],modified_time=meta_a["modifiedTime"],
+                   sha256_checksum=meta_a["sha256Checksum"])
+        search=dict(query=connector._candidate_query(archive_id,meta_a["name"]),results=[point])
+        self.assertEqual(connector.proposal_metadata_from_connector(point,archive_id,meta_a["name"],search=search),
+            {k:v for k,v in meta_a.items() if k!="md5Checksum"})
+        with self.assertRaises(r.EvidenceFailure):
+            connector.proposal_metadata_from_connector(point,archive_id,meta_a["name"],search=dict(search,results=[]))
+        # Recover selected A, not the current B; bind origin via authentic index.
+        when=moment+dt.timedelta(days=2)
+        original=connector.proposal_original_step(archive_folder=archive_id,
+                    proposal_id=meta_a["id"],capture=capture,now=when)
+        self.assertEqual(original["snapshot_id"],origin["packet_sha256"])
+        self.assertEqual(original["versione_sha256"],bridge.digest(a))
+        early=self.fixture._prospective_fixture(moment+dt.timedelta(days=1,minutes=1),missing=("ADA",))
+        late=self.fixture._prospective_fixture(moment+dt.timedelta(days=1,minutes=2))
+        observations=[]
+        for packet,prefix in ((origin,"origin"),(late,"later"),(early,"earlier")):
+            files,blobs=publication_files(packet,prefix)
+            observations.extend((dict(m,parents=[obs_id]),blobs[m["id"]]) for m in files)
+        capture_folder("observations",obs_id,observations)
+        def review(partial=False):
+            return connector.proposal_review_step(archive_folder=archive_id,
+                proposal_id=meta_a["id"],observation_folder=obs_id,capture=capture,
+                now=when,allow_partial=partial)
+        result=review()
+        self.assertEqual(result["snapshot_successivo"],early["packet_sha256"])
+        self.assertEqual(result["stato"],"COPERTURA_INCOMPLETA")
+        self.assertIn("ADA",result["asset_non_comparabili"])
+        self.assertEqual(result["copertura_ricerca"]["pertinenti_dopo_orizzonte"],2)
+        self.assertEqual(result["copertura_ricerca"]["file_non_acquisiti"],[])
+        self.assertEqual(result["preregistrazione"],"DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE")
+        (capture/"observations"/"blobs"/"earlier").unlink()
+        self.assertEqual(review()["stato"],"ACQUISIRE_BYTE")
+        provisional=review(True)
+        self.assertEqual(provisional["snapshot_successivo"],late["packet_sha256"])
+        self.assertEqual(provisional["selezione_fotografia"],"PRIMA_TRA_LE_LETTE_NON_CONCLUSIVA")
+        self.assertEqual(provisional["copertura_ricerca"]["stato_selezione"],"PROVVISORIA_FILE_NON_ACQUISITI")
+        self.assertTrue(any("earlier" in x for x in provisional["copertura_ricerca"]["file_non_acquisiti"]))
+        self.assertEqual(provisional["esecuzione"],"NON_ATTESTATA")
+
     def test_kdd12_explicit_fee_queue_export_replay(self):
         import contextlib
         from decimal import Decimal
@@ -1340,6 +1460,29 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertIsNone(pr["equity_margine_usd"])
             self.assertEqual(Decimal(pr["im_teorico_lordo_usd"]),20)
             bridge.require_current_evidence(pp,origin,pe)
+            import serve
+            from types import SimpleNamespace
+            class ClockDateTime(dt.datetime):
+                @classmethod
+                def now(cls,tz=None):
+                    return now[0] if tz is not None else now[0].replace(tzinfo=None)
+            local_dt=SimpleNamespace(datetime=ClockDateTime,timezone=dt.timezone,timedelta=dt.timedelta)
+            for proposed,expected,forbidden in (
+                (pp,"Analisi pubblica Futures condizionale","Confronto Spot/Futures riconciliato con il conto"),
+                (p,"Confronto Spot/Futures riconciliato con il conto osservato all'origine","Analisi pubblica Futures condizionale")):
+                with mock.patch.object(ex,"current_document",return_value=((proposed,origin),None)), \
+                     mock.patch.object(serve,"dt",local_dt), \
+                     mock.patch.object(serve.desk,"DIR",self.original.fixture.root):
+                    for page in (serve.decision_home(),ex.render_page("TOKEN")):
+                        self.assertIn(expected,page)
+                        self.assertNotIn(forbidden,page)
+                    if proposed is pp:
+                        self.assertNotIn("Proposta GPT attuale riconciliata",serve.decision_home())
+                with mock.patch.object(ex,"current_document",return_value=((proposed,origin),None)), \
+                     mock.patch.object(serve.desk,"DIR",self.original.home/"absent-report"):
+                    page=serve.decision_home()
+                    self.assertIn(expected,page)
+                    self.assertNotIn(forbidden,page)
             # Authorized read and no transfer, in the real queue, no trial.
             local=rt.Store(self.original.home/"local-only")
             lid=local.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD"],wallet_mode="SEPARATO",futures_private=True)["request_id"]
