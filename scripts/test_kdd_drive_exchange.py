@@ -205,6 +205,67 @@ class DriveUIHandoffTests(unittest.TestCase):
         result=bridge.review_drive_proposal(raw,tampered,"archive123",origin,[named(later)],now=moment+dt.timedelta(days=2))
         self.assertEqual(result["preregistrazione"],"ANTERIORITA_NON_ATTESTATA")
 
+    def test_kdd25_consultation_reuses_current_and_defers_local_history(self):
+        import serve, threading, http.client
+        from http.server import ThreadingHTTPServer
+        moment=fixtures.T
+        origin=self._prospective_fixture(moment)
+        self._persist_bundle(origin)
+        a=self._prospective_proposal(origin,moment)
+        a["proposta_id"]="CONSULTATION-A"
+        b=self._prospective_proposal(origin,moment+dt.timedelta(seconds=1))
+        b["proposta_id"]="CONSULTATION-B"
+        b["scenario"]="Secondo documento corrente"
+        sha_a=exchange.receive(bridge.canonical(a))
+        raw_b=self._delivery(b)
+        sha_b=exchange.receive(raw_b)
+        (self.sync/exchange.INCOMING_NAME).write_bytes(raw_b)
+        server=ThreadingHTTPServer(("127.0.0.1",0),serve.Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,3)
+        self.addCleanup(server.shutdown)
+        def get(path):
+            conn=http.client.HTTPConnection("127.0.0.1",server.server_port,timeout=10)
+            try:
+                conn.request("GET",path,headers={"Host":"127.0.0.1:8765"})
+                response=conn.getresponse()
+                self.assertEqual(response.status,200)
+                return response.read().decode()
+            finally:conn.close()
+        with mock.patch.object(serve.desk,"DIR",self.original.fixture.root):
+            expected=bridge.prospective_html(b,origin)
+            for _ in range(2):
+                with mock.patch.object(exchange,"_find_origins",wraps=exchange._find_origins) as reads, \
+                     mock.patch.object(bridge,"validate_proposal",wraps=bridge.validate_proposal) as validations, \
+                     mock.patch.object(bridge,"prospective_comparison",wraps=bridge.prospective_comparison) as comparisons, \
+                     mock.patch.object(exchange,"proposal_history",wraps=exchange.proposal_history) as history:
+                    page=get("/gpt")
+                    self.assertIn(sha_b,page)
+                    self.assertIn(expected,page)
+                    self.assertNotIn(sha_a,page)
+                    self.assertIn("/gpt?storico=1",page)
+                    self.assertEqual(reads.call_count,1)
+                    self.assertEqual(validations.call_count,1)
+                    self.assertEqual(comparisons.call_count,1)
+                    history.assert_not_called()
+            history=get("/gpt?storico=1")
+            self.assertIn(sha_a,history)
+            self.assertIn(sha_b,history)
+            self.assertIn(expected,history)
+            # A new request must revalidate the actual persisted origin.
+            source=bridge.private_directory(bridge.OUTBOX)/(bridge.digest(origin)+".json")
+            original=source.read_bytes()
+            try:
+                source.write_bytes(b'{"broken":')
+                page=get("/gpt")
+                self.assertIn("STOP PERSISTENZA PRIVATA",page)
+                self.assertNotIn("Secondo documento corrente",page)
+            finally:source.write_bytes(original)
+            self.assertIn(sha_b,get("/gpt"))
+        self.assertEqual(exchange.proposal_history(),{sha_a:a})
+        self.assertIsNone(exchange._CONSULTATION.get())
+
     def test_historical_dynamic_identity_does_not_block_synced_successor(self):
         import kdd_economics as econ
         import kdd_network_defi as network

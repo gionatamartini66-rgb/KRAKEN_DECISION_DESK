@@ -4,6 +4,8 @@ No remote API, Kraken order, automatic approval, or background synchronization.
 from __future__ import annotations
 import argparse
 import contextlib
+from contextvars import ContextVar
+from functools import wraps
 import hashlib
 import html
 import json
@@ -22,6 +24,43 @@ EXCHANGE_ROOT = Path("/storage/emulated/0/KDD_TEST_SAMSUNG")
 INCOMING_NAME = "proposta_portafoglio.json"
 _PENDING_EXPORT = "in-corso.json"
 _DECISION_LOCK = threading.RLock()  # coordinates threads; flock coordinates processes
+
+
+# Reuse successful calculations only during one Chrome page composition.
+# Each access still reads the actual current file; no persistent cache.
+_CONSULTATION = ContextVar("kdd_proposal_consultation", default=None)
+
+
+def consultation(func):
+    @wraps(func)
+    def page(*args, **kwargs):
+        token=_CONSULTATION.set({})
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _CONSULTATION.reset(token)
+    return page
+
+
+def consultation_views(proposal,bundle):
+    scope=_CONSULTATION.get()
+    if scope is not None:
+        for (document,origin),views in scope.values():
+            if document is proposal and origin is bundle:
+                return views
+    return None
+
+
+def consultation_comparison(proposal,bundle,*,economic_evidence=None):
+    views=consultation_views(proposal,bundle)
+    if views is not None:
+        return views["comparison"]
+    return bridge.prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
+
+
+def consultation_comparison_html(proposal,bundle,*,economic_evidence=None):
+    return bridge.prospective_html_from_comparison(
+        consultation_comparison(proposal,bundle,economic_evidence=economic_evidence))
 
 
 class ExportGateRejected(bridge.BridgeError):
@@ -611,12 +650,18 @@ def prepare_export(*, require_recent=False, precommit=None):
 
 
 
-def _find_origins(snapshots):
+def _find_origins(snapshots, *, current_lookup=False):
     """One bounded scan for requested snapshots; verify each original exactly once."""
     if any(not isinstance(s, str) or not bridge.HEX.fullmatch(s) for s in snapshots):
         raise ProposalValidationError("Identita della fotografia non valida")
     if not snapshots:
         return {}
+    # A canonical persisted original necessarily contains the ASCII digest.
+    # In a current consultation, decode only possible matches; leave other
+    # historical originals to their ordinary archive readers. Every possible
+    # match still goes through strict parsing, canonical identity and the
+    # existing ambiguity check; file reads remain unchanged.
+    needles=tuple(x.encode("ascii") for x in snapshots) if current_lookup else ()
     try:
         outgoing = bridge.private_directory(bridge.OUTBOX)
         matches = {}
@@ -625,7 +670,10 @@ def _find_origins(snapshots):
                 continue
             if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
                 continue
-            bundle = bridge.strict_json(bridge.read_regular(path, expected_parent=outgoing))
+            raw=bridge.read_regular(path, expected_parent=outgoing)
+            if needles and not any(needle in raw for needle in needles):
+                continue
+            bundle = bridge.strict_json(raw)
             snapshot = bundle.get("packet_sha256")
             if isinstance(snapshot, str) and snapshot in snapshots:
                 bridge.verify_local_origin(bundle)
@@ -770,10 +818,15 @@ def find_origin(proposal):
     snapshot = proposal.get("snapshot_id") if isinstance(proposal, dict) else None
     if not isinstance(snapshot, str) or not bridge.HEX.fullmatch(snapshot):
         raise ProposalValidationError("Identita della fotografia non valida")
+    if _CONSULTATION.get() is not None:
+        return _find_origins({snapshot}, current_lookup=True)[snapshot]
     return _find_origins({snapshot})[snapshot]
 
 
 def validate_raw(raw, *, require_current=False):
+    scope=_CONSULTATION.get() if not require_current else None
+    if scope is not None and raw in scope:
+        return scope[raw][0]
     try:
         proposal, _ = bridge.read_proposal_return(raw)
     except bridge.BridgeError as exc:
@@ -781,12 +834,19 @@ def validate_raw(raw, *, require_current=False):
     bundle = find_origin(proposal)
     try:
         evidence=proposal_evidence(proposal)
-        bridge.validate_proposal(proposal,bundle,economic_evidence=evidence)
+        views={} if scope is not None else None
+        if views is None:
+            bridge.validate_proposal(proposal,bundle,economic_evidence=evidence)
+        else:
+            bridge.validate_proposal(proposal,bundle,economic_evidence=evidence,consultation_views=views)
         if require_current:
             bridge.require_current_evidence(proposal,bundle,evidence)
     except bridge.BridgeError as exc:
         raise ProposalValidationError("STOP VALIDAZIONE: proposta incompatibile") from exc
-    return proposal, bundle
+    item=(proposal,bundle)
+    if scope is not None:
+        scope[raw]=(item,views)
+    return item
 
 
 
@@ -1743,7 +1803,8 @@ def record_decision(raw):
             if stage is not None:
                 stage.unlink(missing_ok=True)
 
-def render_page(token):
+@consultation
+def render_page(token, *, include_history=True):
     esc = lambda s: html.escape(str(s), quote=True)
     sync_error = private_sync_error = validation_error = None
     try:
@@ -1764,8 +1825,12 @@ def render_page(token):
         error=None
     except (bridge.BridgeError,OSError) as exc:
         item,error=None,str(exc)
-    try:document_history=proposal_history()
-    except (bridge.BridgeError,OSError):pass
+    # The dated Drive return needs no local archive reconstruction to be
+    # consulted. Keep the existing detailed history on explicit navigation.
+    history_deferred=ref is not None and not include_history
+    if not history_deferred:
+        try:document_history=proposal_history()
+        except (bridge.BridgeError,OSError):pass
     if error:
         preview = "<p class='warn'>STOP: " + esc(error) + "</p>"
     elif item is None:
@@ -1780,7 +1845,8 @@ def render_page(token):
     else:
         proposal, bundle = item
         evidence=proposal_evidence(proposal)
-        state = bridge.read_context(bundle,economic_evidence=evidence)
+        views=consultation_views(proposal,bundle)
+        state=views["context"] if views is not None else bridge.read_context(bundle,economic_evidence=evidence)
         sha = bridge.digest(proposal)
         economic_current=True
         if evidence is not None:
@@ -1801,7 +1867,9 @@ def render_page(token):
         if chart_links:review_link+="<p>Grafici delle evidenze originali: "+" · ".join(dict.fromkeys(chart_links))+"</p>"
         economic_notice=""
         if evidence is not None:
-            v=state["evidenze_mirate_alla_lettura"]
+            v=({"saldo_utc":evidence["saldo"]["osservato_utc"],
+                "ticker_utc":evidence["pubblico"]["ticker_utc"]}
+                if views is not None else state["evidenze_mirate_alla_lettura"])
             evidence_origin=proposal["snapshot_id"]
             evidence_tokens=" ".join(evidence["pubblico"]["richiesti"])
             economic_notice=("<p>Evidenze economiche · saldo "+esc(v["saldo_utc"])+" · ticker "+
@@ -1821,7 +1889,7 @@ def render_page(token):
                    "</p><p>Alternativa: " + esc(proposal["scenario_alternativo"]) +
                    "</p><p>Rischi comuni: " + esc(proposal["rischi_comuni"]) +
                    "</p><p>Liquidità: " + esc(proposal["liquidita"]) +
-                   "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + bridge.prospective_html(proposal,bundle,economic_evidence=evidence) + review_link + rows +
+                   "</p><p>Riesame: " + esc(proposal["revisione"]) + "</p>" + consultation_comparison_html(proposal,bundle,economic_evidence=evidence) + review_link + rows +
                    "<p>La proposta è un contributo alla discussione, non un ordine o una decisione da registrare.</p>")
     if sync_error:
         preview = ("<p class='warn'>STOP FolderSync legacy: "
@@ -1862,9 +1930,11 @@ def render_page(token):
             "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"+
             esc(json.dumps(original,ensure_ascii=False,indent=2))+"</pre></details>")
     archive=drive_archive_html(ref)+("<details><summary>Originali ed eventi locali preesistenti (sola consultazione)</summary>"+
-        ("".join(historical_documents) or "<p>Nessun originale storico locale.</p>")+
+        ("<p><a href='/gpt?storico=1'>Consulta originali storici locali (ricomposizione su richiesta)</a></p>"
+         if history_deferred else "")+
+        ("".join(historical_documents) or ("" if history_deferred else "<p>Nessun originale storico locale.</p>"))+
         "<p>Dichiarazioni storiche, non prova di operazioni.</p>"+history+"</details>")
-    if document_history is None:archive+="<p>Archivio locale preesistente non verificabile.</p>"
+    if document_history is None and not history_deferred:archive+="<p>Archivio locale preesistente non verificabile.</p>"
     script = """<script>
 const KDD_TOKEN=__TOKEN__;
 async function kddSend(path,body,kind){
