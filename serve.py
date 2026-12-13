@@ -278,13 +278,20 @@ def _original_futures_summary(exchange,proposal,bundle):
     if proposal.get("schema")!=exchange.bridge.SCHEMA_FUTURES:return ""
     try:
         evidence=exchange.proposal_evidence(proposal)
-        label=exchange.bridge.futures_comparison_label(proposal,bundle,economic_evidence=evidence)
-        return "<p><strong>"+html.escape(str(label),quote=True)+" · evidenze da riesaminare</strong></p>"+exchange.bridge.prospective_html(proposal,bundle,economic_evidence=evidence)
+        comparison=exchange.consultation_comparison(proposal,bundle,economic_evidence=evidence)
+        label=exchange.bridge.futures_label_from_comparison(comparison)
+        return "<p><strong>"+html.escape(str(label),quote=True)+" · evidenze da riesaminare</strong></p>"+exchange.bridge.prospective_html_from_comparison(comparison)
     except (ValueError,OSError,KeyError,TypeError):
         return "<p>Confronto Futures non verificabile.</p>"
 
 
 def decision_home():
+    """Decision-first composition, sharing checks only for this page."""
+    from scripts import kdd_drive_exchange as exchange
+    return exchange.consultation(_decision_home)()
+
+
+def _decision_home():
     """Decision-first composition of the existing KDD report and GPT archive."""
     esc = lambda value: html.escape(str(value), quote=True)
     now = dt.datetime.now(dt.timezone.utc)
@@ -569,8 +576,10 @@ def decision_home():
     if proposal_featured:
         try:
             original_evidence=exchange.proposal_evidence(original_document)
-            futures_label=exchange.bridge.futures_comparison_label(original_document,proposal_bundle,economic_evidence=original_evidence)
-            current_article+=exchange.bridge.prospective_html(original_document,proposal_bundle,economic_evidence=original_evidence)
+            comparison=exchange.consultation_comparison(original_document,proposal_bundle,economic_evidence=original_evidence)
+            if original_document.get("schema")==exchange.bridge.SCHEMA_FUTURES:
+                futures_label=exchange.bridge.futures_label_from_comparison(comparison)
+            current_article+=exchange.bridge.prospective_html_from_comparison(comparison)
         except (ValueError,OSError,KeyError,TypeError):
             if original_document.get("schema")==exchange.bridge.SCHEMA_FUTURES:
                 futures_label="Confronto Futures non verificabile"
@@ -1602,9 +1611,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_html(503,"<h1>Riesame non verificabile</h1><p><a href='/gpt'>Torna all'archivio</a></p>")
             return
         if url.path == "/gpt":
+            query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
+            if query not in ({},{"storico":["1"]}):
+                self.send_html(400,"<h1>Parametri proposta non validi</h1>")
+                return
             try:
                 from scripts import kdd_drive_exchange as exchange
-                self.send_html(200, exchange.render_page(TOKEN))
+                self.send_html(200, exchange.render_page(TOKEN,include_history=bool(query)))
             except Exception:
                 self.send_html(503, "<h1>Ponte Drive non disponibile</h1>"
                                    "<p>Il KDD Spot resta accessibile.</p>")

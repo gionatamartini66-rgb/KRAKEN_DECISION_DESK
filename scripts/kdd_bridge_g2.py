@@ -2154,6 +2154,11 @@ def futures_comparison_label(proposal, bundle, *, economic_evidence=None):
     if proposal.get("schema")!=SCHEMA_FUTURES:
         return None
     view=prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
+    return futures_label_from_comparison(view)
+
+
+def futures_label_from_comparison(view):
+    """Render the classification of an already calculated comparison."""
     if view.get("modello")!="SPOT_FUTURES_V1":
         return "Confronto Futures non calcolabile"
     if view.get("riconciliazione") is None:
@@ -2162,8 +2167,13 @@ def futures_comparison_label(proposal, bundle, *, economic_evidence=None):
 
 
 def prospective_html(proposal,bundle,*,economic_evidence=None):
+    return prospective_html_from_comparison(
+        prospective_comparison(proposal,bundle,economic_evidence=economic_evidence))
+
+
+def prospective_html_from_comparison(view):
+    """Present a computed comparison without repeating its reconstruction."""
     esc=lambda v:html.escape(str(v),quote=True)
-    view=prospective_comparison(proposal,bundle,economic_evidence=economic_evidence)
     if view["stato"]=="NON_PREDEFINITO_SCHEMA_STORICO":
         return "<p>Confronto quantitativo prospettico non predefinito nella versione storica.</p>"
     if view["stato"]=="NON_CALCOLABILE":
@@ -2211,7 +2221,7 @@ def prospective_html(proposal,bundle,*,economic_evidence=None):
     return "".join(parts)
 
 
-def validate_proposal(proposal, bundle, *, now=None, economic_evidence=None):
+def validate_proposal(proposal, bundle, *, now=None, economic_evidence=None, consultation_views=None):
     """Validate immutable proposals; historical comparison uses creation time.
 
     v001 has no frozen comparison, v002 has a frozen dossier comparison,
@@ -2262,10 +2272,15 @@ def validate_proposal(proposal, bundle, *, now=None, economic_evidence=None):
     parent = proposal.get("sostituisce_sha256")
     if parent is not None and (not isinstance(parent, str) or not HEX.fullmatch(parent)):
         raise BridgeError("Riferimento revisione non valido")
+    comparison={"stato":"NON_PREDEFINITO_SCHEMA_STORICO"}
     if proposal["schema"] in PROSPECTIVE_SCHEMAS:
         # Validate at creation, not the current read, so historical proposals
         # remain readable without pretending their data are current.
-        prospective_comparison(proposal,bundle,context=read_context(bundle,now=created),economic_evidence=economic_evidence)
+        comparison=prospective_comparison(proposal,bundle,context=read_context(bundle,now=created),economic_evidence=economic_evidence)
+    if consultation_views is not None:
+        # Output only: publish the existing calculations after all checks.
+        # This is not a way to pass a prevalidated input to the validator.
+        consultation_views.update(context=context,comparison=comparison)
     return proposal
 
 
