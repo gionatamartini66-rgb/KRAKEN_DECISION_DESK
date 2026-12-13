@@ -277,14 +277,15 @@ class ProposalFolder:
     """One current capture, with before/after inventory and file proof.
 
     The caller records unaltered successful list_folder_page result payloads
-    (including terminal token), get_file_metadata, exact-name positive search
-    when needed, and exact downloaded bytes. A new capture is required after
+    (including terminal token), get_file_metadata, the existing KDD-24
+    folder-predicate control when needed, and exact downloaded bytes. A new capture is required after
     any write or uncertain result; no write receipt alone can complete a step.
     """
     def __init__(self,folder_id,capture):
         self.id=_id(folder_id,minimum=6)
         self.root=Path(capture)
         self.reader=ConnectorCaptureReader(self.id,self.root)
+        self._proof_readers={}
         self.before=self._scan("prima")
         self.before_ids={r["id"]:r for r in self.before}
         self._after=None
@@ -294,7 +295,18 @@ class ProposalFolder:
             _proposal_action("ACQUISIRE_INVENTARIO",folder_id=self.id,capture=str(self.root),
                 fase=phase,tool="list_folder_page",args={"url":"https://drive.google.com/drive/folders/"+self.id,"page_size":100},
                 istruzione="Seguire tutti i next_page_token, conservare le risposte; dopo ogni scrittura ricatturare entrambe le scansioni.")
-        self.reader.scan=-1 if phase=="prima" else 0
+        n=0 if phase=="prima" else 1
+        control=self.root/"controllo-predicato.json"
+        if control.exists() or control.is_symlink():
+            # Reuse the already acquired KDD-24 verifier unchanged.
+            # Separate instances retain membership in each independent scan.
+            from kdd24_folder_proof import FolderProofReader
+            reader=FolderProofReader(self.id,self.root)
+            reader.scan=n-1
+            rows=_complete_proposal_scan(reader)
+            self._proof_readers[n]=reader
+            return rows
+        self.reader.scan=n-1
         return _complete_proposal_scan(self.reader)
 
     @property
@@ -321,12 +333,45 @@ class ProposalFolder:
             _proposal_action("ACQUISIRE_METADATI",folder_id=self.id,file_id=ident,nome=row["name"],
                 fase=phase,capture=str(self.root),tool="get_file_metadata",
                 args={"fileId":ident,"fields":POINT_FIELDS},
-                query=_candidate_query(self.id,row["name"]))
+                query=None if n in self._proof_readers else _candidate_query(self.id,row["name"]),
+                istruzione=("Conservare i metadati puntuali originali; il predicato della cartella è già verificato."
+                    if n in self._proof_readers else "Se manca trashed, usare il controllo KDD-24 della cartella; la ricerca esatta non è obbligatoria."))
+        receipt=_read_json(path,retriever.MAX_METADATA_BYTES,"PROVE_CANDIDATO_CONNETTORE_ASSENTI")
+        if n in self._proof_readers:
+            point,evidence=self._proof_readers[n].attest_candidate(row,timeout=retriever.MAX_SECONDS)
+            if set(evidence)!={"cartella","cestino"}:
+                raise retriever.EvidenceFailure("PROVENIENZA_PROPOSTA_NON_ATTESTATA")
+            # Normalize only the attested predicates, never the raw capture.
+            # An empty exact-name search contributes no evidence. A positive
+            # search, if supplied, must still be consistent.
+            point=dict(point,parents=[self.id],trashed=False)
+            search=receipt.get("search")
+            if search is not None:
+                if (not isinstance(search,dict) or search.get("query")!=_candidate_query(self.id,row["name"])
+                        or not isinstance(search.get("results"),list) or search.get("next_page_token") is not None):
+                    raise retriever.EvidenceFailure("FILTRO_CANDIDATO_CONNETTORE_NON_DOCUMENTATO")
+                if search["results"]:
+                    point=proposal_metadata_from_connector(point,self.id,row["name"],search=search)
+            return point
         self.reader.scan=n
-        point,evidence=self.reader.attest_candidate(row,timeout=retriever.MAX_SECONDS)
+        try:
+            point,evidence=self.reader.attest_candidate(row,timeout=retriever.MAX_SECONDS)
+        except retriever.EvidenceFailure as exc:
+            # Missing provider predicates are not evidence of deletion.
+            # Only request the existing proof; never invent or infer it.
+            if str(exc) not in ("STATO_CESTINO_NON_ATTESTATO_DAL_CONNETTORE",
+                                "FILTRO_CANDIDATO_CONNETTORE_NON_DOCUMENTATO"):
+                raise
+            metadata=_normalize_metadata(receipt.get("metadata"))
+            if metadata.get("trashed") is not None:
+                raise
+            from kdd24_folder_proof import CONTROL_CURSOR
+            _proposal_action("ACQUISIRE_CONTROLLO_PREDICATO",folder_id=self.id,capture=str(self.root),
+                destinazione=str(self.root/"controllo-predicato.json"),tool="list_folder_page",
+                args={"url":"https://drive.google.com/drive/folders/"+self.id,"page_size":100,"page_token":CONTROL_CURSOR},
+                istruzione="Conservare error_code, error integrale e page_size del controllo KDD-24; ricatturare entrambe le scansioni e i metadati. Non creare ricevute artificiali.")
         if set(evidence)!={"cartella","cestino"}:
             raise retriever.EvidenceFailure("PROVENIENZA_PROPOSTA_NON_ATTESTATA")
-        receipt=_read_json(path,retriever.MAX_METADATA_BYTES,"PROVE_CANDIDATO_CONNETTORE_ASSENTI")
         return proposal_metadata_from_connector(point,self.id,row["name"],search=receipt.get("search"))
 
     def read(self,ident):

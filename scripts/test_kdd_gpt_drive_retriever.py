@@ -1096,8 +1096,18 @@ class EconomicCircuitTests(unittest.TestCase):
         self._persist_bundle=self.fixture._persist_bundle
 
     def test_kdd252629_ordinary_chat_connector_capture_deposit_and_review(self):
+        """Keep the original positive exact-search regression."""
+        self._exercise_chat_proposal_capture(predicate=False)
+
+    def test_kdd2526_folder_predicate_real_connector_shape(self):
+        """Reproduce omitted trashed + empty exact search; reuse KDD-24 proof."""
+        self._exercise_chat_proposal_capture(predicate=True)
+
+    def _exercise_chat_proposal_capture(self, *, predicate):
         """Actual chat adapter, genuine original bridge; provider captures synthetic."""
         from pathlib import Path
+        from urllib.parse import urlencode
+        from kdd24_folder_proof import CONTROL_CURSOR
         from scripts import kdd_bridge_g2 as bridge
         from scripts import test_kdd_bridge_g2 as fixtures
         moment=fixtures.T
@@ -1115,6 +1125,12 @@ class EconomicCircuitTests(unittest.TestCase):
             path=capture/kind
             for sub in ("blobs","prima-prove","dopo-prove"):
                 (path/sub).mkdir(parents=True,exist_ok=True)
+            if predicate:
+                control={"error_code":"INVALID_ARGUMENT","page_size":100,
+                    "error":"HTTPError: 400: {'location': 'pageToken'} Request URL: https://www.googleapis.com/drive/v3/files?"+
+                        urlencode({"q":f"'{folder}' in parents and trashed=false","pageToken":CONTROL_CURSOR,
+                                   "fields":"nextPageToken,incompleteSearch,files(id,name)","pageSize":100})}
+                (path/"controllo-predicato.json").write_bytes(r.canonical(control))
             for phase,files in (("prima",rows),("dopo",rows if after is None else after)):
                 listing=[]
                 for metadata,data in files:
@@ -1122,7 +1138,7 @@ class EconomicCircuitTests(unittest.TestCase):
                     listing.append(point)
                     receipt={"metadata":point,
                        "search":{"query":connector._candidate_query(folder,point["name"]),
-                                 "results":[point],"next_page_token":None}}
+                                 "results":[] if predicate else [point],"next_page_token":None}}
                     (path/(phase+"-prove")/(point["id"]+".json")).write_bytes(r.canonical(receipt))
                     (path/"blobs"/point["id"]).write_bytes(data)
                 scan={"folder_id":folder,"pages":[
@@ -1145,6 +1161,47 @@ class EconomicCircuitTests(unittest.TestCase):
         raw_a=emitted(x);meta_a=meta(x["nome"],"archive-file-a",raw_a,archive_id)
         # Re-read provider data, only then plan creation of current.
         capture_folder("archive",archive_id,[(meta_a,raw_a)])
+        if predicate:
+            control_path=capture/"archive"/"controllo-predicato.json"
+            control_bytes=control_path.read_bytes()
+            # Without the established positive folder proof, no write or
+            # original-recovery success can result from an empty search.
+            control_path.unlink()
+            self.assertEqual(step(a)["stato"],"ACQUISIRE_CONTROLLO_PREDICATO")
+            original_step=lambda:connector.proposal_original_step(archive_folder=archive_id,
+                proposal_id=meta_a["id"],capture=capture,now=when)
+            self.assertEqual(original_step()["stato"],"ACQUISIRE_CONTROLLO_PREDICATO")
+            control_path.write_bytes(control_bytes)
+            self.assertEqual(original_step()["stato"],"ORIGINALE_PROPOSTA_VERIFICATO")
+            # No re-deposit of A. The next step is the return inventory.
+            # Reject a different provider predicate, not just malformed JSON.
+            invalid=json.loads(control_bytes)
+            invalid["error"]=invalid["error"].replace("trashed%3Dfalse","trashed%3Dtrue")
+            self.assertNotEqual(invalid,json.loads(control_bytes))
+            control_path.write_bytes(r.canonical(invalid))
+            for operation in (lambda:step(a),original_step):
+                with self.assertRaisesRegex(r.EvidenceFailure,"PREDICATO_CARTELLA_DRIVE_NON_ATTESTATO"):
+                    operation()
+            control_path.write_bytes(control_bytes)
+            path=capture/"archive"/"prima-prove"/(meta_a["id"]+".json")
+            original_receipt=path.read_bytes()
+            for field,value in (("trashed",True),("parents",["wrong-parent"]),("size","1"),
+                                ("sha256Checksum","0"*64),("name","wrong-name.json")):
+                receipt=json.loads(original_receipt);receipt["metadata"][field]=value
+                path.write_bytes(r.canonical(receipt))
+                for operation in (lambda:step(a),original_step):
+                    with self.assertRaises(r.EvidenceFailure):operation()
+            path.write_bytes(original_receipt)
+            # Proof is separate for each scan; absent or changed candidates stop.
+            capture_folder("archive",archive_id,[(meta_a,raw_a)],after=[])
+            with self.assertRaisesRegex(r.EvidenceFailure,"FILE_MUTATO_O_NON_PRESENTE"):
+                original_step()
+            capture_folder("archive",archive_id,[(meta_a,raw_a)],
+                after=[(dict(meta_a,modifiedTime=(when+dt.timedelta(seconds=1)).isoformat()),raw_a)])
+            with self.assertRaisesRegex(r.EvidenceFailure,"FILE_MUTATO_O_NON_PRESENTE"):
+                original_step()
+            capture_folder("archive",archive_id,[(meta_a,raw_a)])
+            self.assertEqual(original_step()["stato"],"ORIGINALE_PROPOSTA_VERIFICATO")
         self.assertEqual(step(a)["stato"],"ACQUISIRE_INVENTARIO")
         capture_folder("return",return_id,[])
         x=step(a)
