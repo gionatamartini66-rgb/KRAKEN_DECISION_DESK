@@ -11,6 +11,7 @@ import re
 
 UTC = dt.timezone.utc
 SCHEMA = "kdd-capital-observatory-v001"
+SCHEMA_V2 = "kdd-capital-observatory-v002"
 MAX_TARGETS = 5
 MAX_PUBLIC_CALLS = 15  # extra HTTP requests at most, per normal refresh
 MAX_CALLS_PER_TARGET = 6
@@ -1216,11 +1217,18 @@ class _PublicBudgetReached(RuntimeError):
     """Bound public network cost without conflating a missing probe with zero."""
 
 
-def collect(now, assets, economics, previous, fetch):
-    """Probe a rotated bounded subset, preserve an entry for every wallet/candidate."""
-    moment = now.astimezone(UTC)
+def collect(now, assets, economics, previous, fetch, *, clock=None):
+    """Timestamp the actual collection, independently of the caller snapshot."""
+    clock = clock if clock is not None else lambda: dt.datetime.now(UTC)
+    def tick():
+        value = clock()
+        if not isinstance(value, dt.datetime) or value.tzinfo is None:
+            raise ValueError("capital acquisition clock without zone")
+        return value.astimezone(UTC)
+    moment = tick()
+    last = moment
     targets = _targets(assets)
-    old = previous if isinstance(previous,dict) and previous.get("schema")==SCHEMA else {}
+    old = previous if isinstance(previous,dict) and previous.get("schema") in (SCHEMA,SCHEMA_V2) else {}
     index = next((i for i,k in enumerate(targets)
                   if isinstance(old.get("prossimo_target"),str) and
                   "|".join(k)>=old["prossimo_target"]),0)
@@ -1271,16 +1279,24 @@ def collect(now, assets, economics, previous, fetch):
             state="NON_DISPONIBILE"
             reason=("BUDGET_RICHIESTE" if isinstance(exc,_PublicBudgetReached)
                     else type(exc).__name__)
+        completed = tick()
+        if completed < last:
+            raise ValueError("capital acquisition clock regressed")
+        last = completed
         source.append({"rete":key[0],"asset_tecnico":key[1],
-                       "stato":state,"acquisito_utc":moment.isoformat(timespec="seconds"),
+                       "stato":state,"acquisito_utc":completed.isoformat(),
                        "motivo":reason,"richieste_effettuate":calls[0],**result})
         if state=="OSSERVATO" and result.get("detentori"):
             history[key]={"rete":key[0],"asset_tecnico":key[1],
-                          "acquisito_utc":moment.isoformat(timespec="seconds"),
+                          "acquisito_utc":completed.isoformat(),
                           "detentori":result["detentori"][:20]}
     historic = [history[key] for key in sorted(history)[:MAX_HISTORY]
                 if key in targets]
-    return {"schema":SCHEMA,"acquisito_utc":moment.isoformat(timespec="seconds"),
+    completed = tick()
+    if completed < last:
+        raise ValueError("capital acquisition clock regressed")
+    return {"schema":SCHEMA_V2,"iniziato_utc":moment.isoformat(),
+            "acquisito_utc":completed.isoformat(),
             "sonde":source,"target_totali":len(targets),"target_interrogati":len(source),
             "richieste_effettuate":total_calls[0],
             "limite_richieste_refresh":MAX_PUBLIC_CALLS,
@@ -1292,13 +1308,28 @@ def collect(now, assets, economics, previous, fetch):
                      "nessun proprietario dedotto da un account; nessun segnale automatico."}
 
 
-def at_read(raw, asset_rows, economics, now):
-    """Rebind each indexed/native target to economic identity at GPT read-time."""
-    if not isinstance(raw,dict) or raw.get("schema")!=SCHEMA:
+def at_read(raw, asset_rows, economics, now, *, legacy_completed_at=None):
+    """Validate event, acquisition and read clocks independently.
+
+    V001 recorded the start of dossier composition, not the probe end.
+    An explicitly supplied original composition end is only an upper
+    bound, never a reconstructed observation timestamp.
+    """
+    if not isinstance(raw,dict) or raw.get("schema") not in (SCHEMA,SCHEMA_V2):
         raise ValueError("capital schema invalid")
     when=_ts(raw.get("acquisito_utc"))
-    if when > now+dt.timedelta(minutes=2):
+    tolerance=dt.timedelta(minutes=2)
+    if when > now+tolerance:
         raise ValueError("capital evidence from future")
+    modern=raw["schema"]==SCHEMA_V2
+    start=_ts(raw.get("iniziato_utc")) if modern else when
+    if start>when:
+        raise ValueError("capital acquisition interval reversed")
+    legacy_end=when
+    if not modern and legacy_completed_at is not None:
+        legacy_end=_ts(legacy_completed_at)
+        if not when<=legacy_end<=now+tolerance:
+            raise ValueError("capital legacy composition bound invalid")
     allowed=set(_targets(asset_rows))
     sources=raw.get("sonde")
     if (not isinstance(sources,list) or len(sources)>MAX_TARGETS or
@@ -1313,8 +1344,11 @@ def at_read(raw, asset_rows, economics, now):
         if not isinstance(source,dict):
             raise ValueError("capital source malformed")
         key=(source.get("rete"),source.get("asset_tecnico"))
-        if key not in allowed or key in bound or _ts(source.get("acquisito_utc"))!=when:
+        source_when=_ts(source.get("acquisito_utc"))
+        if (key not in allowed or key in bound or
+                not start<=source_when<=when or (not modern and source_when!=when)):
             raise ValueError("wrong contract or repeated capital target")
+        event_limit=min(source_when if modern else legacy_end, now)+tolerance
         bound[key]=source
         if source.get("stato") not in ("OSSERVATO","NON_DISPONIBILE"):
             raise ValueError("capital source state invalid")
@@ -1371,7 +1405,7 @@ def at_read(raw, asset_rows, economics, now):
                         label.get("classe") not in ("EXCHANGE","CUSTODE","FONDO",
                                                    "TESORERIA","PROTOCOLLO","MARKET_MAKER")):
                     raise ValueError("exchange/institution provenance invalid")
-            if ev.get("orario_utc") is not None and _ts(ev["orario_utc"])>when+dt.timedelta(minutes=2):
+            if ev.get("orario_utc") is not None and _ts(ev["orario_utc"])>event_limit:
                 raise ValueError("future event")
         for h in holders:
             if not isinstance(h,dict) or not isinstance(h.get("account"),str):
@@ -1382,13 +1416,10 @@ def at_read(raw, asset_rows, economics, now):
     if (raw.get("richieste_effettuate") != sum(s["richieste_effettuate"] for s in sources)
             or _nat(raw.get("richieste_effettuate")) > MAX_PUBLIC_CALLS):
         raise ValueError("capital request counts inconsistent")
-    age=now-when
-    fresh=dt.timedelta(minutes=-2)<=age<=dt.timedelta(minutes=30)
     def interpret(group):
         enriched=[]
         for row,econ in zip(asset_rows[group],economics[group]):
             current_binding = row.get("identita_alla_lettura") != "NON_VERIFICATO"
-            current_sample = fresh and current_binding
             refs=[]
             import kdd_network_defi as net
             n=net.NATIVE_IDS.get(row.get("progetto_id"))
@@ -1412,6 +1443,8 @@ def at_read(raw, asset_rows, economics, now):
                                          "stato":"RINVIATO_BUDGET","eventi":[],
                                          "detentori":[],"copertura":"Target atteso, non interrogato in questo ciclo"})
                     continue
+                age=now-_ts(record["acquisito_utc"])
+                current_sample=current_binding and -tolerance<=age<=dt.timedelta(minutes=30)
                 events=[]
                 quantities = sorted(Decimal(e["quantita"]) for e in record["eventi"])
                 middle = quantities[len(quantities)//2] if len(quantities)>=3 else None
@@ -1526,7 +1559,11 @@ def at_read(raw, asset_rows, economics, now):
                              "contratto_ufficiale":"NON_ATTESTATO",
                              "osservazioni":observations})
         return enriched
-    return {"schema":SCHEMA,"acquisito_utc":raw["acquisito_utc"],
+    return {"schema":raw["schema"],"acquisito_utc":raw["acquisito_utc"],
+            **({"iniziato_utc":raw["iniziato_utc"],"letto_utc":now.astimezone(UTC).isoformat()} if modern else
+               {"limite_superiore_raccolta_utc":legacy_end.isoformat(),
+                "precisione_acquisizione":"RIFERIMENTO_LEGACY_NON_FINE_SONDA"}
+               if legacy_completed_at is not None else {}),
             "stato":"OSSERVAZIONE_CAMPIONARIA",
             "posizioni":interpret("posizioni"),"candidati":interpret("candidati"),
             "target_totali":len(allowed),"target_interrogati":len(bound),
