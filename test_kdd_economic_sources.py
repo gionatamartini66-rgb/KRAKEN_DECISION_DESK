@@ -1371,7 +1371,7 @@ class PrimaryFollowupTests(unittest.TestCase):
         # No network requests: use the actual producer and synthetic replies.
         def fetch(url,payload=None):
             raise OSError("synthetic unavailable")
-        raw=network.collect(T,positions,[],fetch=fetch,economics=source,defi_extended=True)
+        raw=network.collect(T,positions,[],fetch=fetch,economics=source,defi_extended=True,capital_clock=lambda: T)
         frozen=copy.deepcopy((source,raw))
         boundary=T+dt.timedelta(days=7)
         for moment,qualified in ((T,True),(boundary,True),

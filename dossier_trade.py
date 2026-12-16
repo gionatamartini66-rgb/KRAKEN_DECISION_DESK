@@ -1559,7 +1559,7 @@ def collect(source=None, *, asset_pairs=None, portfolio_override=None,
             for row in candidates if isinstance(row, dict)]
         network_defi = kdd_network_defi.collect(
             now, holdings_for_sources, candidates_for_sources,
-            economics=economic,defi_extended="v002",
+            economics=economic,defi_extended="v002",capital_clock=desk.NOW,
             previous=(previous_dossier or {}).get("evidenze_rete_defi")
             if isinstance(previous_dossier, dict) else None)
     dossier={

@@ -303,7 +303,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         def offline(url,payload=None):raise OSError("synthetic unavailable")
         fixture.dossier["evidenze_economiche"]=economic
         fixture.dossier["evidenze_rete_defi"]=network.collect(
-            moment,positions,candidates,fetch=offline,economics=economic,defi_extended=True)
+            moment,positions,candidates,fetch=offline,economics=economic,defi_extended=True, capital_clock=lambda: moment)
         fixture.dump()
         bundle=bridge.prepare(fixture.root,now=moment,_fixture=True)
         self._persist_bundle(bundle)

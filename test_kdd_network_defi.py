@@ -97,7 +97,7 @@ class NetworkDefiTests(unittest.TestCase):
         def get(url,payload=None):
             calls.append((url,payload is not None))
             return fake_fetch(url,payload)
-        raw=evidence.collect(T,positions,candidates,fetch=get)
+        raw=evidence.collect(T,positions,candidates,fetch=get, capital_clock=lambda: T)
         self.assertEqual(len(calls),4)
         self.assertEqual(raw["fonti"]["sui"]["stato"],"OSSERVATO")
         self.assertEqual(raw["fonti"]["chain_tvl"]["stato"],"OSSERVATO")
@@ -129,7 +129,7 @@ class NetworkDefiTests(unittest.TestCase):
             if url in (evidence.SUI_URL,evidence.CHAIN_URL):
                 raise OSError("offline")
             return fake_fetch(url,payload)
-        raw=evidence.collect(T,positions,candidates,fetch=down)
+        raw=evidence.collect(T,positions,candidates,fetch=down, capital_clock=lambda: T)
         got=evidence.at_read(raw,positions,candidates,T)
         self.assertEqual(got["posizioni"][1]["onchain"]["stato"],"NON_DISPONIBILE")
         self.assertIsNone(got["posizioni"][1]["onchain"]["valori"])
@@ -142,7 +142,7 @@ class NetworkDefiTests(unittest.TestCase):
 
     def test_stale_wrong_chain_time_and_numeric_forgery_fail_closed(self):
         positions,candidates=self.rows()
-        raw=evidence.collect(T,positions,candidates,fetch=fake_fetch)
+        raw=evidence.collect(T,positions,candidates,fetch=fake_fetch, capital_clock=lambda: T)
         late=evidence.at_read(raw,positions,candidates,T+dt.timedelta(minutes=40))
         self.assertEqual(late["posizioni"][1]["onchain"]["stato"],"SCADUTO")
         self.assertIsNone(late["posizioni"][1]["onchain"]["valori"])
@@ -298,7 +298,7 @@ class NetworkDefiTests(unittest.TestCase):
             return standard_fetch(url,payload)
         fixture.dossier["evidenze_rete_defi"]=evidence.collect(
             moment,rows,shortlist,fetch=sample_capital_fetch,
-            economics=economics)
+            economics=economics, capital_clock=lambda: moment)
         fixture.dump()
         p=packet.build(fixture.root,now=moment)
         self.assertEqual(len(p["patrimonio"]["posizioni"]),3)
@@ -567,7 +567,7 @@ class Kdd17AssetIdentityG2Tests(unittest.TestCase):
         econ = self.economic(positions, candidates, platforms)
         owned = [{"token": t} for t in positions]
         shortlist = [{"token": t, "coppia_analisi": t + "/EUR"} for t in candidates]
-        raw = evidence.collect(T, owned, shortlist, fetch=self.fetch, economics=econ)
+        raw = evidence.collect(T, owned, shortlist, fetch=self.fetch, economics=econ, capital_clock=lambda: T)
         details = raw["asset_reti"]
         self.assertEqual(len(details["posizioni"]), 6)
         self.assertEqual(len(details["candidati"]), 2)
@@ -605,12 +605,12 @@ class Kdd17AssetIdentityG2Tests(unittest.TestCase):
         self.assertIsNone(late["posizioni"][2]["osservazioni_contratti"][0]["osservazione"]["valori"])
         # The third mint is not silently forgotten; it appears on the next run.
         second = evidence.collect(T, owned, shortlist, fetch=self.fetch,
-                                  economics=econ, previous=raw)
+                                  economics=econ, previous=raw, capital_clock=lambda: T)
         self.assertIn(("solana", self.MINT),
                       {(x["rete"], x["contratto"]) for x in second["asset_reti"]["sonde_contratto"]})
         # Candidate leaves and re-enters: current roster, never a false balance.
         shorter = evidence.collect(T, owned, [], fetch=self.fetch, economics={
-            "posizioni": econ["posizioni"], "candidati": []}, previous=second)
+            "posizioni": econ["posizioni"], "candidati": []}, previous=second, capital_clock=lambda: T)
         self.assertEqual(shorter["asset_reti"]["candidati"], [])
         self.assertEqual(len(raw["asset_reti"]["candidati"]), 2)
 
@@ -624,13 +624,13 @@ class Kdd17AssetIdentityG2Tests(unittest.TestCase):
         tamper = copy.deepcopy(econ)
         tamper["posizioni"][0]["identita"]["stato"] = "NON_VERIFICATO"
         with self.assertRaises(ValueError):
-            evidence.collect(T, owned, [], fetch=self.fetch, economics=tamper)
+            evidence.collect(T, owned, [], fetch=self.fetch, economics=tamper, capital_clock=lambda: T)
         def down(url, payload=None):
             if url in (evidence.NATIVE_ENDPOINTS["bitcoin"],
                        evidence.CONTRACT_ENDPOINTS["ethereum"]):
                 raise OSError("offline")
             return self.fetch(url, payload)
-        raw = evidence.collect(T, owned, [], fetch=down, economics=econ)
+        raw = evidence.collect(T, owned, [], fetch=down, economics=econ, capital_clock=lambda: T)
         read = evidence.at_read(raw, owned, [], T, economics=econ)["asset_reti"]
         self.assertEqual(read["posizioni"][1]["osservazione_nativa"]["stato"],
                          "NON_DISPONIBILE")
@@ -678,6 +678,100 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     "offerta_circolante": 1000000, "fonte": "https://api.coingecko.com/api/v3/coins/pepe"}}],
                 "candidati": []}
 
+    def test_capital_acquisition_clock_separate_from_snapshot_and_consumption(self):
+        import copy
+        import kdd_capital_flow as cap
+        import kdd_network_defi as net
+        assets=self._assets(chain="optimism",contract=self.EVM_ADDR)
+        # Second target, so the end of the whole cycle cannot make an earlier
+        # probe fresh or make a future event from that probe valid.
+        second="0x"+"4"*40
+        assets["posizioni"][0]["contratti_indicizzati"].append(
+            {"rete":"optimism","contratto":second})
+        start=T+dt.timedelta(minutes=3)
+        ends=[T+dt.timedelta(minutes=4),T+dt.timedelta(minutes=40)]
+        finished=ends[-1]+dt.timedelta(seconds=1)
+        ticks=iter([start,*ends,finished])
+        def probe(key, assets, fetch, previous):
+            i=int(key[1]==second)
+            stamp=ends[i]-dt.timedelta(seconds=1)
+            event=cap._event(key[0],key[1],"0x"+"a"*64,0,10**18,18,
+                             net.CONTRACT_ENDPOINTS[key[0]],stamp=stamp.isoformat())
+            return {"eventi":[event],"detentori":[],"elementi_esaminati":1,
+                    "eventi_distinti":1,"periodo":None,"copertura":"Campione sintetico"}
+        with mock.patch.object(cap,"_probe",side_effect=probe):
+            raw=cap.collect(T,assets,self._econ(),None,lambda *a:None,
+                            clock=lambda:next(ticks))
+        self.assertEqual(raw["schema"],cap.SCHEMA_V2)
+        self.assertEqual(raw["iniziato_utc"],start.isoformat())
+        self.assertEqual(raw["acquisito_utc"],finished.isoformat())
+        self.assertEqual([x["acquisito_utc"] for x in raw["sonde"]],
+                         [x.isoformat() for x in ends])
+        original=copy.deepcopy(raw)
+        read=cap.at_read(raw,assets,self._econ(),finished)
+        obs=read["posizioni"][0]["osservazioni"]
+        self.assertEqual([x["stato"] for x in obs],["STORICO","OSSERVATO_CON_LIMITI"])
+        self.assertEqual([x["eventi"][0]["stato_alla_lettura"] for x in obs],
+                         ["STORICO","CAMPIONE_RECENTE"])
+        self.assertEqual(raw,original)
+        late=cap.at_read(raw,assets,self._econ(),finished+dt.timedelta(hours=1))
+        self.assertEqual(late["posizioni"][0]["osservazioni"][1]["stato"],"STORICO")
+        # Future relative to first probe, even though before completion of
+        # the whole cycle and read-time. No relaxation of the two-minute rule.
+        for i,stamp in ((0,ends[0]+dt.timedelta(minutes=2,seconds=1)),
+                        (1,finished+dt.timedelta(minutes=3))):
+            poisoned=copy.deepcopy(raw)
+            poisoned["sonde"][i]["eventi"][0]["orario_utc"]=stamp.isoformat()
+            for when in (finished,finished+dt.timedelta(days=1)):
+                with self.assertRaisesRegex(ValueError,"future event"):
+                    cap.at_read(poisoned,assets,self._econ(),when)
+        with self.assertRaisesRegex(ValueError,"capital evidence from future"):
+            cap.at_read(raw,assets,self._econ(),start)
+        bad=copy.deepcopy(raw)
+        bad["sonde"][0]["acquisito_utc"]=(finished+dt.timedelta(seconds=1)).isoformat()
+        with self.assertRaises(ValueError):
+            cap.at_read(bad,assets,self._econ(),finished)
+
+    def test_capital_legacy_bound_does_not_invent_acquisition_or_move_with_read(self):
+        import copy
+        import kdd_capital_flow as cap
+        import kdd_network_defi as net
+        assets=self._assets(chain="optimism",contract=self.EVM_ADDR)
+        observed=T+dt.timedelta(minutes=3)
+        completed=observed+dt.timedelta(seconds=23)
+        def probe(key, assets, fetch, previous):
+            event=cap._event(key[0],key[1],"0x"+"b"*64,0,10**18,18,
+                             net.CONTRACT_ENDPOINTS[key[0]],stamp=observed.isoformat())
+            return {"eventi":[event],"detentori":[],"elementi_esaminati":1,
+                    "eventi_distinti":1,"periodo":None,"copertura":"Campione sintetico"}
+        with mock.patch.object(cap,"_probe",side_effect=probe):
+            raw=cap.collect(T,assets,self._econ(),None,lambda *a:None,clock=lambda:T)
+        raw["schema"]=cap.SCHEMA
+        raw.pop("iniziato_utc")
+        original=copy.deepcopy(raw)
+        with self.assertRaisesRegex(ValueError,"future event"):
+            cap.at_read(raw,assets,self._econ(),completed)
+        for when in (completed,completed+dt.timedelta(days=1)):
+            view=cap.at_read(raw,assets,self._econ(),when,
+                             legacy_completed_at=completed.isoformat())
+            self.assertEqual(view["acquisito_utc"],T.isoformat())
+            self.assertEqual(view["limite_superiore_raccolta_utc"],completed.isoformat())
+            self.assertEqual(view["precisione_acquisizione"],"RIFERIMENTO_LEGACY_NON_FINE_SONDA")
+            evt=view["posizioni"][0]["osservazioni"][0]["eventi"][0]
+            self.assertEqual(evt["orario_utc"],observed.isoformat())
+            self.assertEqual(evt["stato_alla_lettura"],
+                             "CAMPIONE_RECENTE" if when==completed else "STORICO")
+        self.assertEqual(raw,original)
+        bad=copy.deepcopy(raw)
+        bad["sonde"][0]["eventi"][0]["orario_utc"]=(completed+dt.timedelta(minutes=3)).isoformat()
+        with self.assertRaisesRegex(ValueError,"future event"):
+            cap.at_read(bad,assets,self._econ(),completed+dt.timedelta(days=1),
+                        legacy_completed_at=completed.isoformat())
+        for wrong in (T-dt.timedelta(seconds=1),completed+dt.timedelta(minutes=3)):
+            with self.assertRaisesRegex(ValueError,"legacy composition bound"):
+                cap.at_read(raw,assets,self._econ(),completed,
+                            legacy_completed_at=wrong.isoformat())
+
     def test_evm_real_block_timestamp_missing_and_historical_time_at_gpt_read(self):
         import kdd_capital_flow as cap
         import kdd_network_defi as net
@@ -704,7 +798,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                 return {"id":1,"result":[entry]}
             raise AssertionError(method)
         def sample():
-            raw=cap.collect(T,assets,self._econ(),None,fetch)
+            raw=cap.collect(T,assets,self._econ(),None,fetch, clock=lambda: T)
             self.assertEqual(raw["sonde"][0]["stato"],"OSSERVATO")
             self.assertEqual(len(raw["sonde"][0]["eventi"]),1)
             read=cap.at_read(raw,assets,self._econ(),T)
@@ -769,7 +863,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                                    "value": "500000000"}]}
             raise OSError("not used")
         assets = self._assets(contract=self.EVM_ADDR)
-        raw = cap.collect(T, assets, self._econ(), None, fetch)
+        raw = cap.collect(T, assets, self._econ(), None, fetch, clock=lambda: T)
         self.assertEqual(raw["target_totali"], 1)
         probe = raw["sonde"][0]
         self.assertEqual(probe["stato"], "OSSERVATO")
@@ -779,7 +873,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
         self.assertEqual(probe["detentori"][0]["entita"]["classe"], "EXCHANGE")
         self.assertEqual(probe["eventi"][0]["attribuzione"]["da"]["classe"],"EXCHANGE")
         self.assertEqual(probe["eventi"][0]["fonte_attribuzione"], cap.ETH_EXPLORER+"/api/v2/tokens/"+self.EVM_ADDR+"/transfers")
-        second=cap.collect(T, assets, self._econ(), raw, fetch)
+        second=cap.collect(T, assets, self._econ(), raw, fetch, clock=lambda: T)
         self.assertEqual(second["sonde"][0]["detentori"][0]["variazione_unita_minima"],"0")
         assets["posizioni"][0]["osservazioni_contratti"]=[{
             "rete":"ethereum","contratto":self.EVM_ADDR,
@@ -817,7 +911,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     {"txid": "c" * 64, "status": {"confirmed": False},
                      "vin": [], "vout": [{"value": 900000000,
                                            "scriptpubkey_address": "bc1qpending"}]}]
-        raw = cap.collect(T, assets, self._econ(), None, fetch)
+        raw = cap.collect(T, assets, self._econ(), None, fetch, clock=lambda: T)
         block = raw["sonde"][0]
         self.assertEqual(block["stato"], "OSSERVATO")
         self.assertEqual(len(block["eventi"]), 2)
@@ -845,7 +939,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
             if url.endswith("/holders"):
                 return {"items":[]}
             raise AssertionError(url)
-        raw=cap.collect(T,assets,self._econ(),None,fetch)
+        raw=cap.collect(T,assets,self._econ(),None,fetch, clock=lambda: T)
         self.assertEqual(raw["sonde"][0]["stato"],"OSSERVATO")
         self.assertEqual(len(raw["sonde"][0]["eventi"]),1)
         read=cap.at_read(raw,assets,self._econ(),T)["posizioni"][0]["osservazioni"][0]
@@ -857,7 +951,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
         self.assertEqual(late["eventi"][0]["stato_alla_lettura"],"STORICO")
         self.assertIsNone(late["flussi_exchange_campione"]["flusso_netto_unita_minima"])
         transfer["timestamp"]=(T-dt.timedelta(days=1)).isoformat()
-        old=cap.collect(T,assets,self._econ(),None,fetch)
+        old=cap.collect(T,assets,self._econ(),None,fetch, clock=lambda: T)
         historical=cap.at_read(old,assets,self._econ(),T)["posizioni"][0]["osservazioni"][0]
         self.assertEqual(historical["eventi"][0]["stato_alla_lettura"],"STORICO")
         self.assertIsNone(historical["flussi_exchange_campione"]["ingresso_unita_minima"])
@@ -897,7 +991,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                      "rawBalance":"50000000000000000000","share":50.0},
                     {"address":self.EVM_TO,"balance":5.0,"share":5.0}]}
             raise AssertionError(url)
-        raw=cap.collect(T,assets,self._econ(),None,fetch)
+        raw=cap.collect(T,assets,self._econ(),None,fetch, clock=lambda: T)
         self.assertEqual(raw["sonde"][0]["stato"],"OSSERVATO")
         self.assertEqual(raw["sonde"][0]["periodo"]["tipo"],"PAGINA_ETHPLORER")
         self.assertEqual(len(raw["sonde"][0]["eventi"]),1)
@@ -943,7 +1037,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     if url.endswith("/holders"):
                         return {"items": []}
                     raise AssertionError(url)
-                raw = cap.collect(T, assets, self._econ(), None, fetch)
+                raw = cap.collect(T, assets, self._econ(), None, fetch, clock=lambda: T)
                 reading = cap.at_read(raw, assets, self._econ(), T)
                 observation = reading["posizioni"][0]["osservazioni"][0]
                 self.assertEqual(observation["eventi"][0]["attribuzione"]["a"]["classe"],
@@ -979,12 +1073,12 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                        "source":self.HOLDER,"destination":"D"*32,
                        "tokenAmount":{"amount":"250000","decimals":6}}}}]}}}}
             raise AssertionError(method)
-        raw = cap.collect(T, assets, self._econ(), None, fetch)
+        raw = cap.collect(T, assets, self._econ(), None, fetch, clock=lambda: T)
         p = raw["sonde"][0]
         self.assertEqual(p["stato"],"OSSERVATO")
         self.assertEqual(p["detentori"][0]["quota_supply_pct"],"50.0000")
         self.assertEqual(p["eventi"][0]["quantita"],"0.25")
-        second=cap.collect(T,assets,self._econ(),raw,fetch)
+        second=cap.collect(T,assets,self._econ(),raw,fetch, clock=lambda: T)
         self.assertEqual(second["sonde"][0]["detentori"][0]["variazione_unita_minima"],"0")
 
     def test_sol_rpc_429_jupiter_holders_plus_real_shaped_mint_transfer(self):
@@ -1020,7 +1114,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                             "destination":"D"*32,
                             "tokenAmount":{"amount":"9000000","decimals":6}}}}]}}}}
             raise AssertionError(payload["method"])
-        raw=cap.collect(T,assets,{"posizioni":[{}],"candidati":[]},None,fetch)
+        raw=cap.collect(T,assets,{"posizioni":[{}],"candidati":[]},None,fetch, clock=lambda: T)
         record=raw["sonde"][0]
         self.assertEqual(record["stato"],"OSSERVATO")
         self.assertEqual(raw["richieste_effettuate"],4)
@@ -1070,7 +1164,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                            "signer_id":"sender.near","receiver_id":"receiver.near",
                            "actions":[{"Transfer":{"deposit":"5000000000000000000000000"}}]}]}}
             raise OSError("Bitcoin not available")
-        raw=cap.collect(T,assets,{"posizioni":[{}]*4,"candidati":[]},None,fetch)
+        raw=cap.collect(T,assets,{"posizioni":[{}]*4,"candidati":[]},None,fetch, clock=lambda: T)
         statuses={(s["rete"],s["stato"]) for s in raw["sonde"]}
         self.assertIn(("xrpl","OSSERVATO"),statuses)
         self.assertIn(("sui","OSSERVATO"),statuses)
@@ -1105,7 +1199,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                 if method=="eth_call":return {"id":1,"result":"0x12"}
                 if method=="eth_getLogs":return {"id":1,"error":{"code":-32005,"message":"limit exceeded"}}
             raise AssertionError(url)
-        raw=cap.collect(T,asset,{"posizioni":[{}],"candidati":[]},None,fetch)
+        raw=cap.collect(T,asset,{"posizioni":[{}],"candidati":[]},None,fetch, clock=lambda: T)
         self.assertEqual(raw["richieste_effettuate"],6)
         record=raw["sonde"][0]
         self.assertEqual(record["stato"],"OSSERVATO")
@@ -1124,7 +1218,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
         # The *real* free GoPlus response reported total 0 despite listing
         # ten holders. The ten balances survive; zero must not reach GPT.
         announced_count[0]="0"
-        contradictory=cap.collect(T,asset,{"posizioni":[{}],"candidati":[]},None,fetch)
+        contradictory=cap.collect(T,asset,{"posizioni":[{}],"candidati":[]},None,fetch, clock=lambda: T)
         discrepant=contradictory["sonde"][0]
         self.assertEqual(discrepant["stato"],"OSSERVATO")
         self.assertEqual(len(discrepant["detentori"]),10)
@@ -1195,7 +1289,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     "topics":[cap.TOPIC_TRANSFER,topic(self.EVM_FROM),topic(self.EVM_TO)],
                     "data":"0x"+format(1234567,"064x")}]}
             raise AssertionError(method)
-        raw=cap.collect(T,a,{"posizioni":[{}],"candidati":[]},None,fetch)
+        raw=cap.collect(T,a,{"posizioni":[{}],"candidati":[]},None,fetch, clock=lambda: T)
         self.assertEqual(raw["sonde"][0]["stato"],"OSSERVATO")
         self.assertEqual(raw["richieste_effettuate"],3)
         self.assertEqual(called,["eth_blockNumber","eth_call","eth_getLogs"])
@@ -1232,7 +1326,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     {"program":"spl-token","parsed":{"type":"transfer","info":{
                     "lamports":1000000000,"source":"B"*32,"destination":"D"*32}}}]}}}}
             raise AssertionError(method)
-        raw=cap.collect(T,assets,{"posizioni":[{}],"candidati":[]},None,fetch)
+        raw=cap.collect(T,assets,{"posizioni":[{}],"candidati":[]},None,fetch, clock=lambda: T)
         record=raw["sonde"][0]
         self.assertEqual(record["stato"],"OSSERVATO")
         self.assertEqual(raw["richieste_effettuate"],3)
@@ -1341,7 +1435,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     "topics":[cap.TOPIC_TRANSFER,topic(self.EVM_FROM),topic(self.EVM_TO)],
                     "data":"0x"+format(1000000000000000000,"064x")}]}
             raise AssertionError(method)
-        out=cap.collect(T,assets,{"posizioni":[{}],"candidati":[]},None,fetch)
+        out=cap.collect(T,assets,{"posizioni":[{}],"candidati":[]},None,fetch, clock=lambda: T)
         self.assertEqual(out["sonde"][0]["stato"],"OSSERVATO")
         self.assertEqual(out["sonde"][0]["eventi"][0]["quantita"],"1")
         self.assertEqual(out["sonde"][0]["richieste_effettuate"],4)
@@ -1373,9 +1467,9 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                 "elementi_esaminati":1,"eventi_distinti":0,
                 "periodo":{"tipo":"TEST"},"copertura":"Synthetic holder snapshot"}
         with mock.patch.object(cap,"_probe",side_effect=fake_probe):
-            first=cap.collect(T,assets,economic,None,lambda *args: None)
-            second=cap.collect(T+dt.timedelta(minutes=1),assets,economic,first,lambda *args: None)
-            third=cap.collect(T+dt.timedelta(minutes=2),assets,economic,second,lambda *args: None)
+            first=cap.collect(T,assets,economic,None,lambda *args: None, clock=lambda: T)
+            second=cap.collect(T+dt.timedelta(minutes=1),assets,economic,first,lambda *args: None, clock=lambda: T + dt.timedelta(minutes=1))
+            third=cap.collect(T+dt.timedelta(minutes=2),assets,economic,second,lambda *args: None, clock=lambda: T + dt.timedelta(minutes=2))
         self.assertEqual([x["asset_tecnico"] for x in first["sonde"]],contracts[:5])
         self.assertEqual(len(first["storico_detentori"]),5)
         self.assertEqual(len(second["storico_detentori"]),6)
@@ -1405,7 +1499,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
             raise AssertionError("over-budget probe should not finish")
         with mock.patch.object(cap,"_probe",side_effect=expensive_probe):
             result=cap.collect(T,assets,{"posizioni":[],"candidati":[{}]*6},
-                               None,fetch)
+                               None,fetch, clock=lambda: T)
         self.assertEqual(result["richieste_effettuate"],15)
         self.assertEqual(len(calls),15)
         self.assertEqual(result["target_totali"],6)
@@ -1451,7 +1545,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                                   "balance":"500000000"}],"link":{}}
             raise AssertionError(url)
         econ={"posizioni":[{},{}],"candidati":[]}
-        raw=cap.collect(T,assets,econ,None,fetch)
+        raw=cap.collect(T,assets,econ,None,fetch, clock=lambda: T)
         self.assertEqual(raw["target_totali"],2)
         self.assertEqual(raw["richieste_effettuate"],4)
         self.assertEqual([r["stato"] for r in raw["sonde"]],["OSSERVATO"]*2)
@@ -1509,7 +1603,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                     "rawBalance":"8000000000000000000"}]}
             raise OSError("unexpected source")
         economics={"posizioni":[],"candidati":[{}]}
-        raw=cap.collect(T,asset,economics,None,fetch)
+        raw=cap.collect(T,asset,economics,None,fetch, clock=lambda: T)
         self.assertEqual(raw["target_totali"],1)
         self.assertEqual(raw["sonde"][0]["stato"],"OSSERVATO")
         self.assertEqual(raw["sonde"][0]["periodo"]["tipo"],"PAGINA_BINPLORER")
@@ -1539,7 +1633,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                          "audit":{"topHoldersPercentage":12.4}}]
             raise OSError("unexpected source")
         econ={"posizioni":[],"candidati":[{}]}
-        raw=cap.collect(T,asset,econ,None,fetch)
+        raw=cap.collect(T,asset,econ,None,fetch, clock=lambda: T)
         self.assertEqual(raw["sonde"][0]["stato"],"OSSERVATO")
         self.assertEqual(raw["sonde"][0]["eventi"],[])
         self.assertEqual(raw["sonde"][0]["detentori"],[])
@@ -1556,7 +1650,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
             if url==evidence.CONTRACT_ENDPOINTS["solana"]:
                 raise OSError("HTTP 429")
             return [{"id":"WRONG","decimals":6,"holderCount":5000}]
-        bad=cap.collect(T,asset,econ,None,wrong_mint)
+        bad=cap.collect(T,asset,econ,None,wrong_mint, clock=lambda: T)
         self.assertEqual(bad["sonde"][0]["stato"],"NON_DISPONIBILE")
 
     def test_entirely_replaced_ten_asset_kraken_wallet_multichain_packet_gpt(self):
@@ -1674,7 +1768,7 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
             # Economic metadata is still valid; no new wallet quantities are
             # ever sent to a public provider by these calls.
             current=evidence.collect(instant,positions,candidates,fetch=fetch,
-                                      economics=economic,previous=previous)
+                                      economics=economic,previous=previous, capital_clock=lambda: instant)
             self.assertLessEqual(current["asset_reti"]["flussi_capitale"]["richieste_effettuate"],15)
             reader=evidence.at_read(current,positions,candidates,instant,economics=economic)
             for source in current["asset_reti"]["flussi_capitale"]["sonde"]:
@@ -1696,14 +1790,14 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
                       "candidati":all_rows["candidati"],"fonti_native":{}}
         departed=cap.collect(T+dt.timedelta(minutes=4),without_aave,
                              {"posizioni":[{}]*9,"candidati":[{}]},
-                             final[0]["asset_reti"]["flussi_capitale"],fetch)
+                             final[0]["asset_reti"]["flussi_capitale"],fetch, clock=lambda: T + dt.timedelta(minutes=4))
         self.assertNotIn(("ethereum",platforms["AAVE"]["ethereum"]),
                          cap._targets(without_aave))
         self.assertEqual(departed["target_totali"],
                          final[0]["asset_reti"]["flussi_capitale"]["target_totali"]-1)
         returned=cap.collect(T+dt.timedelta(minutes=5),all_rows,
                              {"posizioni":[{}]*10,"candidati":[{}]},
-                             departed,fetch)
+                             departed,fetch, clock=lambda: T + dt.timedelta(minutes=5))
         self.assertIn(("ethereum",platforms["AAVE"]["ethereum"]),
                       cap._targets(all_rows))
         self.assertEqual(returned["target_totali"],
@@ -1913,10 +2007,10 @@ class Kdd17CapitalMovementTests(unittest.TestCase):
             return fetch(url,payload)
         # Use the actual v002 producer with the same portfolio/candidate roster.
         network_v2=evidence.collect(instant,positions,candidates,fetch=new_defi_fetch,
-                     economics=economic,previous=final[0],defi_extended="v002")
+                     economics=economic,previous=final[0],defi_extended="v002", capital_clock=lambda: instant)
         # A later cycle rotates to the remaining bridge metrics.
         network_v2=evidence.collect(instant,positions,candidates,fetch=new_defi_fetch,
-                     economics=economic,previous=network_v2,defi_extended="v002")
+                     economics=economic,previous=network_v2,defi_extended="v002", capital_clock=lambda: instant)
         self.assertEqual(network_v2["contesto_defi"]["schema"],evidence.DEFI_SCHEMA_V2)
         self.assertTrue(any(x["metrica"] in ("bridge_in","bridge_out") and x["stato"]=="OSSERVATO"
                             for x in network_v2["contesto_defi"]["righe"]))
@@ -2099,7 +2193,7 @@ print('KDD102_CONSUMER_ISOLATED_NEW_AND_LEGACY_PASS',18 if has_consumer else 16)
           "fonti_native":{"ethereum":{"valori":{"altezza_blocco":1000}}}}
         def down(url,payload=None):
             raise OSError("offline")
-        raw=cap.collect(T,assets,{"posizioni":[],"candidati":[{},{}]},None,down)
+        raw=cap.collect(T,assets,{"posizioni":[],"candidati":[{},{}]},None,down, clock=lambda: T)
         self.assertEqual(len(raw["sonde"]),2)
         read=cap.at_read(raw,assets,{"posizioni":[],"candidati":[{},{}]},T)
         self.assertEqual([x["token"] for x in read["candidati"]],["NEW","OTH"])

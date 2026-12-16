@@ -1244,10 +1244,18 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
     # numbers are suppressed, all wallet/candidate identities remain present.
     import kdd_network_defi
     try:
+        network_source=multifonte.get("rete_defi") if isinstance(multifonte,dict) else None
+        # The packet preserves the original composition bound (not read time).
+        # Never move it forward during a later GPT consultation.
+        asset_view=network_source.get("asset_reti") if isinstance(network_source,dict) else None
+        capital_view=asset_view.get("flussi_capitale") if isinstance(asset_view,dict) else None
+        legacy_bound=capital_view.get("limite_superiore_raccolta_utc") if isinstance(capital_view,dict) else None
+        if legacy_bound is not None and instant(legacy_bound)>generated:
+            raise BridgeError("Limite raccolta on-chain successivo al pacchetto")
         network_at_read = kdd_network_defi.at_read(
-            multifonte.get("rete_defi") if isinstance(multifonte,dict) else None,
-            rows, pkt.get("opportunita_esterne_scanner") or [], moment,
-            economics=economic_read, historical_economics=historical_bindings)
+            network_source, rows, pkt.get("opportunita_esterne_scanner") or [], moment,
+            economics=economic_read, historical_economics=historical_bindings,
+            legacy_capital_completed_at=legacy_bound)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise BridgeError("Evidenze on-chain/DeFi non verificabili") from exc
     spot_holdings=[]

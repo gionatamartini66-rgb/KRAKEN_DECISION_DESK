@@ -1678,7 +1678,8 @@ def analytic_evidence(snapshot, dossier, positions, shortlist, now):
     try:
         network_defi = kdd_network_defi.at_read(
             dossier.get("evidenze_rete_defi"), positions, shortlist, now,
-            economics=economic, historical_economics=historical_bindings)
+            economics=economic, historical_economics=historical_bindings,
+            legacy_capital_completed_at=dossier.get("creato_utc"))
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise PacketError("Evidenza rete/DeFi non attribuibile") from exc
     spot_holdings=[]

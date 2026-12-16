@@ -526,7 +526,8 @@ def collect(store, family, now=None, *, overrides=None):
         candidates=[{"token":r.get("token"),"coppia_analisi":r.get("coppia_analisi")} for r in economic.get("candidati",[])]
         result=kdd_network_defi.collect(
             now,owned,candidates,fetch=overrides.get("onchain_fetch"),
-            economics=economic,previous=prior,defi_extended="v002")
+            economics=economic,previous=prior,defi_extended="v002",
+            capital_clock=overrides.get("capital_clock",desk.NOW))
         if not (any(isinstance(row,dict) and row.get("stato")=="OSSERVATO"
                    for row in (result.get("fonti") or {}).values()) or
                 any(r.get("stato")=="OSSERVATO" for r in (result.get("asset_reti") or {}).get("fonti_native",{}).values()) or

@@ -819,13 +819,13 @@ def _read_assets(raw, owned, candidates, economic, now):
 _BASE_COLLECT = collect
 _BASE_AT_READ = at_read
 
-def collect(now, positions, candidates, *, fetch=None, economics=None, previous=None, defi_extended=False):
+def collect(now, positions, candidates, *, fetch=None, economics=None, previous=None, defi_extended=False, capital_clock=None):
     original = _BASE_COLLECT(now, positions, candidates, fetch=fetch)
     if economics is not None:
         old = previous.get("asset_reti") if isinstance(previous, dict) else None
         original["asset_reti"] = _collect_assets(
             _now(now), original["roster_posizioni"], original["roster_candidati"],
-            economics, old, fetch or _http)
+            economics, old, fetch or _http, capital_clock=capital_clock)
         if defi_extended:
             original["contesto_defi"]=defi_collect(_now(now),original["asset_reti"],
                 previous.get("contesto_defi") if isinstance(previous,dict) else None,fetch or _http,
@@ -833,7 +833,8 @@ def collect(now, positions, candidates, *, fetch=None, economics=None, previous=
     return original
 
 
-def at_read(source, positions, candidates, now, *, economics=None, historical_economics=None):
+def at_read(source, positions, candidates, now, *, economics=None, historical_economics=None,
+            legacy_capital_completed_at=None):
     result = _BASE_AT_READ(source, positions, candidates, now)
     original = source.get("sorgente") if isinstance(source, dict) and "sorgente" in source else source
     enriched = original.get("asset_reti") if isinstance(original, dict) else None
@@ -842,7 +843,8 @@ def at_read(source, positions, candidates, now, *, economics=None, historical_ec
             raise ValueError("economic identity required to consume contract evidence")
         result["asset_reti"] = _read_assets(
             enriched, _roster(positions), _roster(candidates, candidate=True),
-            economics, _now(now), historical_economics=historical_economics)
+            economics, _now(now), historical_economics=historical_economics,
+            legacy_capital_completed_at=legacy_capital_completed_at)
         if "contesto_defi" in original:
             result["contesto_defi"]=defi_read(original["contesto_defi"],result["asset_reti"],_now(now))
     return result
@@ -854,16 +856,17 @@ _NETWORK_COLLECT_ASSETS = _collect_assets
 _NETWORK_READ_ASSETS = _read_assets
 
 
-def _collect_assets(now, positions, candidates, economic, previous, fetch):
+def _collect_assets(now, positions, candidates, economic, previous, fetch, *, capital_clock=None):
     import kdd_capital_flow
     result = _NETWORK_COLLECT_ASSETS(now, positions, candidates, economic, previous, fetch)
     earlier = previous.get("flussi_capitale") if isinstance(previous, dict) else None
     result["flussi_capitale"] = kdd_capital_flow.collect(
-        now, result, economic, earlier, fetch)
+        now, result, economic, earlier, fetch, clock=capital_clock)
     return result
 
 
-def _read_assets(raw, owned, candidates, economic, now, *, historical_economics=None):
+def _read_assets(raw, owned, candidates, economic, now, *, historical_economics=None,
+                 legacy_capital_completed_at=None):
     import kdd_capital_flow
     binding = economic if historical_economics is None else historical_economics
     result = _NETWORK_READ_ASSETS(raw, owned, candidates, binding, now)
@@ -883,7 +886,8 @@ def _read_assets(raw, owned, candidates, economic, now, *, historical_economics=
     # Old dossiers predate this family; absence is not a zero reading.
     if "flussi_capitale" in raw:
         result["flussi_capitale"] = kdd_capital_flow.at_read(
-            raw["flussi_capitale"], result, economic, now)
+            raw["flussi_capitale"], result, economic, now,
+            legacy_completed_at=legacy_capital_completed_at)
     return result
 
 # KDD-19: economic context from bounded chain and protocol observations.
