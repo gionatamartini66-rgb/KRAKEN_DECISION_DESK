@@ -774,7 +774,9 @@ def _book_levels(raw):
             if not isinstance(row,(list,tuple)) or len(row)!=2:raise ValueError("livello")
             levels.append([str(number(row[0],positive=True)),str(number(row[1],positive=True))])
         prices=[number(v[0]) for v in levels]
-        if any((b>=a if side=="bids" else b<=a) for a,b in zip(prices,prices[1:])):
+        if side=="bids" and all(a<b for a,b in zip(prices,prices[1:])):
+            levels.reverse()
+        elif any((b>=a if side=="bids" else b<=a) for a,b in zip(prices,prices[1:])):
             raise ValueError("livelli non ordinati")
         result[side]=levels
     if number(result["bids"][0][0])>number(result["asks"][0][0]):raise ValueError("book incrociato")
@@ -841,9 +843,12 @@ def collect_targeted(contracts, account, topology, *, previous=None, previous_bo
             raw=_read("orderbook?symbol="+contract,request)
             received=_moment(clock()); observed=_server_time(raw,received)
             if not _fresh(observed,received,minutes=5):raise ValueError("book scaduto")
+            if raw.get("symbol",contract)!=contract or raw["orderBook"].get("symbol",contract)!=contract:
+                raise ValueError("contratto book")
+            _book_levels(raw["orderBook"])
             books[contract]={"stato":"OSSERVATO","contratto":contract,"fonte":BASE+"orderbook?symbol="+contract,
                 "osservato_utc":observed.isoformat(),"acquisito_utc":received.isoformat(),
-                "livelli":_book_levels(raw["orderBook"])}
+                "livelli":raw["orderBook"]}
         except (OSError,ValueError,TypeError,KeyError,ArithmeticError,RuntimeError) as exc:
             books[contract]={"stato":"NON_ACQUISITO","motivo":type(exc).__name__}
     return {"schema":TARGETED_SCHEMA,"richiesti":wanted,"roster":roster,"topologia":topology,

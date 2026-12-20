@@ -29,6 +29,32 @@ def _stamp(value, now, ttl=900):
     age = (moment(now)-moment(value)).total_seconds()
     return "RECENTE" if -5 <= age <= ttl else "STORICO" if age > ttl else "NON_VERIFICATO"
 
+def _pair_matches(sym, base, pair):
+    return pair == base+":USD" or (
+        sym=="PF_XBTUSD" and base=="BTC" and pair=="XBT:USD")
+
+
+def _identity(sym, base, expiry):
+    root = "XBT" if base=="BTC" and sym.startswith(("PF_XBTUSD","FF_XBTUSD_")) else base
+    if sym.startswith("PF_"):
+        return expiry is None and sym=="PF_"+root+"USD"
+    return expiry is not None and sym=="FF_"+root+"USD_"+moment(expiry).strftime("%y%m%d")
+
+
+def _ticker_matches(t, sym, base, expiry):
+    if (t.get("symbol")!=sym or not _pair_matches(sym,base,t.get("pair"))
+            or t.get("suspended") is not False or t.get("quote","USD")!="USD"
+            or t.get("type","flexible_futures")!="flexible_futures"
+            or t.get("base",base)!=base or t.get("underlying",base)!=base):
+        return False
+    if any(t.get(k) is not None and (not expiry or moment(t[k])!=moment(expiry))
+           for k in ("expiry","lastTradingTime","expirationDate","maturityTime")):
+        return False
+    if expiry:
+        return t.get("tag","fixed") in ("fixed","month","quarter","semiannual","week")
+    return t.get("tag","perpetual" if t["pair"]==base+":USD" else None)=="perpetual"
+
+
 def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, acquired_ticker=None):
     """Same public responses as KDD-16/#97; identity per contract, not per token.
     Does not assert personal eligibility or turn international margin levels into EEA rules.
@@ -64,6 +90,8 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, a
                 continue
             expiry = r.get("lastTradingTime") or r.get("expiry") or r.get("expirationDate")
             if expiry is not None: expiry=moment(expiry).isoformat()
+            if not _identity(sym,base,expiry) or r.get("underlying",base)!=base:
+                continue
             row = {"contratto":sym,"sottostante":alias(base),"base":base,"quote":"USD","tipo":kind,
                    "scadenza_utc":expiry, "contract_size":s(n(r["contractSize"],positive=True)),
                    "tick_size":s(n(r["tickSize"],positive=True)),
@@ -78,9 +106,11 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, a
                    "catalogo_utc":moment(observed_catalog).isoformat(),
                    "ticker":None}
             t = by_ticker.get(sym)
-            if t and tc[sym]==1 and t.get("pair")==r["pair"] and t.get("suspended") is False:
+            if t and tc[sym]==1 and _ticker_matches(t,sym,base,expiry):
                 last=moment(t["lastTime"])
                 if last>moment(observed_ticker): raise ValueError("ticker futuro")
+                if t["pair"]!=r["pair"]:
+                    row.update(pair_catalogo=r["pair"],pair_ticker=t["pair"])
                 row["ticker"]={"mark_usd":s(n(t["markPrice"],positive=True)),
                     "index_usd":s(n(t["indexPrice"],positive=True)), "osservato_utc":moment(observed_ticker).isoformat(),
                     "ticker_server_utc":moment(observed_ticker).isoformat(),
@@ -103,6 +133,10 @@ def markets_at_read(source, now):
             sym=symbol(r["contratto"])
             if sym in seen or r["quote"]!="USD" or alias(symbol(r["base"]))!=r["sottostante"]:
                 raise ValueError("identity")
+            if ("pair_catalogo" in r or "pair_ticker" in r) and (
+                    not _identity(sym,r["base"],r["scadenza_utc"]) or r["tipo"]!="PERPETUAL"
+                    or r["pair_catalogo"]!=r["base"]+":USD" or not _pair_matches(sym,r["base"],r["pair_ticker"])):
+                raise ValueError("alias incoerente")
             seen.add(sym)
             cat=_stamp(r["catalogo_utc"],now)
             tick=r.get("ticker")

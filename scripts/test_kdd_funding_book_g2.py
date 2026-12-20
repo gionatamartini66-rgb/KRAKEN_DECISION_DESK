@@ -11,6 +11,49 @@ T = dt.datetime(2026, 10, 25, 18, 0, tzinfo=UTC)
 
 
 class FundingBookTests(unittest.TestCase):
+    def test_mobile_net_and_rotation(self):
+        import costi_spot as costs
+        from mercati_spot import operational_route_id
+        from decimal import Decimal
+        rules=dict(lot_decimals=3,pair_decimals=2,ordermin="0.001",costmin="0.01")
+        route=dict(modello="MANUALE_DUE_GAMBE",tipo="PERCORSO_INCROCIATO_NON_ATTESTATO_PRO",
+                   coppia_operativa="AAA/USDC",pair_keys=["AAAUSD","USDCUSD"],
+                   mercati_sottostanti=["AAA/USD","USDC/USD"],condizioni=[rules,dict(rules,ordermin="5")])
+        route["percorso_id"]=operational_route_id(route)
+        def book(price):
+            return {"bids":[[price,"100"]],"asks":[[price,"100"]]}
+        books=[book("10"),book("1")]
+        fees=["0.001","0.001"]
+        for qty,expected in [("0.5","MINIMO_OPERATIVO_NON_RAGGIUNTO"),("0.51","SIMULAZIONE_COMPLETA_NON_APPROVATA")]:
+            result=costs.simulate_operational_route(route,books,side="sell",input_amount=qty,fee_rates=fees)
+            self.assertEqual(result["stato"],expected)
+        target=costs.sale_for_net(route,books,"2","5",fees)
+        self.assertEqual(target["lordo_base"],"0.502")
+        self.assertFalse(target["parita_esatta"])
+        self.assertGreater(Decimal(target["netto_usdc"]),5)
+        self.assertEqual(costs.sale_for_net(route,books,"0.5","5",fees)["stato"],"NETTO_NON_RAGGIUNGIBILE")
+        cases=costs.rotation_outcome(route,books,"20",fees,
+            {k:[book(v),book("1")] for k,v in (("tesi","12"),("contrario","8"))},fees,"21")["scenari"]
+        for k in ("contro_mantenimento","contro_liquidita"):
+            self.assertGreater(Decimal(cases["tesi"][k]),0)
+            self.assertLess(Decimal(cases["contrario"][k]),0)
+
+    def test_mobile_effect(self):
+        shocks={"comune":{"X":"-0.1","Y":"-0.1"},"diverso":{"X":"-0.2","Y":"0.1"}}
+        a,b=[p.allocation_effect({"X":x,"Y":80-x},{"USDC":19},shocks) for x in (40,70)]
+        key="valore_finale_ipotetico_eur"
+        self.assertEqual(a[key]["comune"],b[key]["comune"])
+        self.assertNotEqual(a[key]["diverso"],b[key]["diverso"])
+        self.assertEqual((a["spot_totale_eur"],a["investito_eur"]),("99","80"))
+        self.assertNotEqual(a["hhi_spot"],b["hhi_spot"])
+        bars=[{"time":i*86400,"close":100 if i==0 else 200 if i==60 else 150} for i in range(91)]
+        daily={"serie_ohlcv_chiuse":bars,"chiusura_utc":dt.datetime.fromtimestamp(91*86400,UTC).isoformat()}
+        rows=[{"token":t,"analisi_4tf":{"coppia":t+"/USD","timeframe":{"1D":daily}}} for t in ("AAA","BBB")]
+        w=p.aligned_windows(rows)["finestre_giorni"]
+        self.assertEqual([w[k]["rendimenti"]["AAA"] for k in ("30","90")],["-0.25","0.5"])
+        rows[0]["analisi_4tf"]["coppia"]="AAA/EUR"
+        with self.assertRaises(p.PacketError):p.aligned_windows(rows)
+
     def test_kdd12_trade_volume_signed_read_only_and_denial(self):
         import base64,io,tempfile,urllib.parse
         from pathlib import Path
