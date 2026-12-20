@@ -1612,12 +1612,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/gpt":
             query=urllib.parse.parse_qs(url.query,keep_blank_values=True)
-            if query not in ({},{"storico":["1"]}):
+            selected=query.get("origine",[None])[0]
+            if query not in ({},{"storico":["1"]}) and not (
+                    query=={"origine":[selected]} and selected and re.fullmatch("[0-9a-f]{64}",selected)):
                 self.send_html(400,"<h1>Parametri proposta non validi</h1>")
                 return
             try:
                 from scripts import kdd_drive_exchange as exchange
-                self.send_html(200, exchange.render_page(TOKEN,include_history=bool(query)))
+                self.send_html(200, exchange.render_page(TOKEN,include_history="storico" in query,selected=selected))
             except Exception:
                 self.send_html(503, "<h1>Ponte Drive non disponibile</h1>"
                                    "<p>Il KDD Spot resta accessibile.</p>")

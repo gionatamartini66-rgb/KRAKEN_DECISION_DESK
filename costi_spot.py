@@ -929,3 +929,61 @@ def personal_route_rates(route, observation):
         rates.append(format(Decimal(r["taker_pct"])/100,"f"))
     if len(rates)!=len(route["pair_keys"]):raise ValueError("Gambe fee")
     return rates
+
+
+def sale_for_net(route, books, available, target_usdc, fee_rates):
+    """Lotto minimo con ricavo almeno pari al netto richiesto, su book già validati."""
+    from fractions import Fraction
+    from decimal import Decimal
+    target=Fraction(Decimal(str(target_usdc)))
+    free=Fraction(Decimal(str(available)))
+    precision=route["condizioni"][0]["lot_decimals"]
+    if (target<=0 or free<=0 or type(precision) is not int or not 0<=precision<=30
+            or free>10**30 or route["tipo"]=="CAMBIO_NATIVO"):
+        raise ValueError("Obiettivo, saldo o lotto non valido")
+    step=Fraction(1,10**precision)
+    low,high=1,free//step
+    best=None
+    while low<=high:
+        mid=(low+high)//2
+        trial=simulate_operational_route(route,books,side="sell",input_amount=mid*step,
+                                         fee_rates=fee_rates,consume=True)
+        status=trial["stato"]
+        if status=="PROFONDITA_INSUFFICIENTE":
+            high=mid-1
+        elif status=="MINIMO_OPERATIVO_NON_RAGGIUNTO" or (
+                status=="SIMULAZIONE_COMPLETA_NON_APPROVATA" and trial["output_esatto"]<target):
+            low=mid+1
+        elif status=="SIMULAZIONE_COMPLETA_NON_APPROVATA":
+            best=trial
+            high=mid-1
+        else:
+            return {"stato":status}
+    if not best:
+        return {"stato":"NETTO_NON_RAGGIUNGIBILE"}
+    return {"stato":"NETTO_SIMULATO","lordo_base":best["input_richiesto"],
+            "netto_usdc":best["output_netto_ipotetico"],"target_usdc":str(target_usdc),
+            "parita_esatta":best["output_esatto"]==target,"gambe":best["gambe"],
+            "residui":best["residui"],"commissioni":best["commissioni"]}
+
+
+def rotation_outcome(route, books, capital, fees, exit_books, exit_fees, hold_net_usdc):
+    """Scenari espliciti in USDC. Anche l'uscita deve superare minimi e profondità."""
+    from decimal import Decimal
+    buy=simulate_operational_route(route,books,side="buy",input_amount=capital,fee_rates=fees)
+    if buy["output_netto_ipotetico"] is None:
+        return {"stato":"INGRESSO_NON_CALCOLABILE","ingresso":buy}
+    cash=Decimal(str(capital))
+    hold=Decimal(str(hold_net_usdc))
+    if not hold.is_finite() or hold<0:raise ValueError("Mantenimento")
+    results={}
+    for name,ladders in exit_books.items():
+        sale=simulate_operational_route(route,ladders,side="sell",
+                input_amount=buy["output_netto_ipotetico"],fee_rates=exit_fees)
+        row={"uscita":sale}
+        if sale["output_netto_ipotetico"] is not None:
+            net=Decimal(sale["output_netto_ipotetico"])+Decimal(buy["residui"].get("USDC","0"))
+            row.update(netto_usdc=str(net),contro_liquidita=str(net-cash),contro_mantenimento=str(net-hold))
+        results[name]=row
+    return {"stato":"IPOTESI","ingresso":buy,"scenari":results,
+            "limite":"Mantenimento netto fornito a pari orizzonte. Residui diversi da USDC esclusi e distinti."}

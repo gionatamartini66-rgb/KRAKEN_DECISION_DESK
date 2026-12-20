@@ -157,7 +157,7 @@ def _inventory(reader: DriveReader, folder_id: str, deadline: float, *,
                 raise EvidenceFailure("NOME_FILE_MANCANTE")
             if economic_request_id is not None:
                 match=index.ECONOMIC.fullmatch(name)
-                if match is None or match[1]!=economic_request_id:
+                if match is None or match[1]!=(index.request_key(economic_request_id) if name.startswith("A ") else economic_request_id):
                     continue
                 if not attest_current and (file.get("trashed") is not False or file.get("parents") != [folder_id]):
                     raise EvidenceFailure("PROVENIENZA_EVIDENZA_NON_ATTESTATA")
@@ -243,6 +243,10 @@ def _select_candidates(files: list[dict]) -> tuple[str, str, list[dict], list[di
     digest = digests.pop()
     dossier_name, index_name = index.names(stamp, digest)
     indices, dossiers = named.get(index_name, []), named.get(dossier_name, [])
+    mobile=named.get(index.mobile_name(stamp,digest),[])
+    if mobile and dossiers:
+        raise EvidenceFailure("DOPPIA_PUBBLICAZIONE")
+    dossiers=dossiers or mobile
     if not dossiers:
         raise EvidenceFailure("DOSSIER_INDICIZZATO_NON_ARRIVATO")
     if len(indices) + len(dossiers) > MAX_DOWNLOADS:
@@ -345,7 +349,7 @@ def _read_current(reader: DriveReader, stamp: str, digest: str, indices: list[di
         _, _, expected_index = index.publication(handoff, raw)
     except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise EvidenceFailure("SCHEMA_TRASPORTO_INVALIDO") from exc
-    if expected_index != manifest:
+    if expected_index != manifest or any(d["name"]!=manifest["dossier"] for d in dossiers):
         raise EvidenceFailure("INDICE_E_DOSSIER_DISCORDANTI")
     file = dossiers[0]
     selected = Dossier(file["id"], file["name"], digest, raw_sha,
@@ -682,7 +686,8 @@ def kdd_get_economic_evidence(reader, folder_id, origin, request_id, *,
         raw,raw_sha=_read_identical(reader,files,sizes,deadline)
         evidence=_canonical_object(raw)
         digest=hashlib.sha256(raw[:-1]).hexdigest()
-        if (files[0]["name"]!=index.economic_name(request_id,digest)
+        if (files[0]["name"] not in (index.economic_name(request_id,digest),
+                index.economic_name(request_id,digest,evidence["pubblico"]["ticker_utc"]))
                 or evidence.get("request_id")!=request_id):
             raise EvidenceFailure("IDENTITA_EVIDENZA_DISCORDE")
         second,_=_inventory(reader,folder_id,deadline,attest_current=attest is not None,

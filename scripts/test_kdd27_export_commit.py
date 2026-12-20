@@ -148,7 +148,7 @@ class ExportCommitRaceTests(unittest.TestCase):
         blobs={}
         old_index_id=None
         old_dossier_id=None
-        for i,path in enumerate(sorted(self.folder.glob("kdd_handoff*json"))):
+        for i,path in enumerate(sorted(self.folder.glob("*.json"))):
             raw=path.read_bytes()
             file_id="actual-"+str(i)
             files.append(retrieval_fixture.file_metadata(path.name,file_id,raw))
@@ -237,7 +237,7 @@ class ExportCommitRaceTests(unittest.TestCase):
         files=[]
         blobs={}
         selected={}
-        for i,path in enumerate(sorted(self.folder.glob("kdd_handoff*json"))):
+        for i,path in enumerate(sorted(self.folder.glob("*.json"))):
             fid="recovery04-"+str(i)
             files.append(retrieval_fixture.file_metadata(path.name,fid,path.read_bytes()))
             blobs[fid]=path.read_bytes()

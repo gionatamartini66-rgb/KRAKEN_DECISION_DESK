@@ -731,6 +731,42 @@ class FuturesAccountEconomicsTests(unittest.TestCase):
         self.assertEqual(self.fe.walk_book(b,4,mark=100)["stato"],"PROFONDITA_INSUFFICIENTE")
         self.assertEqual(Decimal(self.fe.margin_requirements(1000,1000,"A")["im_usd"]),100)
         with self.assertRaises(ValueError):self.fe.margin_requirements(1000,1000,None)
+    def test_mobile_contract_and_depth(self):
+        import kdd_futures_flow as flow
+        import kdd_futures_economics as fe
+        import copy,json
+        stamp="2026-12-20T12:00:00+00:00"
+        now=flow._date(stamp)
+        names=["PF_XBTUSD","PF_ETHUSD"]
+        catalog=[dict(symbol=s,base=a,pair=a+":USD",quote="USD",type="flexible_futures",tradfi=False,
+                      tradeable=True,contractSize=1,tickSize=1) for s,a in zip(names,["BTC","ETH"])]
+        ticks=[dict(symbol=s,pair=a+":USD",suspended=False,tag="perpetual",markPrice=100,
+                    indexPrice=100,lastTime=stamp,fundingRate=0) for s,a in zip(names,["XBT","ETH"])]
+        original={"bids":[[98,2],[99,1]],"asks":[[101,1],[102,2]]}
+        def fetch(url,timeout):
+            return json.dumps(dict(result="success",serverTime=stamp,instruments=catalog,
+                                   tickers=ticks,orderBook=original)).encode()
+        raw=flow.collect_targeted(names,None,None,clock=lambda:now,request=fetch)
+        self.assertEqual(raw["richieste_pubbliche"],4)
+        self.assertEqual(raw["mercati"]["righe"][0]["pair_ticker"],"XBT:USD")
+        for sym in names:
+            book=raw["books"][sym]
+            self.assertEqual(book["livelli"],original)
+            view=flow.book_at_read(book,sym,now)
+            self.assertEqual(view["stato"],"RECENTE")
+            for size in (-2,2):
+                self.assertEqual(fe.walk_book(view,size,mark=100),
+                    fe.walk_book(dict(original,bids=original["bids"][::-1]),size,mark=100))
+        for bids in ([],[[90,1],[90,2]],[[91,1],[92,1],[90,1]],[[0,1]],[[90,-1]],[[102,1]]):
+            with self.assertRaises(ValueError):flow._book_levels(dict(original,bids=bids))
+        for patch in (dict(symbol="PF_ETHUSD"),dict(pair="XBT:EUR"),dict(base="ETH"),dict(tag="quarter"),
+                      dict(underlying="ETH"),dict(expiry=stamp),dict(type="inverse")):
+            bad=[dict(ticks[0],**patch)]
+            if patch.get("symbol"):bad.append(ticks[1])
+            rows=fe.contract_catalog({"instruments":catalog},{"tickers":bad},
+                                     observed_catalog=now,observed_ticker=now)["righe"]
+            self.assertFalse(any(r["ticker"] for r in rows))
+
     def test_comparison_and_breach(self):
         from decimal import Decimal
         kw=dict(origin_eur=2000,spot_exposure=1000,available_eur=1000,futures_signed_base=0,mark_usd=100,

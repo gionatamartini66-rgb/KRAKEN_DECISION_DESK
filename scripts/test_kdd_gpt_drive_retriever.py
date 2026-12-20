@@ -1145,6 +1145,21 @@ class EconomicCircuitTests(unittest.TestCase):
                     {"requested_page_token":None,"response":{"files":[],"next_page_token":"opaque"}},
                     {"requested_page_token":"opaque","response":{"files":listing,"next_page_token":None}}]}
                 (path/(phase+".json")).write_bytes(r.canonical(scan))
+        raw_origin=bridge.canonical(origin)+b"\n"
+        title,idx_name,manifest=index.publication(origin,raw_origin)
+        idx_bytes=index.canonical(manifest)+b"\n"
+        capture_folder("observations",obs_id,[(meta(idx_name,"index001",idx_bytes,obs_id),idx_bytes)])
+        capture_folder("updates","updates123",[])
+        capture_folder("dossiers","dossiers123",[])
+        def sources():
+            return connector.observation_sources(capture,obs_id,"dossiers123","updates123")
+        with self.assertRaisesRegex(ValueError,"transito"):
+            connector.dossier_step(sources(),now=when)
+        capture_folder("dossiers","dossiers123",[(meta(title,"dossier001",raw_origin,"dossiers123"),raw_origin)])
+        for ident in (None,"dossier001"):
+            verified=connector.dossier_step(sources(),ident,now=when)
+            self.assertEqual(verified["sha256_byte"],hashlib.sha256(raw_origin).hexdigest())
+            self.assertEqual(verified["contesto_kdd"]["snapshot_id"],origin["packet_sha256"])
         def step(p):
             return connector.proposal_deposit_step(p,origin,archive_folder=archive_id,
                 return_folder=return_id,capture=capture,now=when)
@@ -1360,7 +1375,10 @@ class EconomicCircuitTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):bridge.require_current_evidence(plan,origin,evidence)
             self.assertEqual((self.sync/row["handoff_file"]).read_bytes(),raw)
 
-    def test_kdd28_targeted_v004_real_archive_and_expiry(self):
+    def test_mobile_public_alias_to_chrome(self):
+        self.test_kdd28_targeted_v004_real_archive_and_expiry(mobile=True)
+
+    def test_kdd28_targeted_v004_real_archive_and_expiry(self,mobile=False):
         import contextlib
         from scripts import kdd27_runtime as rt, kdd27_service as service
         from scripts import kdd_drive_exchange as ex, kdd_bridge_g2 as bridge
@@ -1410,6 +1428,13 @@ class EconomicCircuitTests(unittest.TestCase):
             elif "orderbook?symbol=" in url:
                 data["orderBook"]={"bids":[[100,100]],"asks":[[100,100]]}
             else:raise AssertionError(url)
+            if mobile:
+                if "instruments" in data:
+                    data["instruments"][0].update(base="BTC",pair="BTC:USD")
+                if "tickers" in data:
+                    data["tickers"][0]["tag"]="perpetual"
+                if "orderBook" in data:
+                    data["orderBook"]["bids"].insert(0,[99,100])
             return json.dumps(data).encode()
         with contextlib.ExitStack() as stack:
             for obj,k,val in ((rt,"private_root",lambda:root),
@@ -1502,9 +1527,16 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(Decimal(comp["capitale_iniziale_eur"]),2980)
             self.assertEqual(comp["riconciliazione_saldi_log"]["stato"],"CONFRONTO_PUNTUALE_NON_STORICO_INTEGRALE")
             # Public path cannot touch a private Futures endpoint or expose the archive.
+            if mobile:
+                for sub in ("Dossier","Aggiornamenti"):
+                    (self.sync/sub).mkdir()
             public_id=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"])["request_id"]
             pub=rt._real_economic_producer(store,public_id,**{**kwargs,"futures_fetch":lambda *a: self.fail("private Futures request")})
             pe=rt.read_economic_evidence(request_id=public_id,root=root)["payload"]
+            if mobile:
+                self.assertTrue(pub["handoff_file"].startswith("Aggiornamenti/A "))
+                self.assertNotIn(public_id,pub["handoff_file"])
+                self.assertEqual((self.sync/pub["handoff_file"]).read_bytes(),bridge.canonical(pe)+b"\n")
             self.assertFalse(bridge.wallet.futures_private_content(pe["futures"]))
             self.assertNotIn("storico_contabile",pe["futures"])
             self.assertEqual(pub["economic_status"],"PRONTO_LOCALE")

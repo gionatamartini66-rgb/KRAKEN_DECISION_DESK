@@ -80,6 +80,53 @@ class DriveUIHandoffTests(unittest.TestCase):
         folder=bridge.private_directory(bridge.OUTBOX,create=True)
         bridge.exclusive_json(folder,bridge.digest(bundle)+".json",bundle)
 
+    def test_mobile_selection(self):
+        from zoneinfo import ZoneInfoNotFoundError
+        from scripts import kdd27_runtime as rt
+        for stamp,prefix in (("2026-12-20T23:15Z","21-12 00.15"),("2026-07-20T23:15Z","21-07 01.15"),
+                             ("2026-03-29T01:00Z","29-03 03.00"),("2026-10-25T01:00Z","25-10 02.00")):
+            with mock.patch.object(index,"ZoneInfo",side_effect=ZoneInfoNotFoundError):
+                self.assertTrue(index.label(stamp,"abcd").startswith(prefix))
+        for sub in ("Dossier","Aggiornamenti"):
+            (self.sync/sub).mkdir()
+        older=self._prospective_fixture(fixtures.T)
+        newer=self._prospective_fixture(fixtures.T+dt.timedelta(seconds=2))
+        for item in (older,newer):
+            self._persist_bundle(item)
+            name=exchange._export_bundle(item)
+            self.assertTrue(name.startswith("Dossier/D "))
+            self.assertEqual((self.sync/name).read_bytes(),bridge.canonical(item)+b"\n")
+        oid=older["packet_sha256"]
+        self.assertIn("origine="+oid,exchange.evidence_archive_page())
+        page=exchange.render_page("synthetic",selected=oid)
+        self.assertIn("value='"+oid+"'",page)
+        with mock.patch.object(rt,"Store") as store:
+            store.return_value.enqueue_economic.return_value={"request_id":"test"}
+            exchange.handle("evidenze",bridge.canonical({"snapshot_origine":oid,"tokens":["ADA","ETH"]}))
+            store.return_value.enqueue_economic.assert_called_once_with(oid,["ADA","ETH"])
+        self.assertIn(Path(name).name,exchange.latest_export())
+
+    def test_mobile_map(self):
+        def row(t,candidate):
+            node={"serie_ohlcv_chiuse":[{"close":1}]*200,"candele_chiuse":200}
+            frames={k:{"evidenza_4tf":dict(node)} if candidate else dict(node) for k in ("15m","1H","4H","1D")}
+            return {"token":t,("analisi_candidato_4tf" if candidate else "analisi_4tf"):{"coppia":t+"/USD","timeframe":frames}}
+        for n,m in [(10,4),(3,2)]:
+            packet={"patrimonio":{"posizioni":[row("FET",False)]+[row("T"+str(i),False) for i in range(n-1)]},
+                    "opportunita_esterne_scanner":[row("FET",True),row("FIDD",True)]+[row("K"+str(i),True) for i in range(m-2)],
+                    "terminale":{"dato":0}}
+            packet["avvio_chat"]=bridge.wallet.reading_map(packet)
+            a=bridge.wallet.inspect_packet(packet)
+            self.assertTrue(a["mappa_coerente"])
+            self.assertEqual([sum(v[5] for v in a["mappa"]["serie"] if v[0]==k) for k in ("posizioni","candidati")],[800*n,800*m])
+            del packet["terminale"]
+            packet["opportunita_esterne_scanner"][0]["analisi_candidato_4tf"]["timeframe"].pop("4H")
+            packet["patrimonio"]["posizioni"][1]["analisi_4tf"]["coppia"]="ZZ/USD"
+            bad=bridge.wallet.inspect_packet(packet)
+            self.assertEqual(len(bad["anomalie_serie"]),5)
+            self.assertIn("terminale",bad["sezioni_discordi"])
+            with self.assertRaises(bridge.BridgeError):bridge.strict_json(bridge.canonical(packet)[:-20])
+
     def test_kdd252629_drive_only_two_deposits_and_review(self):
         import serve,threading,time
         from http.server import ThreadingHTTPServer
@@ -124,7 +171,7 @@ class DriveUIHandoffTests(unittest.TestCase):
         db=deposit(b);second=drive.returned
         self.assertEqual(len(drive.files),2)
         self.assertEqual([x[0] for x in drive.trace],["archive","read","return","archive","read","return"])
-        self.assertTrue(da["archivio"]["nome"].startswith("Proposta_"))
+        self.assertTrue(da["archivio"]["nome"].startswith("P "))
         self.assertNotEqual(da["archivio"]["nome"],db["archivio"]["nome"])
         # Duplicate deposit and delayed publication do not overwrite B.
         self.assertEqual(deposit(b)["stato"],"GIA_CORRENTE")
@@ -184,6 +231,11 @@ class DriveUIHandoffTests(unittest.TestCase):
                 self.assertNotIn("/gpt/decisione",body)
                 self.assertIn("https://drive.google.com/drive/folders/archive123",body)
             finally:server.shutdown();server.server_close();thread.join(3)
+        previous=self._prospective_fixture(moment-dt.timedelta(minutes=1))
+        self._persist_bundle(previous)
+        selected=exchange.render_page("synthetic",selected=previous["packet_sha256"])
+        self.assertIn("value='"+previous["packet_sha256"]+"'",selected)
+        self.assertIn(b["scenario"],selected)
         # Later market observations from genuine producer, different holdings.
         later=self._prospective_fixture(moment+dt.timedelta(days=1,minutes=1),prices=(2.,2100.),quantities=("1","2"))
         latest=self._prospective_fixture(moment+dt.timedelta(days=1,minutes=2),prices=(3.,2500.))

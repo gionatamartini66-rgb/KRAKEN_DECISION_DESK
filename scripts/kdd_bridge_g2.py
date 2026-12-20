@@ -549,6 +549,7 @@ def prepare(root=None, *, now=None, _fixture=False):
               "packet_sha256": digest(pkt), "preparato_utc": moment.isoformat(timespec="seconds"),
               "provenienza": "KDD_LOCALE_DICHIARATA_NON_AUTENTICATA",
               "trasporto": "MANUALE_NON_ESEGUITO"}
+    if len(canonical(result))+1>MAX_BYTES:raise BridgeError("Dossier oltre il limite di trasporto")
     read_context(result, now=moment)
     return result
 
@@ -1416,6 +1417,9 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
                 "limite":"Se conto/topologia non verificati, soltanto variazioni ipotetiche pubbliche: nessun saldo, margine disponibile o patrimonio complessivo attribuito."}
             if "commissioni_spot" in view:
                 result["contratto_proposta"]["confronto_prospettico"]["commissioni_personali_spot"] = 'fee_rates="PERSONALI" per operazioni Spot native/manuali con tariffa osservata; sintetiche e Futures restano ipotesi distinte.'
+    result["verifica_lettura"]=wallet.inspect_packet(pkt)
+    if result["verifica_lettura"]["mappa_coerente"] is False:
+        result["verifica_lettura"]["stato"]="PARZIALE_RIVERIFICARE_SEZIONI_DISCORDI"
     return result
 
 
@@ -1794,7 +1798,8 @@ def _economic_comparison(proposal,bundle,context,spec,created,*,economic_evidenc
         after=total(q,c)
         asset_values={t:Decimal(_shown(n*reference[t]["p"])) for t,n in q.items()}
         cash_values={t:Decimal(_shown(n*_fx_fraction(marks,t))) if n else Decimal(0) for t,n in c.items()}
-        results[name]={"allocazione_eur":{t:str(v) for t,v in asset_values.items()},
+        results[name]={"concentrazione":wallet.allocation_effect(asset_values,cash_values,{}),
+                       "allocazione_eur":{t:str(v) for t,v in asset_values.items()},
                        "liquidita_eur":{t:str(v) for t,v in cash_values.items()},
                        "pesi_investito_pct":wallet.allocation_weights(asset_values),
                        "pesi_spot_cash_incluso_pct":wallet.allocation_weights({**asset_values,**cash_values}),
@@ -2197,6 +2202,10 @@ def prospective_html_from_comparison(view):
         parts.append("<p><b>"+esc(name.capitalize())+"</b> · costi ipotetici EUR "+esc(row["costo_eur_ipotetico"])
                      +" · cassa EUR ipotetica "+esc(row["cash_eur_ipotetico"])+"</p>"
                      +"<p>Quantità simulate: "+esc(", ".join(t+" "+v for t,v in row["quantita"].items()))+"</p>")
+        if "concentrazione" in row:
+            risk=row["concentrazione"]
+            parts.append("<p>HHI Spot su "+esc(risk["spot_totale_eur"])+" EUR · "+esc(risk["hhi_spot"])+
+                         " · HHI investito su "+esc(risk["investito_eur"])+" EUR · "+esc(risk["hhi_investito"])+"</p>")
         if "fee_simulate_tariffe_personali_eur" in row:
             parts.append("<p>Commissioni simulate su tariffe personali osservate EUR "+esc(row["fee_simulate_tariffe_personali_eur"])
                 +" · su tariffe ipotetiche EUR "+esc(row["fee_simulate_tariffe_ipotetiche_eur"])+"</p>")
@@ -2301,11 +2310,20 @@ PROPOSAL_RETURN_NAME = "proposta_portafoglio.json"
 _DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{6,128}\Z")
 
 
-def proposal_archive_name(proposal, raw=None):
+def proposal_archive_name(proposal, raw=None, *, legacy=False):
     """Human-recognisable UTC date/time first; immutable logical identity last."""
     if not proposal_shape(proposal) or not CODE.fullmatch(str(proposal["proposta_id"])):
         raise BridgeError("Documento proposta non valido")
     created=instant(proposal["creato_utc"])
+    if not legacy:
+        from scripts.kdd_drive_index import label
+        actions={r.get("azione") for r in proposal["posizioni"]}
+        subject=("Futures" if proposal["schema"]==SCHEMA_FUTURES else
+                 "Rotazione" if "RUOTARE" in actions else
+                 "Riduzione" if actions & {"ALLEGGERIRE","USCIRE"} else
+                 "Acquisto" if "INCREMENTARE" in actions else "Attesa")
+        sha=hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()
+        return "P "+subject[:3]+" "+label(created.isoformat(),sha)+" "+subject+"_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+sha+".json"
     return ("Proposta_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+
             proposal["proposta_id"]+"_"+hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()+".json")
 
@@ -2325,7 +2343,7 @@ def _check_archive_reference(proposal, ref, *, now=None, raw=None):
             or set(ref)!={"file_id","folder_id","nome","sha256_byte","conservato_utc"}
             or any(not isinstance(ref[k],str) or not _DRIVE_ID.fullmatch(ref[k])
                    for k in ("file_id","folder_id"))
-            or ref["nome"]!=proposal_archive_name(proposal,raw)
+            or ref["nome"] not in (proposal_archive_name(proposal,raw),proposal_archive_name(proposal,raw,legacy=True))
             or ref["sha256_byte"]!=hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()
             or not instant(proposal["creato_utc"])<=instant(ref["conservato_utc"])<=moment):
         raise BridgeError("Riferimento archivio Drive incoerente")
@@ -2345,7 +2363,7 @@ def proposal_archive_reference(raw, metadata, folder_id, *, now=None):
     if not isinstance(metadata,dict):
         raise BridgeError("Metadati Drive assenti")
     if (metadata.get("parents")!=[folder_id] or metadata.get("trashed") is not False
-            or metadata.get("name")!=proposal_archive_name(proposal,raw)
+            or metadata.get("name") not in (proposal_archive_name(proposal,raw),proposal_archive_name(proposal,raw,legacy=True))
             or metadata.get("mimeType") not in ("application/json","application/octet-stream","text/plain")
             or str(metadata.get("size"))!=str(len(raw))):
         raise BridgeError("Identità originale Drive non verificabile")
@@ -2488,7 +2506,7 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
             pkt=obj.get("packet",{})
             if (obj.get("schema")!=SCHEMA_BUNDLE or data!=canonical(obj)+b"\n"
                     or digest(pkt)!=obj.get("packet_sha256")
-                    or (dossier_match and (dossier_match[2]!=digest(obj)
+                    or (dossier_match and (name!=idx.publication(obj,data)[0] or dossier_match[2]!=digest(obj)
                         or instant(idx.prepared_from_stamp(dossier_match[1]))!=instant(obj["preparato_utc"])))
                     or (legacy_match and name!="kdd_handoff_"+digest(obj)+".json")):
                 raise BridgeError("Originale dossier discordante")
@@ -2505,7 +2523,8 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
                 consider((observed,obj["packet_sha256"],"DOSSIER",obj,None,None))
         elif economic_match:
             if (data!=canonical(obj)+b"\n" or economic_match[2]!=digest(obj)
-                    or economic_match[1]!=obj.get("request_id")):
+                    or name not in (idx.economic_name(obj["request_id"],economic_match[2]),
+                                    idx.economic_name(obj["request_id"],economic_match[2],obj["pubblico"]["ticker_utc"]))):
                 raise BridgeError("Originale evidenza discordante")
             if obj.get("schema") not in (wallet.ECONOMIC_EVIDENCE_SCHEMA,wallet.FUTURES_EVIDENCE_SCHEMA):
                 raise BridgeError("Schema evidenza discordante")
