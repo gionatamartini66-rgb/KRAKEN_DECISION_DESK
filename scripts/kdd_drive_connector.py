@@ -620,7 +620,8 @@ def _proposal_evidence(folder,proposal):
         raise retriever.EvidenceFailure("INVENTARIO_EVIDENZA_MUTATO_RICATTURARE")
     obj=bridge.strict_json(raw)
     if (bridge.digest(obj)!=expected or raw!=bridge.canonical(obj)+b"\n"
-            or obj.get("request_id")!=idx.ECONOMIC.fullmatch(rows[0]["name"])[1]):
+            or rows[0]["name"] not in (idx.economic_name(obj["request_id"],expected),
+                idx.economic_name(obj["request_id"],expected,obj["pubblico"]["ticker_utc"]))):
         raise retriever.EvidenceFailure("EVIDENZA_ORIGINE_DISCORDE")
     return obj
 

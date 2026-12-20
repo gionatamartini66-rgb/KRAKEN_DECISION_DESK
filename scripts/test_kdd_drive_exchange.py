@@ -87,12 +87,14 @@ class DriveUIHandoffTests(unittest.TestCase):
                              ("2026-03-29T01:00Z","29-03 03.00"),("2026-10-25T01:00Z","25-10 02.00")):
             with mock.patch.object(index,"ZoneInfo",side_effect=ZoneInfoNotFoundError):
                 self.assertTrue(index.label(stamp,"abcd").startswith(prefix))
+        for sub in ("Dossier","Aggiornamenti"):
+            (self.sync/sub).mkdir()
         older=self._prospective_fixture(fixtures.T)
         newer=self._prospective_fixture(fixtures.T+dt.timedelta(seconds=2))
         for item in (older,newer):
             self._persist_bundle(item)
             name=exchange._export_bundle(item)
-            self.assertTrue(name.startswith("D "))
+            self.assertTrue(name.startswith("Dossier/D "))
             self.assertEqual((self.sync/name).read_bytes(),bridge.canonical(item)+b"\n")
         oid=older["packet_sha256"]
         self.assertIn("origine="+oid,exchange.evidence_archive_page())
@@ -102,7 +104,7 @@ class DriveUIHandoffTests(unittest.TestCase):
             store.return_value.enqueue_economic.return_value={"request_id":"test"}
             exchange.handle("evidenze",bridge.canonical({"snapshot_origine":oid,"tokens":["ADA","ETH"]}))
             store.return_value.enqueue_economic.assert_called_once_with(oid,["ADA","ETH"])
-        self.assertIn(name,exchange.latest_export())
+        self.assertIn(Path(name).name,exchange.latest_export())
 
     def test_mobile_map(self):
         def row(t,candidate):
@@ -229,6 +231,11 @@ class DriveUIHandoffTests(unittest.TestCase):
                 self.assertNotIn("/gpt/decisione",body)
                 self.assertIn("https://drive.google.com/drive/folders/archive123",body)
             finally:server.shutdown();server.server_close();thread.join(3)
+        previous=self._prospective_fixture(moment-dt.timedelta(minutes=1))
+        self._persist_bundle(previous)
+        selected=exchange.render_page("synthetic",selected=previous["packet_sha256"])
+        self.assertIn("value='"+previous["packet_sha256"]+"'",selected)
+        self.assertIn(b["scenario"],selected)
         # Later market observations from genuine producer, different holdings.
         later=self._prospective_fixture(moment+dt.timedelta(days=1,minutes=1),prices=(2.,2100.),quantities=("1","2"))
         latest=self._prospective_fixture(moment+dt.timedelta(days=1,minutes=2),prices=(3.,2500.))

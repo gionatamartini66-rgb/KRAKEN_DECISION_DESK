@@ -422,6 +422,18 @@ def _publish_export_file(root, name, raw, *, before_commit=None):
             stage.unlink(missing_ok=True)
 
 
+def _mobile_root(root, folder, name):
+    """Le due sottocartelle attivano insieme la disposizione mobile."""
+    folders=[root/"Dossier",root/"Aggiornamenti"]
+    if not any(bridge._path_present(d) for d in folders):
+        return root
+    if not all(d.is_dir() and not d.is_symlink() for d in folders):
+        raise bridge.BridgeError("Cartelle mobili incomplete o non sicure")
+    if bridge._path_present(root/name):
+        raise bridge.BridgeError("Pubblicazione in transito nella cartella precedente")
+    return root/folder
+
+
 def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None, spot_fees_export_gate=None):
     """Same private FolderSync destination and immutable atomic publisher."""
     clock=clock or (lambda:bridge.checked_now(None))
@@ -445,11 +457,12 @@ def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None, 
                 row["token"] not in view["books"] for row in evidence["pubblico"]["righe"]):
             raise bridge.BridgeError("Evidenze scadute prima della pubblicazione")
     name=index.economic_name(evidence["request_id"],bridge.digest(evidence),evidence["pubblico"]["ticker_utc"])
+    root=_mobile_root(root,"Aggiornamenti",name)
     _publish_export_file(root,name,raw,before_commit=gate)
     fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:os.fsync(fd)
     finally:os.close(fd)
-    return name
+    return str((root/name).relative_to(EXCHANGE_ROOT))
 
 
 def proposal_evidence(proposal):
@@ -479,18 +492,20 @@ def _export_bundle(bundle, *, precommit=None):
             precommit(bundle, dossier, raw, name, index_raw)
     # The dossier is not shared before the first gate. A second gate occurs
     # exactly at the index rename, which is the publication commit marker.
-    if precommit is None:
-        _publish_export_file(root, dossier, raw)
-        _publish_export_file(root, name, index_raw)
-    else:
-        _publish_export_file(root, dossier, raw, before_commit=gate)
-        _publish_export_file(root, name, index_raw, before_commit=gate)
+    dest=_mobile_root(root,"Dossier",dossier) if dossier.startswith("D ") else root
+    options={} if precommit is None else {"before_commit":gate}
+    _publish_export_file(dest,dossier,raw,**options)
+    if dest!=root:
+        child_fd=os.open(dest,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(child_fd)
+        finally:os.close(child_fd)
+    _publish_export_file(root,name,index_raw,**options)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return dossier
+    return str((dest/dossier).relative_to(root))
 
 
 def _prepare_private_origin():
@@ -1615,7 +1630,10 @@ def latest_export():
             metadata = bridge.strict_json(manifest_raw)
             index.check_index(metadata, stamp, digest)
             dossier = metadata["dossier"]
-            raw = _read_local_publication(EXCHANGE_ROOT / dossier, index.MAX_DOSSIER_BYTES)
+            dest=EXCHANGE_ROOT
+            if dossier.startswith("D ") and bridge._path_present(dest/"Dossier"):
+                dest=_mobile_root(dest,"Dossier",dossier)
+            raw = _read_local_publication(dest / dossier, index.MAX_DOSSIER_BYTES)
             bundle = bridge.strict_json(raw)
             packet = bundle.get("packet")
             if (not isinstance(packet, dict) or bundle.get("schema") != bridge.SCHEMA_BUNDLE
@@ -1626,7 +1644,10 @@ def latest_export():
                     or index.publication(bundle, raw) != (dossier, manifest, metadata)):
                 raise bridge.BridgeError("Indice e dossier discordanti")
             # This attests only the selected local pair, not receipt on Drive.
-            return "Ultima coppia locale di esportazione: " + dossier
+            return "Ultima coppia locale di esportazione: " + dossier + " · Ricezione Drive non verificata"
+        sub=EXCHANGE_ROOT/"Dossier"
+        if sub.is_dir() and not sub.is_symlink():
+            names.update(p.name for p in sub.iterdir())
         if any(index.DOSSIER.fullmatch(name) for name in names):
             return "STOP FolderSync: esportazione corrente incompleta (indice assente)."
         if any(index.LEGACY.fullmatch(name) for name in names):

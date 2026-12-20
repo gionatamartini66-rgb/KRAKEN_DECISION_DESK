@@ -157,7 +157,7 @@ def _inventory(reader: DriveReader, folder_id: str, deadline: float, *,
                 raise EvidenceFailure("NOME_FILE_MANCANTE")
             if economic_request_id is not None:
                 match=index.ECONOMIC.fullmatch(name)
-                if match is None or match[1]!=economic_request_id:
+                if match is None or match[1]!=(index.request_key(economic_request_id) if name.startswith("A ") else economic_request_id):
                     continue
                 if not attest_current and (file.get("trashed") is not False or file.get("parents") != [folder_id]):
                     raise EvidenceFailure("PROVENIENZA_EVIDENZA_NON_ATTESTATA")

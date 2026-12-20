@@ -119,9 +119,16 @@ def latest_index_key(filenames):
 ECONOMIC = re.compile(r"(?:kdd_evidence_v001_|A "+MOBILE+r")([A-Za-z0-9._-]{1,80})_([0-9a-f]{64})\.json\Z")
 
 
+def request_key(request_id):
+    if not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",request_id):
+        raise ValueError("Identità richiesta non valida")
+    return hashlib.sha256(request_id.encode()).hexdigest()
+
+
 def economic_name(request_id, digest, observed=None):
     name=f"kdd_evidence_v001_{request_id}_{digest}.json"
     if observed:
+        request_id=request_key(request_id)
         name=f"A {label(observed,digest)}_{request_id}_{digest}.json"
     m=ECONOMIC.fullmatch(name)
     if m is None or m.groups()!=(request_id,digest):

@@ -2323,7 +2323,7 @@ def proposal_archive_name(proposal, raw=None, *, legacy=False):
                  "Riduzione" if actions & {"ALLEGGERIRE","USCIRE"} else
                  "Acquisto" if "INCREMENTARE" in actions else "Attesa")
         sha=hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()
-        return "P "+label(created.isoformat(),sha)+" "+subject+"_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+sha+".json"
+        return "P "+subject[:3]+" "+label(created.isoformat(),sha)+" "+subject+"_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+sha+".json"
     return ("Proposta_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+
             proposal["proposta_id"]+"_"+hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()+".json")
 
@@ -2523,8 +2523,8 @@ def review_drive_proposal(raw, metadata, folder_id, origin, observations, *,
                 consider((observed,obj["packet_sha256"],"DOSSIER",obj,None,None))
         elif economic_match:
             if (data!=canonical(obj)+b"\n" or economic_match[2]!=digest(obj)
-                    or economic_match[1]!=obj.get("request_id")
-                    or name not in (idx.economic_name(*economic_match.groups()),idx.economic_name(*economic_match.groups(),obj["pubblico"]["ticker_utc"]))):
+                    or name not in (idx.economic_name(obj["request_id"],economic_match[2]),
+                                    idx.economic_name(obj["request_id"],economic_match[2],obj["pubblico"]["ticker_utc"]))):
                 raise BridgeError("Originale evidenza discordante")
             if obj.get("schema") not in (wallet.ECONOMIC_EVIDENCE_SCHEMA,wallet.FUTURES_EVIDENCE_SCHEMA):
                 raise BridgeError("Schema evidenza discordante")
