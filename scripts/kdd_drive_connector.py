@@ -449,7 +449,8 @@ class ProposalCaptureWriter:
         existing=self.archive.named(name)
         prior=self.archive.named(bridge.proposal_archive_name(bridge.strict_json(raw),raw,legacy=True))
         interim=self.archive.named(bridge.proposal_archive_name(bridge.strict_json(raw),raw,prior=True))
-        if sum(bool(x) for x in (existing,prior,interim))>1:
+        # Le denominazioni corrente e intermedia coincidono senza variazioni.
+        if len({row["id"] for row in (existing,prior,interim) if row is not None})>1:
             raise retriever.EvidenceFailure("DOPPIO_ORIGINALE")
         existing=existing or prior or interim
         if existing is None:self._upload(self.archive,name,raw)

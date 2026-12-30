@@ -1177,6 +1177,42 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertTrue(result["richiede_file_uri"])
             self.assertNotIn("file_uri",result["args"])
             return raw
+        # Nomi diversi possono individuare lo stesso originale. Il numero di
+        # ricerche positive non misura il numero di file nell'archivio.
+        if not predicate:
+            original_capture=capture
+            capture=capture.parent/"varianti-proposta"
+            capture_folder("return",return_id,[])
+            for action in ("MANTENERE","RINVIARE","ALLEGGERIRE","RUOTARE"):
+                with self.subTest(action=action):
+                    variant=self.fixture._prospective_proposal(origin,moment)
+                    passive=action in ("MANTENERE","RINVIARE")
+                    if passive:
+                        for item in variant["posizioni"]:
+                            item["azione"]=action
+                        variant["confronto_prospettico"]["alternativa"]=dict(variant["confronto_prospettico"]["principale"])
+                        variant["confronto_prospettico"]["principale"].update(
+                            variazioni_quantita={},costo_eur_ipotetico="0")
+                    else:
+                        variant["posizioni"][0]["azione"]=action
+                    name,data=bridge.prepare_drive_proposal(variant,origin,now=when)
+                    interim=bridge.proposal_archive_name(variant,data,prior=True)
+                    legacy=bridge.proposal_archive_name(variant,data,legacy=True)
+                    self.assertEqual(name==interim,passive)
+                    for title in dict.fromkeys((name,interim,legacy)):
+                        row=meta(title,"unique-file",data,archive_id)
+                        capture_folder("archive",archive_id,[(row,data)])
+                        result=step(variant)
+                        self.assertEqual(result["folder_id"],return_id)
+                        recovered,ref=bridge.read_proposal_return(emitted(result),now=when)
+                        self.assertEqual(recovered,variant)
+                        self.assertEqual((ref["file_id"],ref["nome"]),("unique-file",title))
+                    capture_folder("archive",archive_id,[
+                        (meta(name,"first-file",data,archive_id),data),
+                        (meta(legacy,"second-file",data,archive_id),data)])
+                    with self.assertRaisesRegex(r.EvidenceFailure,"DOPPIO_ORIGINALE"):
+                        step(variant)
+            capture=original_capture
         self.assertEqual(step(a)["stato"],"ACQUISIRE_INVENTARIO")
         capture_folder("archive",archive_id,[])
         x=step(a)
