@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCHEMA = "kdd_drive_index_v001"
 MAX_INDEX_BYTES = 2048
@@ -14,7 +15,29 @@ LEGACY = re.compile(r"kdd_handoff_[0-9a-f]{64}\.json\Z")
 DOSSIER_PREFIX = "kdd_handoff_v001_"
 INDEX_PREFIX = "kdd_handoff_index_v001_"
 SUFFIX = r"([0-9]{8}T[0-9]{12}Z)_([0-9a-f]{64})\.json\Z"
-DOSSIER = re.compile(DOSSIER_PREFIX + SUFFIX)
+MOBILE = r"[0-9]{2}-[0-9]{2} [0-9]{2}[.][0-9]{2}[.][0-9]{2} [0-9a-f]{4}_"
+DOSSIER = re.compile("(?:"+DOSSIER_PREFIX+"|D "+MOBILE+")"+SUFFIX)
+
+
+def label(instant, digest):
+    moment=utc(instant)
+    try:
+        local=moment.astimezone(ZoneInfo("Europe/Rome"))
+    except ZoneInfoNotFoundError:
+        # Termux senza tzdata. Regola UE in vigore dal 1996.
+        def boundary(month):
+            last=moment.replace(month=month,day=31,hour=1,minute=0,second=0,microsecond=0)
+            return last-dt.timedelta(days=(last.weekday()+1)%7)
+        if moment.year<1996:
+            raise ValueError("Data fuori dal calendario KDD")
+        offset=2 if boundary(3)<=moment<boundary(10) else 1
+        local=moment.astimezone(dt.timezone(dt.timedelta(hours=offset)))
+    return local.strftime("%d-%m %H.%M.%S ")+digest[:4]
+
+
+def mobile_name(stamp,digest):
+    return "D "+label(prepared_from_stamp(stamp),digest)+"_"+stamp+"_"+digest+".json"
+
 INDEX = re.compile(INDEX_PREFIX + SUFFIX)
 INDEX_FIELDS = frozenset(("schema", "dossier", "dossier_sha256", "preparato_utc",
                           "snapshot_utc", "snapshot_id", "sha256_byte", "dimensione_byte"))
@@ -50,6 +73,8 @@ def publication(bundle: dict, raw: bytes) -> tuple[str, str, dict]:
     prepared = utc(bundle["preparato_utc"])
     stamp = f"{prepared.year:04d}{prepared:%m%dT%H%M%S%f}Z"
     dossier, index = names(stamp, digest)
+    if "avvio_chat" in bundle["packet"]:
+        dossier=mobile_name(stamp,digest)
     snapshot = utc(bundle["packet"]["rilevazione_kdd_utc"])
     return dossier, index, {
         "schema": SCHEMA, "dossier": dossier, "dossier_sha256": digest,
@@ -63,7 +88,7 @@ def publication(bundle: dict, raw: bytes) -> tuple[str, str, dict]:
 def check_index(index: dict, stamp: str, digest: str) -> None:
     dossier, _ = names(stamp, digest)
     if (set(index) != INDEX_FIELDS or index["schema"] != SCHEMA
-            or index["dossier"] != dossier or index["dossier_sha256"] != digest
+            or index["dossier"] not in (dossier,mobile_name(stamp,digest)) or index["dossier_sha256"] != digest
             or index["preparato_utc"] != prepared_from_stamp(stamp)
             or any(not isinstance(index[key], str) or not SHA256.fullmatch(index[key])
                    for key in ("snapshot_id", "sha256_byte"))
@@ -91,11 +116,20 @@ def latest_index_key(filenames):
 
 
 # An economic observation is not a dossier and cannot replace its index.
-ECONOMIC = re.compile(r"kdd_evidence_v001_([A-Za-z0-9._-]{1,80})_([0-9a-f]{64})\.json\Z")
+ECONOMIC = re.compile(r"(?:kdd_evidence_v001_|A "+MOBILE+r")([A-Za-z0-9._-]{1,80})_([0-9a-f]{64})\.json\Z")
 
 
-def economic_name(request_id, digest):
+def request_key(request_id):
+    if not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}",request_id):
+        raise ValueError("Identità richiesta non valida")
+    return hashlib.sha256(request_id.encode()).hexdigest()
+
+
+def economic_name(request_id, digest, observed=None):
     name=f"kdd_evidence_v001_{request_id}_{digest}.json"
+    if observed:
+        request_id=request_key(request_id)
+        name=f"A {label(observed,digest)}_{request_id}_{digest}.json"
     m=ECONOMIC.fullmatch(name)
     if m is None or m.groups()!=(request_id,digest):
         raise ValueError("Nome evidenza non valido")

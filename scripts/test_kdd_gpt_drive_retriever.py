@@ -1145,6 +1145,29 @@ class EconomicCircuitTests(unittest.TestCase):
                     {"requested_page_token":None,"response":{"files":[],"next_page_token":"opaque"}},
                     {"requested_page_token":"opaque","response":{"files":listing,"next_page_token":None}}]}
                 (path/(phase+".json")).write_bytes(r.canonical(scan))
+        raw_origin=bridge.canonical(origin)+b"\n"
+        title,idx_name,manifest=index.publication(origin,raw_origin)
+        idx_bytes=index.canonical(manifest)+b"\n"
+        capture_folder("observations",obs_id,[(meta(idx_name,"index001",idx_bytes,obs_id),idx_bytes)])
+        capture_folder("updates","updates123",[])
+        capture_folder("dossiers","dossiers123",[])
+        def sources():
+            return connector.observation_sources(capture,obs_id,"dossiers123","updates123")
+        with self.assertRaisesRegex(ValueError,"transito"):
+            connector.dossier_step(sources(),now=when)
+        capture_folder("dossiers","dossiers123",[(meta(title,"dossier001",raw_origin,"dossiers123"),raw_origin)])
+        for ident in (None,"dossier001"):
+            verified=connector.dossier_step(sources(),ident,now=when)
+            self.assertEqual(verified["sha256_byte"],hashlib.sha256(raw_origin).hexdigest())
+            self.assertEqual(verified["contesto_kdd"]["snapshot_id"],origin["packet_sha256"])
+        old_name=index.names(*index.INDEX.fullmatch(idx_name).groups())[0]
+        conflict=sources()
+        conflict.before.append({"name":old_name,"id":"duplicate"})
+        for operation in (lambda:r._select_candidates(conflict.before),
+                          lambda:connector.dossier_step(conflict,"dossier001",now=when),
+                          lambda:connector._proposal_origin(conflict,a)):
+            with self.assertRaisesRegex(r.EvidenceFailure,"DOPPIA_PUBBLICAZIONE"):
+                operation()
         def step(p):
             return connector.proposal_deposit_step(p,origin,archive_folder=archive_id,
                 return_folder=return_id,capture=capture,now=when)
@@ -1154,6 +1177,42 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertTrue(result["richiede_file_uri"])
             self.assertNotIn("file_uri",result["args"])
             return raw
+        # Nomi diversi possono individuare lo stesso originale. Il numero di
+        # ricerche positive non misura il numero di file nell'archivio.
+        if not predicate:
+            original_capture=capture
+            capture=capture.parent/"varianti-proposta"
+            capture_folder("return",return_id,[])
+            for action in ("MANTENERE","RINVIARE","ALLEGGERIRE","RUOTARE"):
+                with self.subTest(action=action):
+                    variant=self.fixture._prospective_proposal(origin,moment)
+                    passive=action in ("MANTENERE","RINVIARE")
+                    if passive:
+                        for item in variant["posizioni"]:
+                            item["azione"]=action
+                        variant["confronto_prospettico"]["alternativa"]=dict(variant["confronto_prospettico"]["principale"])
+                        variant["confronto_prospettico"]["principale"].update(
+                            variazioni_quantita={},costo_eur_ipotetico="0")
+                    else:
+                        variant["posizioni"][0]["azione"]=action
+                    name,data=bridge.prepare_drive_proposal(variant,origin,now=when)
+                    interim=bridge.proposal_archive_name(variant,data,prior=True)
+                    legacy=bridge.proposal_archive_name(variant,data,legacy=True)
+                    self.assertEqual(name==interim,passive)
+                    for title in dict.fromkeys((name,interim,legacy)):
+                        row=meta(title,"unique-file",data,archive_id)
+                        capture_folder("archive",archive_id,[(row,data)])
+                        result=step(variant)
+                        self.assertEqual(result["folder_id"],return_id)
+                        recovered,ref=bridge.read_proposal_return(emitted(result),now=when)
+                        self.assertEqual(recovered,variant)
+                        self.assertEqual((ref["file_id"],ref["nome"]),("unique-file",title))
+                    capture_folder("archive",archive_id,[
+                        (meta(name,"first-file",data,archive_id),data),
+                        (meta(legacy,"second-file",data,archive_id),data)])
+                    with self.assertRaisesRegex(r.EvidenceFailure,"DOPPIO_ORIGINALE"):
+                        step(variant)
+            capture=original_capture
         self.assertEqual(step(a)["stato"],"ACQUISIRE_INVENTARIO")
         capture_folder("archive",archive_id,[])
         x=step(a)
@@ -1360,7 +1419,10 @@ class EconomicCircuitTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):bridge.require_current_evidence(plan,origin,evidence)
             self.assertEqual((self.sync/row["handoff_file"]).read_bytes(),raw)
 
-    def test_kdd28_targeted_v004_real_archive_and_expiry(self):
+    def test_mobile_public_alias_to_chrome(self):
+        self.test_kdd28_targeted_v004_real_archive_and_expiry(mobile=True)
+
+    def test_kdd28_targeted_v004_real_archive_and_expiry(self,mobile=False):
         import contextlib
         from scripts import kdd27_runtime as rt, kdd27_service as service
         from scripts import kdd_drive_exchange as ex, kdd_bridge_g2 as bridge
@@ -1410,6 +1472,13 @@ class EconomicCircuitTests(unittest.TestCase):
             elif "orderbook?symbol=" in url:
                 data["orderBook"]={"bids":[[100,100]],"asks":[[100,100]]}
             else:raise AssertionError(url)
+            if mobile:
+                if "instruments" in data:
+                    data["instruments"][0].update(base="BTC",pair="BTC:USD")
+                if "tickers" in data:
+                    data["tickers"][0]["tag"]="perpetual"
+                if "orderBook" in data:
+                    data["orderBook"]["bids"].insert(0,[99,100])
             return json.dumps(data).encode()
         with contextlib.ExitStack() as stack:
             for obj,k,val in ((rt,"private_root",lambda:root),
@@ -1502,9 +1571,16 @@ class EconomicCircuitTests(unittest.TestCase):
             self.assertEqual(Decimal(comp["capitale_iniziale_eur"]),2980)
             self.assertEqual(comp["riconciliazione_saldi_log"]["stato"],"CONFRONTO_PUNTUALE_NON_STORICO_INTEGRALE")
             # Public path cannot touch a private Futures endpoint or expose the archive.
+            if mobile:
+                for sub in ("Dossier","Aggiornamenti"):
+                    (self.sync/sub).mkdir()
             public_id=store.enqueue_economic(oid,["ADA","ETH","SOL"],futures_contracts=["PF_XBTUSD","PF_SOLUSD"])["request_id"]
             pub=rt._real_economic_producer(store,public_id,**{**kwargs,"futures_fetch":lambda *a: self.fail("private Futures request")})
             pe=rt.read_economic_evidence(request_id=public_id,root=root)["payload"]
+            if mobile:
+                self.assertTrue(pub["handoff_file"].startswith("Aggiornamenti/A "))
+                self.assertNotIn(public_id,pub["handoff_file"])
+                self.assertEqual((self.sync/pub["handoff_file"]).read_bytes(),bridge.canonical(pe)+b"\n")
             self.assertFalse(bridge.wallet.futures_private_content(pe["futures"]))
             self.assertNotIn("storico_contabile",pe["futures"])
             self.assertEqual(pub["economic_status"],"PRONTO_LOCALE")
@@ -1594,7 +1670,10 @@ class EconomicCircuitTests(unittest.TestCase):
                 self.assertNotIn("contabilita_futures_osservata",mark_only)
                 self.assertEqual(mark_only["scenari"],review["scenari"])
 
-    def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
+    def test_complete_comparison(self):
+        self.test_kdd92_same_origin_real_queue_consumer_revision_and_review(True)
+
+    def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self,extended=False):
         import contextlib
         import http.client
         import threading
@@ -1620,6 +1699,9 @@ class EconomicCircuitTests(unittest.TestCase):
         pairnames={"ADAUSDC":"ADA/USDC","ETHEUR":"ETH/EUR","SOLUSDC":"SOL/USDC",
                    "BTCUSDC":"BTC/USDC","USDCEUR":"USDC/EUR","AVAXEUR":"AVAX/EUR"}
         pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in pairnames.items()}
+        if extended:
+            for pair in pairs.values():
+                pair.update(lot_decimals=4,pair_decimals=2,ordermin="0.0001",costmin="0.01",tick_size="0.01")
         prices={"ADAUSDC":"10","ETHEUR":"20","SOLUSDC":"4",
                 "BTCUSDC":"100","USDCEUR":"0.9","AVAXEUR":"12"}
         calls=[]
@@ -1843,8 +1925,62 @@ class EconomicCircuitTests(unittest.TestCase):
                 bridge.prospective_comparison(reserved,origin,economic_evidence=b["evidenza"])
             with self.assertRaises(bridge.BridgeError):
                 bridge.prospective_comparison(p2,origin,economic_evidence=a["evidenza"])
+            if extended:
+                view=bridge.read_context(origin,now=now[0],economic_evidence=b["evidenza"])
+                routes={v["token"]:rid for rid,v in view["evidenze_mirate_alla_lettura"]["alternative_percorso"].items()
+                        if v["percorso"]["modello"]=="NATIVO"}
+                spec=p2["confronto_prospettico"]
+                spec["shock"]={"divergenza":{"BTC":"0.2","ETH":"0","ADA":"-0.1"},
+                               "inverso":{"BTC":"-0.2","ETH":"0","ADA":"0.1"}}
+                sell,buy=spec["scenari"]["principale"]["operazioni"]
+                sell.pop("input")
+                sell.update(netto_usdc="99",percorso_id=routes["ADA"])
+                buy.update(percorso_id=routes["BTC"],uscita=dict(fee_rates=["0"],mantenimento_usdc="80",
+                    books={k:[{"bids":[[price,depth]],"asks":[[price,depth]]}]
+                           for k,price,depth in [("alto","130","1"),("basso","80","1"),("vuoto","100","0.1")]}))
+                spec["scenari"]["liquidita"]={"operazioni":[sell]}
+                spec["scenari"]["ridotto"]={"operazioni":[dict(sell,netto_usdc="49.5")]}
+                bridge.validate_proposal(p2,origin,economic_evidence=b["evidenza"],now=now[0])
+                comparison=bridge.prospective_comparison(p2,origin,economic_evidence=b["evidenza"])
+                main=comparison["scenari"]["principale"]
+                sale,rotation=[v["simulazione"] for v in main["operazioni_simulate"]]
+                self.assertTrue(sale["dimensionamento"]["parita_esatta"])
+                outcomes=rotation["rotazione"]["scenari"]
+                self.assertGreater(float(outcomes["alto"]["contro_mantenimento"]),0)
+                self.assertLess(float(outcomes["basso"]["contro_mantenimento"]),0)
+                self.assertNotIn("netto_usdc",outcomes["vuoto"])
+                values=main["concentrazione"]["valore_finale_ipotetico_eur"]
+                hold=comparison["scenari"]["mantenimento"]["concentrazione"]["valore_finale_ipotetico_eur"]
+                self.assertGreater(float(values["divergenza"]),float(hold["divergenza"]))
+                self.assertLess(float(values["inverso"]),float(hold["inverso"]))
+                bridge.prepare_drive_proposal(p2,origin,economic_evidence=b["evidenza"],now=now[0])
             p2_original,p2_meta,p2_return=dated(p2)
-            sha2=exchange.receive(p2_return)
+            if extended:
+                class Archive:
+                    slot=None
+                    def create_or_read_original(self,folder,name,raw):
+                        self.saved=(raw,p2_meta)
+                        return p2_meta["id"]
+                    def read(self,ident):
+                        return self.saved
+                    def current(self,folder,name):
+                        return self.slot
+                    def replace_current(self,folder,name,raw):
+                        self.slot=raw
+                drive=Archive()
+                receipt=bridge.deposit_drive_proposal(drive,p2,origin,archive_folder="archive123",
+                    return_folder="return123",economic_evidence=b["evidenza"],now=now[0])
+                self.assertEqual(drive.slot,p2_return)
+                p2_original,p2_meta=drive.read(receipt["archivio"]["file_id"])
+                incoming.write_bytes(drive.slot)
+                sha2=exchange.receive_synced()
+            else:
+                sha2=exchange.receive(p2_return)
+            if extended:
+                code,body=request_http("GET","/gpt")
+                self.assertEqual(code,200)
+                self.assertIn("Rotazione alto",body)
+                self.assertIn("Shock divergenza",body)
             self.assertEqual(exchange.proposal_history(),{sha1:p1})
             self.assertEqual(bridge.load_archive(),{})
             self.assertEqual(exchange.decision_history(),[])
@@ -1861,6 +1997,7 @@ class EconomicCircuitTests(unittest.TestCase):
             later_name=index.economic_name(c["request_id"],c["evidenze_sha256"])
             drive_review=bridge.review_drive_proposal(p2_original,p2_meta,"archive123",origin,
                 [(later_name,later_raw)],economic_evidence=b["evidenza"],now=now[0])
+            if extended:self.assertEqual(drive_review["scenari_originari"],comparison["scenari"])
             self.assertEqual(drive_review["scenari"],review["scenari"])
             self.assertEqual(drive_review["preregistrazione"],"DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE")
             self.assertEqual(drive_review["esecuzione"],"NON_ATTESTATA")

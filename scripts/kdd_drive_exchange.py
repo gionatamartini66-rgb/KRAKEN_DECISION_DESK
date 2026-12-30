@@ -422,6 +422,18 @@ def _publish_export_file(root, name, raw, *, before_commit=None):
             stage.unlink(missing_ok=True)
 
 
+def _mobile_root(root, folder, name):
+    """Le due sottocartelle attivano insieme la disposizione mobile."""
+    folders=[root/"Dossier",root/"Aggiornamenti"]
+    if not any(bridge._path_present(d) for d in folders):
+        return root
+    if not all(d.is_dir() and not d.is_symlink() for d in folders):
+        raise bridge.BridgeError("Cartelle mobili incomplete o non sicure")
+    if bridge._path_present(root/name):
+        raise bridge.BridgeError("Pubblicazione in transito nella cartella precedente")
+    return root/folder
+
+
 def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None, spot_fees_export_gate=None):
     """Same private FolderSync destination and immutable atomic publisher."""
     clock=clock or (lambda:bridge.checked_now(None))
@@ -444,12 +456,13 @@ def export_economic_evidence(evidence, *, clock=None, futures_export_gate=None, 
                 row["stato"]=="BOOK_PUBBLICO_OSSERVATO" and
                 row["token"] not in view["books"] for row in evidence["pubblico"]["righe"]):
             raise bridge.BridgeError("Evidenze scadute prima della pubblicazione")
-    name=index.economic_name(evidence["request_id"],bridge.digest(evidence))
+    name=index.economic_name(evidence["request_id"],bridge.digest(evidence),evidence["pubblico"]["ticker_utc"])
+    root=_mobile_root(root,"Aggiornamenti",name)
     _publish_export_file(root,name,raw,before_commit=gate)
     fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:os.fsync(fd)
     finally:os.close(fd)
-    return name
+    return str((root/name).relative_to(EXCHANGE_ROOT))
 
 
 def proposal_evidence(proposal):
@@ -479,18 +492,20 @@ def _export_bundle(bundle, *, precommit=None):
             precommit(bundle, dossier, raw, name, index_raw)
     # The dossier is not shared before the first gate. A second gate occurs
     # exactly at the index rename, which is the publication commit marker.
-    if precommit is None:
-        _publish_export_file(root, dossier, raw)
-        _publish_export_file(root, name, index_raw)
-    else:
-        _publish_export_file(root, dossier, raw, before_commit=gate)
-        _publish_export_file(root, name, index_raw, before_commit=gate)
+    dest=_mobile_root(root,"Dossier",dossier) if dossier.startswith("D ") else root
+    options={} if precommit is None else {"before_commit":gate}
+    _publish_export_file(dest,dossier,raw,**options)
+    if dest!=root:
+        child_fd=os.open(dest,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(child_fd)
+        finally:os.close(child_fd)
+    _publish_export_file(root,name,index_raw,**options)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return dossier
+    return str((dest/dossier).relative_to(root))
 
 
 def _prepare_private_origin():
@@ -743,11 +758,12 @@ def evidence_archive_page(snapshot=None, *, now=None):
                 key = original["packet_sha256"]
                 if key in entries:
                     raise PrivatePersistenceError("Fotografia archiviata ambigua")
-                entries[key] = bridge.instant(original["preparato_utc"])
-        for key, stamp in sorted(entries.items(), key=lambda item:(item[1],item[0]), reverse=True):
+                entries[key] = (bridge.instant(original["preparato_utc"]),origin)
+        for key, (stamp,identity) in sorted(entries.items(), key=lambda item:(item[1],item[0]), reverse=True):
             href = "/gpt/grafici?" + urllib.parse.urlencode({"snapshot":key})
-            links.append("<li><a href='" + esc(href) + "'>" + esc(stamp.isoformat()) +
-                         " · " + esc(key) + "</a></li>")
+            links.append("<li><a href='" + esc(href) + "'>" + esc("D "+index.label(stamp.isoformat(),identity)) +
+                         " · " + esc(stamp.isoformat()) + "</a> · <a href='/gpt?origine="+key+
+                         "#kdd-evidence-refresh'>Aggiorna asset di questo dossier</a></li>")
         body = ("<p>Seleziona la fotografia già conservata, anche senza proposta GPT.</p><ul>" +
                 "".join(links) + "</ul>" if links else
                 "<p>Nessuna fotografia originale conservata. Usa la richiesta dossier già esistente.</p>")
@@ -1613,7 +1629,11 @@ def latest_export():
             manifest_raw = _read_local_publication(EXCHANGE_ROOT / manifest, index.MAX_INDEX_BYTES)
             metadata = bridge.strict_json(manifest_raw)
             index.check_index(metadata, stamp, digest)
-            raw = _read_local_publication(EXCHANGE_ROOT / dossier, index.MAX_DOSSIER_BYTES)
+            dossier = metadata["dossier"]
+            dest=EXCHANGE_ROOT
+            if dossier.startswith("D ") and bridge._path_present(dest/"Dossier"):
+                dest=_mobile_root(dest,"Dossier",dossier)
+            raw = _read_local_publication(dest / dossier, index.MAX_DOSSIER_BYTES)
             bundle = bridge.strict_json(raw)
             packet = bundle.get("packet")
             if (not isinstance(packet, dict) or bundle.get("schema") != bridge.SCHEMA_BUNDLE
@@ -1624,7 +1644,10 @@ def latest_export():
                     or index.publication(bundle, raw) != (dossier, manifest, metadata)):
                 raise bridge.BridgeError("Indice e dossier discordanti")
             # This attests only the selected local pair, not receipt on Drive.
-            return "Ultima coppia locale di esportazione: " + dossier
+            return "Ultima coppia locale di esportazione: " + dossier + " · Ricezione Drive non verificata"
+        sub=EXCHANGE_ROOT/"Dossier"
+        if sub.is_dir() and not sub.is_symlink():
+            names.update(p.name for p in sub.iterdir())
         if any(index.DOSSIER.fullmatch(name) for name in names):
             return "STOP FolderSync: esportazione corrente incompleta (indice assente)."
         if any(index.LEGACY.fullmatch(name) for name in names):
@@ -1804,7 +1827,7 @@ def record_decision(raw):
                 stage.unlink(missing_ok=True)
 
 @consultation
-def render_page(token, *, include_history=True):
+def render_page(token, *, include_history=True, selected=None):
     esc = lambda s: html.escape(str(s), quote=True)
     sync_error = private_sync_error = validation_error = None
     try:
@@ -1935,6 +1958,14 @@ def render_page(token, *, include_history=True):
         ("".join(historical_documents) or ("" if history_deferred else "<p>Nessun originale storico locale.</p>"))+
         "<p>Dichiarazioni storiche, non prova di operazioni.</p>"+history+"</details>")
     if document_history is None and not history_deferred:archive+="<p>Archivio locale preesistente non verificabile.</p>"
+    chosen="Seleziona un dossier"
+    if selected:
+        original=_find_origins({selected},current_lookup=True)[selected]
+        evidence_origin=selected
+        evidence_tokens=""
+        chosen="D "+index.label(original["preparato_utc"],bridge.digest(original))
+    elif evidence_origin:
+        chosen="Fotografia della proposta corrente"
     script = """<script>
 const KDD_TOKEN=__TOKEN__;
 async function kddSend(path,body,kind){
@@ -1995,10 +2026,10 @@ Desktop Commander non è un requisito di esercizio del KDD.</p>
 <button onclick='kddSend("/gpt/prepara-chat","","text/plain")'>
 Prepara fotografia privata di prova</button></details></section>
 <section id="kdd-evidence-refresh"><h2>Evidenze economiche per una discussione in corso</h2>
-<p>Usa l'identità della fotografia discussa in chat e indica gli asset da confrontare,
+<p><a href="/gpt/grafici">Scegli il dossier originale per data e ora italiana</a>. Indica gli asset da confrontare,
 inclusi quelli da usare per finanziamento. Il saldo e le quotazioni del patrimonio
 sono acquisiti separatamente; nessun importo obbligatorio e nessun nuovo dossier.</p>
-<input id="kdd-evidence-origin" maxlength="64" placeholder="Snapshot ID dalla chat" value='""" + esc(evidence_origin) + """'>
+<strong>""" + esc(chosen) + """</strong><input type="hidden" id="kdd-evidence-origin" value='""" + esc(evidence_origin) + """'>
 <input id="kdd-evidence-tokens" maxlength="840" placeholder="Asset, separati da spazi" value='""" + esc(evidence_tokens) + """'>
 <details><summary>Commissioni personali Spot (autorizzazione distinta)</summary>
 <label><input type="checkbox" id="kdd-spot-fees-private">Autorizzo TradeVolume in sola lettura per questa richiesta</label>
