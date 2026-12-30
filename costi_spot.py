@@ -970,7 +970,13 @@ def sale_for_net(route, books, available, target_usdc, fee_rates):
 def rotation_outcome(route, books, capital, fees, exit_books, exit_fees, hold_net_usdc):
     """Scenari espliciti in USDC. Anche l'uscita deve superare minimi e profondità."""
     from decimal import Decimal
-    buy=simulate_operational_route(route,books,side="buy",input_amount=capital,fee_rates=fees)
+    def leg(ladders,side,amount,rates):
+        trial=simulate_operational_route(route,ladders,side=side,input_amount=amount,fee_rates=rates,consume=True)
+        exact=trial.pop("output_esatto")
+        for key in ("books_residui","fee_esatte","fee_valute","residui_esatti"):
+            trial.pop(key,None)
+        return trial,exact
+    buy,received=leg(books,"buy",capital,fees)
     if buy["output_netto_ipotetico"] is None:
         return {"stato":"INGRESSO_NON_CALCOLABILE","ingresso":buy}
     cash=Decimal(str(capital))
@@ -978,8 +984,7 @@ def rotation_outcome(route, books, capital, fees, exit_books, exit_fees, hold_ne
     if not hold.is_finite() or hold<0:raise ValueError("Mantenimento")
     results={}
     for name,ladders in exit_books.items():
-        sale=simulate_operational_route(route,ladders,side="sell",
-                input_amount=buy["output_netto_ipotetico"],fee_rates=exit_fees)
+        sale,_=leg(ladders,"sell",received,exit_fees)
         row={"uscita":sale}
         if sale["output_netto_ipotetico"] is not None:
             net=Decimal(sale["output_netto_ipotetico"])+Decimal(buy["residui"].get("USDC","0"))

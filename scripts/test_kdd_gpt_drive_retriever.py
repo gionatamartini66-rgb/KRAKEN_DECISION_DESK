@@ -1634,7 +1634,10 @@ class EconomicCircuitTests(unittest.TestCase):
                 self.assertNotIn("contabilita_futures_osservata",mark_only)
                 self.assertEqual(mark_only["scenari"],review["scenari"])
 
-    def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self):
+    def test_complete_comparison(self):
+        self.test_kdd92_same_origin_real_queue_consumer_revision_and_review(True)
+
+    def test_kdd92_same_origin_real_queue_consumer_revision_and_review(self,extended=False):
         import contextlib
         import http.client
         import threading
@@ -1660,6 +1663,9 @@ class EconomicCircuitTests(unittest.TestCase):
         pairnames={"ADAUSDC":"ADA/USDC","ETHEUR":"ETH/EUR","SOLUSDC":"SOL/USDC",
                    "BTCUSDC":"BTC/USDC","USDCEUR":"USDC/EUR","AVAXEUR":"AVAX/EUR"}
         pairs={k:{"wsname":v,"altname":k,"status":"online"} for k,v in pairnames.items()}
+        if extended:
+            for pair in pairs.values():
+                pair.update(lot_decimals=4,pair_decimals=2,ordermin="0.0001",costmin="0.01",tick_size="0.01")
         prices={"ADAUSDC":"10","ETHEUR":"20","SOLUSDC":"4",
                 "BTCUSDC":"100","USDCEUR":"0.9","AVAXEUR":"12"}
         calls=[]
@@ -1883,8 +1889,62 @@ class EconomicCircuitTests(unittest.TestCase):
                 bridge.prospective_comparison(reserved,origin,economic_evidence=b["evidenza"])
             with self.assertRaises(bridge.BridgeError):
                 bridge.prospective_comparison(p2,origin,economic_evidence=a["evidenza"])
+            if extended:
+                view=bridge.read_context(origin,now=now[0],economic_evidence=b["evidenza"])
+                routes={v["token"]:rid for rid,v in view["evidenze_mirate_alla_lettura"]["alternative_percorso"].items()
+                        if v["percorso"]["modello"]=="NATIVO"}
+                spec=p2["confronto_prospettico"]
+                spec["shock"]={"divergenza":{"BTC":"0.2","ETH":"0","ADA":"-0.1"},
+                               "inverso":{"BTC":"-0.2","ETH":"0","ADA":"0.1"}}
+                sell,buy=spec["scenari"]["principale"]["operazioni"]
+                sell.pop("input")
+                sell.update(netto_usdc="99",percorso_id=routes["ADA"])
+                buy.update(percorso_id=routes["BTC"],uscita=dict(fee_rates=["0"],mantenimento_usdc="80",
+                    books={k:[{"bids":[[price,depth]],"asks":[[price,depth]]}]
+                           for k,price,depth in [("alto","130","1"),("basso","80","1"),("vuoto","100","0.1")]}))
+                spec["scenari"]["liquidita"]={"operazioni":[sell]}
+                spec["scenari"]["ridotto"]={"operazioni":[dict(sell,netto_usdc="49.5")]}
+                bridge.validate_proposal(p2,origin,economic_evidence=b["evidenza"],now=now[0])
+                comparison=bridge.prospective_comparison(p2,origin,economic_evidence=b["evidenza"])
+                main=comparison["scenari"]["principale"]
+                sale,rotation=[v["simulazione"] for v in main["operazioni_simulate"]]
+                self.assertTrue(sale["dimensionamento"]["parita_esatta"])
+                outcomes=rotation["rotazione"]["scenari"]
+                self.assertGreater(float(outcomes["alto"]["contro_mantenimento"]),0)
+                self.assertLess(float(outcomes["basso"]["contro_mantenimento"]),0)
+                self.assertNotIn("netto_usdc",outcomes["vuoto"])
+                values=main["concentrazione"]["valore_finale_ipotetico_eur"]
+                hold=comparison["scenari"]["mantenimento"]["concentrazione"]["valore_finale_ipotetico_eur"]
+                self.assertGreater(float(values["divergenza"]),float(hold["divergenza"]))
+                self.assertLess(float(values["inverso"]),float(hold["inverso"]))
+                bridge.prepare_drive_proposal(p2,origin,economic_evidence=b["evidenza"],now=now[0])
             p2_original,p2_meta,p2_return=dated(p2)
-            sha2=exchange.receive(p2_return)
+            if extended:
+                class Archive:
+                    slot=None
+                    def create_or_read_original(self,folder,name,raw):
+                        self.saved=(raw,p2_meta)
+                        return p2_meta["id"]
+                    def read(self,ident):
+                        return self.saved
+                    def current(self,folder,name):
+                        return self.slot
+                    def replace_current(self,folder,name,raw):
+                        self.slot=raw
+                drive=Archive()
+                receipt=bridge.deposit_drive_proposal(drive,p2,origin,archive_folder="archive123",
+                    return_folder="return123",economic_evidence=b["evidenza"],now=now[0])
+                self.assertEqual(drive.slot,p2_return)
+                p2_original,p2_meta=drive.read(receipt["archivio"]["file_id"])
+                incoming.write_bytes(drive.slot)
+                sha2=exchange.receive_synced()
+            else:
+                sha2=exchange.receive(p2_return)
+            if extended:
+                code,body=request_http("GET","/gpt")
+                self.assertEqual(code,200)
+                self.assertIn("Rotazione alto",body)
+                self.assertIn("Shock divergenza",body)
             self.assertEqual(exchange.proposal_history(),{sha1:p1})
             self.assertEqual(bridge.load_archive(),{})
             self.assertEqual(exchange.decision_history(),[])
@@ -1901,6 +1961,7 @@ class EconomicCircuitTests(unittest.TestCase):
             later_name=index.economic_name(c["request_id"],c["evidenze_sha256"])
             drive_review=bridge.review_drive_proposal(p2_original,p2_meta,"archive123",origin,
                 [(later_name,later_raw)],economic_evidence=b["evidenza"],now=now[0])
+            if extended:self.assertEqual(drive_review["scenari_originari"],comparison["scenari"])
             self.assertEqual(drive_review["scenari"],review["scenari"])
             self.assertEqual(drive_review["preregistrazione"],"DOCUMENTO_DRIVE_CONSERVATO_PRIMA_DELL_OSSERVAZIONE")
             self.assertEqual(drive_review["esecuzione"],"NON_ATTESTATA")

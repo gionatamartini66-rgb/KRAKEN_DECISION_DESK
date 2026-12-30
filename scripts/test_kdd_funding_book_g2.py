@@ -27,6 +27,9 @@ class FundingBookTests(unittest.TestCase):
         for qty,expected in [("0.5","MINIMO_OPERATIVO_NON_RAGGIUNTO"),("0.51","SIMULAZIONE_COMPLETA_NON_APPROVATA")]:
             result=costs.simulate_operational_route(route,books,side="sell",input_amount=qty,fee_rates=fees)
             self.assertEqual(result["stato"],expected)
+        equal=costs.rotation_outcome(route,books,"20",["0","0"],{"pari":books},["0","0"],"20")
+        for k in ("contro_mantenimento","contro_liquidita"):
+            self.assertEqual(Decimal(equal["scenari"]["pari"][k]),0)
         target=costs.sale_for_net(route,books,"2","5",fees)
         self.assertEqual(target["lordo_base"],"0.502")
         self.assertFalse(target["parita_esatta"])
