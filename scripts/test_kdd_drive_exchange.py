@@ -125,6 +125,11 @@ class DriveUIHandoffTests(unittest.TestCase):
             bad=bridge.wallet.inspect_packet(packet)
             self.assertEqual(len(bad["anomalie_serie"]),5)
             self.assertIn("terminale",bad["sezioni_discordi"])
+            packet["avvio_chat"]=bridge.wallet.reading_map(packet)
+            partial=bridge.wallet.inspect_packet(packet)
+            self.assertTrue(partial["mappa_coerente"])
+            self.assertEqual(partial["copertura"],"PARZIALE")
+            self.assertLess(partial["serie_presenti"],partial["serie_attese"])
             with self.assertRaises(bridge.BridgeError):bridge.strict_json(bridge.canonical(packet)[:-20])
 
     def test_kdd252629_drive_only_two_deposits_and_review(self):

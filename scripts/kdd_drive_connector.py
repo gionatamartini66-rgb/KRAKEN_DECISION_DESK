@@ -448,9 +448,10 @@ class ProposalCaptureWriter:
         from scripts import kdd_bridge_g2 as bridge
         existing=self.archive.named(name)
         prior=self.archive.named(bridge.proposal_archive_name(bridge.strict_json(raw),raw,legacy=True))
-        if existing and prior:
+        interim=self.archive.named(bridge.proposal_archive_name(bridge.strict_json(raw),raw,prior=True))
+        if sum(bool(x) for x in (existing,prior,interim))>1:
             raise retriever.EvidenceFailure("DOPPIO_ORIGINALE")
-        existing=existing or prior
+        existing=existing or prior or interim
         if existing is None:self._upload(self.archive,name,raw)
         return existing["id"]
 
@@ -526,9 +527,20 @@ def observation_sources(root,technical,dossiers=None,updates=None):
                                        ProposalFolder(updates,Path(root)/"updates")])
 
 
+def _stable_publications(folder):
+    from scripts import kdd_drive_index as idx
+    def inventory(rows):
+        retriever.check_publications(rows)
+        return {r["id"]:r for r in rows if any(pattern.fullmatch(r["name"])
+                for pattern in (idx.DOSSIER,idx.INDEX,idx.LEGACY,idx.ECONOMIC))}
+    if inventory(folder.before)!=inventory(folder.after):
+        raise retriever.EvidenceFailure("INVENTARIO_MUTATO_RICATTURARE")
+
+
 def dossier_step(folder, ident=None, *, now=None):
     """L'ID viene dal link selezionato. Il tempo Drive non ordina le versioni."""
     from scripts import kdd_bridge_g2 as bridge, kdd_drive_index as idx
+    _stable_publications(folder)
     if ident is None:
         key=idx.latest_index_key(r["name"] for r in folder.before)
         if not key:
@@ -564,6 +576,7 @@ def _proposal_origin(folder, proposal):
     """Select the bound origin, never substitute the newest dossier."""
     import hashlib
     from scripts import kdd_bridge_g2 as bridge, kdd_drive_index as idx
+    _stable_publications(folder)
     snap=bridge.instant(proposal["snapshot_utc"])
     created=bridge.instant(proposal["creato_utc"])
     originals=[]
@@ -658,6 +671,7 @@ def proposal_review_step(*,archive_folder,proposal_id,observation_folder,capture
         bridge.proposal_archive_reference(raw,meta,archive_folder,now=now)
         proposal=bridge.strict_json(raw)
         folder=observation_sources(capture,observation_folder,dossiers,updates)
+        _stable_publications(folder)
         if origin is None:origin=_proposal_origin(folder,proposal)
         if economic_evidence is None:economic_evidence=_proposal_evidence(folder,proposal)
         bridge.validate_proposal(proposal,origin,economic_evidence=economic_evidence,now=now)

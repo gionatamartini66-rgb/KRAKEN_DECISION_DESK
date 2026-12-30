@@ -224,7 +224,19 @@ def _drive_timestamp(value: object) -> tuple[dt.datetime, bool, str] | None:
     return whole, leap, (fraction or "").rstrip("0")
 
 
+def check_publications(files):
+    variants={}
+    for file in files:
+        name=file["name"]
+        match=index.DOSSIER.fullmatch(name)
+        if match or index.LEGACY.fullmatch(name):
+            digest=match[2] if match else name[-69:-5]
+            if variants.setdefault(digest,name)!=name:
+                raise EvidenceFailure("DOPPIA_PUBBLICAZIONE")
+
+
 def _select_candidates(files: list[dict]) -> tuple[str, str, list[dict], list[dict]]:
+    check_publications(files)
     named = {}
     for file in files:
         named.setdefault(file["name"], []).append(file)

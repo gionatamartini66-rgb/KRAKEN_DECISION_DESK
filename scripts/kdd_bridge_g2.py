@@ -1418,6 +1418,7 @@ def read_context(bundle, *, now=None, expected_sha256=None, economic_evidence=No
             if "commissioni_spot" in view:
                 result["contratto_proposta"]["confronto_prospettico"]["commissioni_personali_spot"] = 'fee_rates="PERSONALI" per operazioni Spot native/manuali con tariffa osservata; sintetiche e Futures restano ipotesi distinte.'
     result["verifica_lettura"]=wallet.inspect_packet(pkt)
+    result["verifica_lettura"]["integrita"]="IMPRONTA_ESTERNA_VERIFICATA" if expected_sha256 else "PACKET_VERIFICATO_LOCALMENTE"
     if result["verifica_lettura"]["mappa_coerente"] is False:
         result["verifica_lettura"]["stato"]="PARZIALE_RIVERIFICARE_SEZIONI_DISCORDI"
     return result
@@ -2310,7 +2311,7 @@ PROPOSAL_RETURN_NAME = "proposta_portafoglio.json"
 _DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{6,128}\Z")
 
 
-def proposal_archive_name(proposal, raw=None, *, legacy=False):
+def proposal_archive_name(proposal, raw=None, *, legacy=False, prior=False):
     """Human-recognisable UTC date/time first; immutable logical identity last."""
     if not proposal_shape(proposal) or not CODE.fullmatch(str(proposal["proposta_id"])):
         raise BridgeError("Documento proposta non valido")
@@ -2323,6 +2324,11 @@ def proposal_archive_name(proposal, raw=None, *, legacy=False):
                  "Riduzione" if actions & {"ALLEGGERIRE","USCIRE"} else
                  "Acquisto" if "INCREMENTARE" in actions else "Attesa")
         sha=hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()
+        if not prior:
+            tokens=[r["token"] for r in proposal["posizioni"] if r.get("azione") not in ("MANTENERE","RINVIARE")
+                    and re.fullmatch("[A-Z][A-Z0-9]{1,9}",str(r.get("token")))]
+            obj=subject[:3]+(" "+tokens[0] if tokens else "")
+            return "P "+obj+" "+label(created.isoformat(),sha)+" "+subject+"_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+sha+".json"
         return "P "+subject[:3]+" "+label(created.isoformat(),sha)+" "+subject+"_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+sha+".json"
     return ("Proposta_"+created.strftime("%Y%m%dT%H%M%S%fZ")+"_"+
             proposal["proposta_id"]+"_"+hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()+".json")
@@ -2343,7 +2349,7 @@ def _check_archive_reference(proposal, ref, *, now=None, raw=None):
             or set(ref)!={"file_id","folder_id","nome","sha256_byte","conservato_utc"}
             or any(not isinstance(ref[k],str) or not _DRIVE_ID.fullmatch(ref[k])
                    for k in ("file_id","folder_id"))
-            or ref["nome"] not in (proposal_archive_name(proposal,raw),proposal_archive_name(proposal,raw,legacy=True))
+            or ref["nome"] not in (proposal_archive_name(proposal,raw),proposal_archive_name(proposal,raw,legacy=True),proposal_archive_name(proposal,raw,prior=True))
             or ref["sha256_byte"]!=hashlib.sha256(canonical(proposal)+b"\n" if raw is None else raw).hexdigest()
             or not instant(proposal["creato_utc"])<=instant(ref["conservato_utc"])<=moment):
         raise BridgeError("Riferimento archivio Drive incoerente")
@@ -2363,7 +2369,7 @@ def proposal_archive_reference(raw, metadata, folder_id, *, now=None):
     if not isinstance(metadata,dict):
         raise BridgeError("Metadati Drive assenti")
     if (metadata.get("parents")!=[folder_id] or metadata.get("trashed") is not False
-            or metadata.get("name") not in (proposal_archive_name(proposal,raw),proposal_archive_name(proposal,raw,legacy=True))
+            or metadata.get("name") not in (proposal_archive_name(proposal,raw),proposal_archive_name(proposal,raw,legacy=True),proposal_archive_name(proposal,raw,prior=True))
             or metadata.get("mimeType") not in ("application/json","application/octet-stream","text/plain")
             or str(metadata.get("size"))!=str(len(raw))):
         raise BridgeError("Identità originale Drive non verificabile")

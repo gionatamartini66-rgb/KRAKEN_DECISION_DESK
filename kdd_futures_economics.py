@@ -68,6 +68,7 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, a
     tc = Counter(r.get("symbol") for r in ticker_rows if isinstance(r,dict))
     by_ticker = {r["symbol"]:r for r in ticker_rows if isinstance(r,dict) and isinstance(r.get("symbol"),str)}
     rows = []
+    conflicts=[]
     for r in raw:
         if not isinstance(r,dict) or not isinstance(r.get("symbol"),str):
             continue
@@ -88,7 +89,13 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, a
                 kind = "FIXED"
             else:
                 continue
-            expiry = r.get("lastTradingTime") or r.get("expiry") or r.get("expirationDate")
+            # Settlement is a separate event. Never infer a grace period.
+            times={moment(r[k]) for k in ("lastTradingTime","expiry","expirationDate","maturityTime")
+                   if r.get(k) is not None}
+            if len(times)>1:
+                conflicts.append({"contratto":sym,"motivo":"SCADENZE_DISCORDI"})
+                continue
+            expiry=next(iter(times),None)
             if expiry is not None: expiry=moment(expiry).isoformat()
             if not _identity(sym,base,expiry) or r.get("underlying",base)!=base:
                 continue
@@ -121,7 +128,7 @@ def contract_catalog(catalogue, tickers, *, observed_catalog, observed_ticker, a
             rows.append(row)
         except (ValueError,TypeError,KeyError,ArithmeticError):
             continue
-    return {"schema":MARKET_SCHEMA,"righe":rows,"fonte":"Kraken Futures instruments/tickers",
+    return {**({"conflitti":conflicts} if conflicts else {}),"schema":MARKET_SCHEMA,"righe":rows,"fonte":"Kraken Futures instruments/tickers",
             "accesso_individuale":"NON_ATTESTATO","nessun_ordine":True}
 
 def markets_at_read(source, now):

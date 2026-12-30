@@ -759,6 +759,19 @@ class FuturesAccountEconomicsTests(unittest.TestCase):
                     fe.walk_book(dict(original,bids=original["bids"][::-1]),size,mark=100))
         for bids in ([],[[90,1],[90,2]],[[91,1],[92,1],[90,1]],[[0,1]],[[90,-1]],[[102,1]]):
             with self.assertRaises(ValueError):flow._book_levels(dict(original,bids=bids))
+        end="2026-12-25T16:00:00Z"
+        fixed=dict(catalog[0],symbol="FF_XBTUSD_261225",lastTradingTime=end,expiry=end)
+        tick=dict(ticks[0],symbol=fixed["symbol"],tag="week",pair="BTC:USD",expiry=end)
+        def inspect(row,tickers):
+            return fe.contract_catalog({"instruments":[row]},{"tickers":tickers},
+                                       observed_catalog=now,observed_ticker=now)
+        self.assertTrue(inspect(fixed,[tick])["righe"][0]["ticker"])
+        later="2027-01-29T16:00:00Z"
+        collision=inspect(dict(fixed,expiry=later),[tick])
+        self.assertFalse(collision["righe"])
+        self.assertEqual(collision["conflitti"][0]["motivo"],"SCADENZE_DISCORDI")
+        for invalid in ([tick,tick],[dict(tick,expiry=later)]):
+            self.assertIsNone(inspect(fixed,invalid)["righe"][0]["ticker"])
         for patch in (dict(symbol="PF_ETHUSD"),dict(pair="XBT:EUR"),dict(base="ETH"),dict(tag="quarter"),
                       dict(underlying="ETH"),dict(expiry=stamp),dict(type="inverse")):
             bad=[dict(ticks[0],**patch)]

@@ -2490,7 +2490,16 @@ def inspect_packet(packet):
             if prior!=row and row not in issues:
                 issues.append(row[:-1]+["DIVERSA_DALL_INVENTARIO"])
         issues.extend(r[:-1]+["RIGA_NON_RAGGIUNTA"] for r in frames.values())
-    return {"mappa":actual,"storico_senza_mappa":expected is None,"sezioni_discordi":changed,
+    expected_count=4*(packet["patrimonio"].get("n_posizioni",len(packet["patrimonio"]["posizioni"]))
+                      +len(packet.get("opportunita_esterne_scanner",[])))
+    missing=sorted({"patrimonio","saldo","mercato","evidenze_multifonte","opportunita_esterne_scanner","limiti"}-packet.keys())
+    reached=sum(r[-1]=="PRESENTE" for r in actual["serie"])
+    complete=not issues and reached==expected_count and not missing and not changed
+    return {"copertura":"COMPLETA_4TF" if complete else "PARZIALE",
+            "serie_attese":expected_count,"serie_presenti":reached,"sezioni_assenti":missing,
+            "conseguenze":"Verificare separatamente attualità e fonti." if complete else
+                "Sospendere le conclusioni dipendenti dai percorsi mancanti o discordi. Conservare le altre osservazioni.",
+            "mappa":actual,"storico_senza_mappa":expected is None,"sezioni_discordi":changed,
             "anomalie_serie":issues,"mappa_coerente":expected==actual if expected is not None else None}
 
 

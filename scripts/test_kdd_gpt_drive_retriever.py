@@ -1160,6 +1160,14 @@ class EconomicCircuitTests(unittest.TestCase):
             verified=connector.dossier_step(sources(),ident,now=when)
             self.assertEqual(verified["sha256_byte"],hashlib.sha256(raw_origin).hexdigest())
             self.assertEqual(verified["contesto_kdd"]["snapshot_id"],origin["packet_sha256"])
+        old_name=index.names(*index.INDEX.fullmatch(idx_name).groups())[0]
+        conflict=sources()
+        conflict.before.append({"name":old_name,"id":"duplicate"})
+        for operation in (lambda:r._select_candidates(conflict.before),
+                          lambda:connector.dossier_step(conflict,"dossier001",now=when),
+                          lambda:connector._proposal_origin(conflict,a)):
+            with self.assertRaisesRegex(r.EvidenceFailure,"DOPPIA_PUBBLICAZIONE"):
+                operation()
         def step(p):
             return connector.proposal_deposit_step(p,origin,archive_folder=archive_id,
                 return_folder=return_id,capture=capture,now=when)
